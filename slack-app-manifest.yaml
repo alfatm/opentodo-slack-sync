@@ -2,6 +2,7 @@
 # manifest -> pick the workspace -> paste this file with your host in the redirect URL. Then:
 #   Basic Information -> App Credentials: Client ID and Client Secret  -> SLACK_CLIENT_ID, SLACK_CLIENT_SECRET
 #   Install App -> Install to Workspace: Bot User OAuth Token (xoxb-…) -> SLACK_BOT_TOKEN
+#   Basic Information -> App-Level Tokens: a token with connections:write (xapp-…) -> SLACK_APP_TOKEN
 # Nobody copies a user token: each person allows the app on the connect page, and the service keeps their token.
 #
 # After a change of scopes: Install App -> Reinstall to Workspace, and people connect again for new user scopes.
@@ -12,6 +13,20 @@ features:
   bot_user:
     display_name: OpenTodo Sync
     always_online: false
+  # The callback ids are what the service answers to.
+  shortcuts:
+    - name: Добавить в OpenTodo
+      type: message
+      callback_id: add_task
+      description: Сделать из сообщения задачу в OpenTodo
+    - name: Sync с OpenTodo
+      type: message
+      callback_id: sync_message
+      description: Сверить задачу этого сообщения и мои To-dos
+    - name: Sync all с OpenTodo
+      type: global
+      callback_id: sync_all
+      description: Сверить все мои To-dos и задачи OpenTodo
 oauth_config:
   redirect_urls:
     - https://todo.example.com/api/slack-sync/slack/callback
@@ -21,14 +36,24 @@ oauth_config:
       - todos:read
       - todos:write
       - users:read
-    # What the bot does: finds a person by the email of their OpenTodo account and writes them the invitation.
+      # The event of a saved message is sent only for people who allowed this.
+      - stars:read
+    # What the bot does: finds a person by the email of their OpenTodo account, writes them the invitation and
+    # the summary of Sync all; `commands` is what shortcuts need.
     bot:
       - chat:write
+      - commands
       - users:read
       - users:read.email
 settings:
+  # Shortcuts, buttons and events arrive over Socket Mode: no request URL.
+  event_subscriptions:
+    user_events:
+      - star_added
+  interactivity:
+    is_enabled: true
   org_deploy_enabled: false
-  socket_mode_enabled: false
+  socket_mode_enabled: true
   # The service keeps long-lived tokens and never refreshes them: with rotation on, they would expire after
   # 12 hours.
   token_rotation_enabled: false

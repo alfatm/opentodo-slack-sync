@@ -1,14 +1,21 @@
 # opentodo-slack-sync
 
-Keeps each person's Slack **To-dos** tab and their [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) tasks in
-step: a to-do saved in Slack becomes a task, and completing or rescheduling either one moves the other.
+Turns Slack messages into [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) tasks and keeps a person's Slack
+**To-dos** and their tasks in step when they ask for it.
 
-## How a person gets it
+## What a person does
 
-1. They sign in to OpenTodo for the first time.
-2. The Slack bot writes to them: a message with the button **Подключить**.
-3. The button opens the connect page: **Allow** in Slack, then **Завершить подключение**.
-4. From then on their to-dos and tasks follow each other.
+| In Slack | What happens |
+|---|---|
+| **Добавить в OpenTodo** in a message's menu | a task for the message in their Inbox; a private reply with **Открыть**, **Выполнено**, **Убрать** |
+| saves a message (the flag "Save for later") | the same task, without a reply |
+| **Sync** in a message's menu | the message gets its task if it has none, then their to-dos and tasks are brought in step |
+| **Sync all** among the global shortcuts | their to-dos and tasks are brought in step; the bot writes a summary |
+| completes, reschedules or trashes a task in OpenTodo | its to-do in Slack follows within a minute |
+| completes or reschedules a to-do in Slack | nothing until **Sync** or **Sync all** |
+
+To get there, a person connects once: the bot writes to them after their first sign-in to OpenTodo, with a button
+to the connect page: **Allow** in Slack, then **Завершить подключение**.
 
 ## Why it looks like this
 
@@ -31,16 +38,25 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
   each to-do on the last pass. Slack keeps no modification time, so without that memory "completed in OpenTodo"
   and "reopened in Slack" look the same. The pair of a to-do and a task is the task's `origin`; the memory was
   first kept in a custom field of the task, which showed on every task and could not be written in the Inbox.
-- **Polling, both sides.** Slack's Events API has no event for a to-do (its index was read on 2026-12-11: the
-  nearest are `star_added` and `star_removed`, of the older saved items), so Slack can only be asked. Reading
-  both lists on every pass is then simpler than a stream on OpenTodo's side alone, and loses nothing.
-- **One replica.** Two at once can each make a task for the same new to-do and each send the same invitation, so
-  a deployment stops the old pod before it starts the new.
+- **Slack's to-dos are read only when a person asks.** Slack counts `todos.list` per app and workspace, not per
+  person (about 50 a minute by its documentation, fewer in practice), and its Events API has no event for a to-do:
+  a timer reading everybody's list every minute stopped scaling at a dozen people. What Slack does send is
+  `star_added`, once, when a message is first saved; completing, reopening or rescheduling a to-do sends nothing.
+  So a new task comes from a command or from that event, and what is done to a to-do in Slack afterwards reaches
+  OpenTodo on **Sync**. This is also how the Slack apps of other task managers work: a message shortcut, not a
+  mirror.
+- **OpenTodo is watched, cheaply.** It is this service's neighbour and has no such limit: every minute the tasks of
+  each person with paired to-dos are read and compared with the memory, and Slack hears only of what changed.
+- **Commands arrive over Socket Mode**: one outbound WebSocket, so nothing of the service is public.
+- **One replica.** Two at once would each answer the same command and each send the same invitation, so a
+  deployment stops the old pod before it starts the new.
 - **On doubt, nothing.** The service never deletes a task and never completes a to-do it is unsure about. A
   connection is switched off only after its token was refused in three rounds in a row, and never in a round
   where everybody's was: that is an outage, not a revoked token.
 
-## What a pass does
+## What bringing in step does
+
+A full pass, run by **Sync**, **Sync all** and a saved message, for the person who caused it:
 
 | Situation | Result |
 |---|---|
@@ -88,15 +104,17 @@ Limits:
 | `PUBLIC_URL` | required | the origin people open OpenTodo at, e.g. `https://todo.example.com` |
 | `OPENTODO_URL` | required | the address this service reaches OpenTodo at; may be an internal one |
 | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` | required | the Slack app, see [slack-app-manifest.yaml](slack-app-manifest.yaml) |
-| `SLACK_BOT_TOKEN` | unset | the bot token (`xoxb-…`); with `OPENTODO_ADMIN_TOKEN` it turns invitations on |
+| `SLACK_BOT_TOKEN` | unset | the bot token (`xoxb-…`): the summary of **Sync all**; with `OPENTODO_ADMIN_TOKEN` it turns invitations on |
 | `OPENTODO_ADMIN_TOKEN` | unset | an API token of the owner or an admin with the scope `admin`: lists the accounts to invite |
 | `INVITE_SECONDS` | `300` | seconds between invitation rounds, at least 60; a round invites at most 20 people |
 | `SLACK_API_URL` | `https://slack.com/api` | |
 | `SLACK_AUTHORIZE_URL` | `https://slack.com/oauth/v2/authorize` | |
 | `TIMEZONE` | `UTC` | the IANA zone a Slack due time is written in on a task |
 | `DEFAULT_DUE_TIME` | `09:00` | the wall time a date-only task due stands for in Slack |
-| `POLL_SECONDS` | `60` | seconds between rounds; fewer than 5 counts as 5 |
-| `DRY_RUN` | `false` | log what every pass and invitation round would send, and send nothing |
+| `SLACK_APP_TOKEN` | required | the app-level token (`xapp-…`, scope `connections:write`) of Socket Mode |
+| `OPENTODO_POLL_SECONDS` | `60` | seconds between two looks at OpenTodo, at least 10 |
+| `SYNC_COOLDOWN_SECONDS` | `30` | the shortest time between two full passes of one person |
+| `DRY_RUN` | `false` | log what a pass, the watch and an invitation round would send, and send nothing; replies say so |
 | `LISTEN` | `0.0.0.0:8080` | |
 | `LOG` | `info` | a `tracing` filter directive; `debug` also shows what was left alone and why |
 
@@ -107,7 +125,7 @@ Limits:
 | `/api/slack-sync/connect` | the connect page |
 | `/api/slack-sync/slack/callback` | the redirect URL of the Slack app |
 | `/healthz` | 200 while the process runs |
-| `/readyz` | 503 before the first pass and once none has finished for three periods and four minutes |
+| `/readyz` | 503 before the first look at OpenTodo and once none has finished for three periods and four minutes |
 
 The reverse proxy in front of OpenTodo sends `/api/slack-sync/` to this service and everything else to OpenTodo.
 

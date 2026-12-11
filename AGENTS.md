@@ -1,6 +1,7 @@
 # opentodo-slack-sync
 
-Keeps each connected person's Slack To-dos tab and their OpenTodo tasks in step. The pair of a to-do and a task
+Turns Slack messages into OpenTodo tasks on a person's command and keeps their Slack To-dos and tasks in step when
+they ask; Slack's to-do list is never read on a timer. The pair of a to-do and a task
 is the task's `origin`; the database holds who connected which Slack user to which OpenTodo account, with both
 tokens sealed, and what Slack said about each to-do on the last pass.
 
