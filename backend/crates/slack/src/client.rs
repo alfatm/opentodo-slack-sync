@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// How long one call may take before it fails; the next pass of the loop tries again.
-const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most to-dos `todos.list` hands out per page.
 const PAGE_SIZE: u32 = 50;
 /// The pages `list_all` reads before it calls the cursor endless: 10 000 to-dos, far beyond one person's tab.
@@ -18,7 +18,7 @@ const MAX_PAGES: usize = 200;
 const RATE_LIMIT_WAITS: usize = 3;
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
 /// The body type every method is sent with.
-const JSON_UTF8: &str = "application/json; charset=utf-8";
+pub(crate) const JSON_UTF8: &str = "application/json; charset=utf-8";
 
 /// Slack's to-dos Web API for one user's token.
 pub struct Client {
@@ -230,12 +230,12 @@ enum Answer<T> {
 }
 
 /// Slack's HTTP 429 and what its `Retry-After` header said.
-struct RateLimited {
-    retry_after: Option<String>,
+pub(crate) struct RateLimited {
+    pub(crate) retry_after: Option<String>,
 }
 
 impl RateLimited {
-    fn report(&self, method: &str) -> erris::Report {
+    pub(crate) fn report(&self, method: &str) -> erris::Report {
         match &self.retry_after {
             Some(wait) => erris::report!("Slack rate-limited {method} (HTTP 429), Retry-After: {wait}"),
             None => erris::report!("Slack rate-limited {method} (HTTP 429) with no Retry-After"),
@@ -244,13 +244,38 @@ impl RateLimited {
 }
 
 /// `body` as `T` when Slack said `ok`; else an error naming `method` and Slack's code.
-fn read_answer<T: DeserializeOwned>(method: &str, body: &[u8]) -> erris::Result<T> {
+pub(crate) fn read_answer<T: DeserializeOwned>(method: &str, body: &[u8]) -> erris::Result<T> {
     let verdict: Verdict = serde_json::from_slice(body).wrap_report(format_args!("reading Slack's {method} answer"))?;
     if !verdict.ok {
         let code = verdict.error.unwrap_or_else(|| "no error code".to_owned());
         return Err(erris::report!("{method} answered {code}"));
     }
     serde_json::from_slice(body).wrap_report(format_args!("reading Slack's {method} answer"))
+}
+
+/// Slack's codes for a token that will never work again: the person revoked the app, left the workspace or was
+/// deactivated, or the token expired. Every other code may pass on a later call.
+const DEAD_TOKEN_CODES: [&str; 5] =
+    ["invalid_auth", "token_revoked", "token_expired", "account_inactive", "not_authed"];
+
+/// Whether an error of this crate says the token itself is dead (the person revoked the app, left, or the token
+/// expired), as opposed to a failure that may pass: a rate limit, a missing scope, an outage, a lost connection.
+///
+/// True when any link of the error, context added by a caller included, is Slack's refusal
+/// `<method> answered <code>` with one of the codes `invalid_auth`, `token_revoked`, `token_expired`,
+/// `account_inactive`, `not_authed`.
+#[must_use]
+pub fn dead_token(error: &erris::Report) -> bool {
+    error.chain().any(|link| names_dead_code(&link.as_error().to_string()))
+}
+
+/// Whether `text` holds ` answered <code>` with a dead-token code as a whole word.
+fn names_dead_code(text: &str) -> bool {
+    text.match_indices(" answered ").any(|(at, marker)| {
+        let after = text.get(at + marker.len()..).unwrap_or_default();
+        let code = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
+        DEAD_TOKEN_CODES.contains(&code)
+    })
 }
 
 #[derive(Serialize)]
