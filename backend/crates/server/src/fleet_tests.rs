@@ -50,28 +50,12 @@ fn slack_script(changing: Arc<AtomicU8>) -> impl Fn(&Seen) -> (StatusCode, Value
     }
 }
 
-/// OpenTodo: a token of an account named `O_DEAD…` is refused with 401; for the others the project and the field
-/// exist, and there are no tasks.
+/// OpenTodo: a token of an account named `O_DEAD…` is refused with 401; the others have no tasks.
 fn opentodo_script(seen: &Seen) -> (StatusCode, Value) {
     if seen.authorization.as_deref().is_some_and(|value| value.contains("O_DEAD")) {
         return (StatusCode::UNAUTHORIZED, json!({ "error": { "code": "unauthorized", "message": "bad token" } }));
     }
     match seen.path.as_str() {
-        "/api/v1/projects" => {
-            (
-                StatusCode::OK,
-                json!({ "projects": [{ "id": "P1", "name": "Slack", "deleted_at": null, "created_at": 1 }] }),
-            )
-        }
-        "/api/v1/fields" => {
-            (
-                StatusCode::OK,
-                json!({ "fields": [{
-                "id": "F1", "name": "Slack sync", "type": "text", "workspace_id": "*",
-                "project_id": null, "deleted_at": null, "created_at": 1,
-            }] }),
-            )
-        }
         "/api/v1/tasks" => (StatusCode::OK, json!({ "tasks": [] })),
         _ => (StatusCode::NOT_FOUND, json!({ "error": { "code": "not_found", "message": "no route" } })),
     }
@@ -109,8 +93,6 @@ async fn rig() -> erris::Result<Rig> {
         Settings {
             slack_api_url: format!("{slack_base}/api"),
             opentodo_url: opentodo_base,
-            project: "Slack".to_owned(),
-            field: "Slack sync".to_owned(),
             zone: Zone { tz: TimeZone::UTC, name: "UTC".to_owned(), default_time: civil::time(9, 0, 0, 0) },
             dry_run: false,
         },
@@ -196,8 +178,8 @@ async fn everyone_refused_at_once_is_an_outage() -> erris::Result<()> {
     let second = rig.store.upsert_connection(&connection("U2", "O_DEAD2", REVOKED)).await?;
     rig.rounds(5).await;
     be::eq!(rig.active().await?, vec![first.id, second.id])?;
-    let projects_asked = requests(&rig.opentodo).iter().filter(|seen| seen.path == "/api/v1/projects").count();
-    be::eq!(projects_asked, 10)?;
+    let tasks_asked = requests(&rig.opentodo).iter().filter(|seen| seen.path == "/api/v1/tasks").count();
+    be::eq!(tasks_asked, 10)?;
     Ok(())
 }
 

@@ -95,8 +95,6 @@ async fn run(env: &Env) -> erris::Result<()> {
         fleet::Settings {
             slack_api_url: env.slack.api_url.clone(),
             opentodo_url: env.opentodo.url.clone(),
-            project: env.opentodo.project.clone(),
-            field: env.opentodo.field.clone(),
             zone,
             dry_run: env.dry_run,
         },

@@ -1,7 +1,6 @@
-//! The OpenTodo REST client: tasks, projects, custom field definitions and accounts, for one account's API token.
+//! The OpenTodo REST client: tasks and accounts, for one account's API token.
 //!
-//! - Every method is one request (two for an `ensure_*` that has to create), never retried: the caller's next pass is
-//!   the retry.
+//! - Every method is one request, never retried: the caller's next pass is the retry.
 //! - A refusal (any status outside 2xx) is an error naming the method, the path and the status, with OpenTodo's
 //!   `code` and `message` when its body carries them. No error and no `Debug` output names the token. [`dead_token`]
 //!   tells a refusal of the token itself from a failure that may pass.
@@ -14,16 +13,12 @@ mod lib_tests;
 use erris::prelude::*;
 use model::{Due, NewTask, Origin, Task, TaskPatch};
 use reqwest::{Method, StatusCode, Url};
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// How long one request may take, the answer's body included.
 const TIMEOUT: Duration = Duration::from_secs(20);
-
-/// The `workspace_id` of a field definition every project can use.
-const GLOBAL_WORKSPACE: &str = "*";
 
 /// The account a token belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,34 +70,12 @@ struct TaskWire {
     deleted_at: Option<i64>,
     created_at: i64,
     origin: Option<Origin>,
-    /// Values of every field type: only strings are kept.
-    fields: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 impl TaskWire {
     fn into_task(self) -> Task {
-        let Self { id, title, project_id, due, completed_at, deleted_at, created_at, origin, fields } = self;
-        let fields = fields
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(key, value)| {
-                match value {
-                    serde_json::Value::String(text) => Some((key, text)),
-                    _ => None,
-                }
-            })
-            .collect();
-        Task {
-            id,
-            title: title.unwrap_or_default(),
-            project_id,
-            due,
-            completed_at,
-            deleted_at,
-            created_at,
-            origin,
-            fields,
-        }
+        let Self { id, title, project_id, due, completed_at, deleted_at, created_at, origin } = self;
+        Task { id, title: title.unwrap_or_default(), project_id, due, completed_at, deleted_at, created_at, origin }
     }
 }
 
@@ -112,12 +85,9 @@ struct NewTaskWire<'a> {
     title: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
-    project_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     due: Option<&'a Due>,
     origin: &'a Origin,
-    #[serde(skip_serializing_if = "is_empty")]
-    fields: &'a BTreeMap<String, String>,
 }
 
 /// The body of `PATCH /tasks/{id}`: an outer `None` is left out, `Some(None)` is sent as `null`, which clears.
@@ -127,53 +97,6 @@ struct PatchWire<'a> {
     completed_at: Option<Option<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     due: Option<Option<&'a Due>>,
-    #[serde(skip_serializing_if = "is_empty")]
-    fields: &'a BTreeMap<String, String>,
-}
-
-fn is_empty(fields: &&BTreeMap<String, String>) -> bool {
-    fields.is_empty()
-}
-
-/// `GET /projects`.
-#[derive(Deserialize)]
-struct ProjectList {
-    projects: Vec<ProjectWire>,
-}
-
-#[derive(Deserialize)]
-struct ProjectWire {
-    id: String,
-    name: String,
-    /// Any value but `null` puts the project in the Trash.
-    deleted_at: Option<IgnoredAny>,
-    created_at: Option<i64>,
-}
-
-/// `GET /fields`.
-#[derive(Deserialize)]
-struct FieldList {
-    fields: Vec<FieldWire>,
-}
-
-#[derive(Deserialize)]
-struct FieldWire {
-    id: String,
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    workspace_id: Option<String>,
-    project_id: Option<String>,
-    /// Any value but `null` puts the definition in the Trash.
-    deleted_at: Option<IgnoredAny>,
-    created_at: Option<i64>,
-}
-
-impl FieldWire {
-    /// Usable on a task of any project and holding text: the only kind of field this service writes.
-    fn is_global_text(&self) -> bool {
-        self.kind == "text" && self.workspace_id.as_deref() == Some(GLOBAL_WORKSPACE) && self.project_id.is_none()
-    }
 }
 
 /// `GET /me`.
@@ -195,12 +118,6 @@ struct AccountWire {
 #[derive(Deserialize)]
 struct UserList {
     users: Vec<AccountWire>,
-}
-
-/// What a create answers that this client reads.
-#[derive(Deserialize)]
-struct Created {
-    id: String,
 }
 
 /// OpenTodo's refusal of one request. The status stays a value rather than only text, so [`dead_token`] reads it
@@ -264,87 +181,26 @@ impl Client {
         Ok(list.tasks.into_iter().map(TaskWire::into_task).collect())
     }
 
-    /// Creates `task` and answers it as OpenTodo stored it.
+    /// Creates `task` in the account's Inbox and answers it as OpenTodo stored it.
     pub async fn create_task(&self, task: &NewTask) -> erris::Result<Task> {
-        let NewTask { title, description, project_id, due, origin, fields } = task;
-        let body =
-            NewTaskWire { title, description: description.as_deref(), project_id, due: due.as_ref(), origin, fields };
+        let NewTask { title, description, due, origin } = task;
+        let body = NewTaskWire { title, description: description.as_deref(), due: due.as_ref(), origin };
         let (request, what) = self.request(Method::POST, &["tasks"], None)?;
         let created: TaskWire = self.send(request.json(&body), &what).await?;
         Ok(created.into_task())
     }
 
-    /// Sends only what `patch` changes and answers the task as it now is. An empty patch (nothing `Some`, no fields)
-    /// is an error without a request.
+    /// Sends only what `patch` changes and answers the task as it now is. An empty patch (nothing `Some`) is an error
+    /// without a request.
     pub async fn patch_task(&self, id: &str, patch: &TaskPatch) -> erris::Result<Task> {
-        let TaskPatch { completed_at, due, fields } = patch;
-        if completed_at.is_none() && due.is_none() && fields.is_empty() {
+        let TaskPatch { completed_at, due } = patch;
+        if completed_at.is_none() && due.is_none() {
             return Err(erris::report!("an empty patch of OpenTodo task {id}: nothing to send"));
         }
-        let body = PatchWire { completed_at: *completed_at, due: due.as_ref().map(Option::as_ref), fields };
+        let body = PatchWire { completed_at: *completed_at, due: due.as_ref().map(Option::as_ref) };
         let (request, what) = self.request(Method::PATCH, &["tasks", id], None)?;
         let patched: TaskWire = self.send(request.json(&body), &what).await?;
         Ok(patched.into_task())
-    }
-
-    /// The id of the live project named exactly `name`, if there is one. Of several, the oldest. Writes nothing.
-    pub async fn find_project(&self, name: &str) -> erris::Result<Option<String>> {
-        let (request, what) = self.request(Method::GET, &["projects"], None)?;
-        let list: ProjectList = self.send(request, &what).await?;
-        let found = list
-            .projects
-            .into_iter()
-            .filter(|project| project.deleted_at.is_none() && project.name == name)
-            .min_by(|a, b| oldest((a.created_at, &a.id), (b.created_at, &b.id)));
-        Ok(found.map(|project| project.id))
-    }
-
-    /// The id of the live project named exactly `name`, created when there is none.
-    pub async fn ensure_project(&self, name: &str) -> erris::Result<String> {
-        let found = self.find_project(name).await?;
-        if let Some(id) = found {
-            return Ok(id);
-        }
-        let (request, what) = self.request(Method::POST, &["projects"], None)?;
-        let created: Created = self.send(request.json(&serde_json::json!({ "name": name })), &what).await?;
-        Ok(created.id)
-    }
-
-    /// The id of the live global text field named exactly `name`, if there is one. A live field of that name of
-    /// another type or scope is an error: it is neither reused nor changed. Writes nothing.
-    pub async fn find_text_field(&self, name: &str) -> erris::Result<Option<String>> {
-        let (request, what) = self.request(Method::GET, &["fields"], None)?;
-        let list: FieldList = self.send(request, &what).await?;
-        let live: Vec<FieldWire> =
-            list.fields.into_iter().filter(|field| field.deleted_at.is_none() && field.name == name).collect();
-        let foreign = live.iter().find(|field| !field.is_global_text());
-        if let Some(field) = foreign {
-            let scope = match (&field.workspace_id, &field.project_id) {
-                (_, Some(project)) => format!("project {project}"),
-                (Some(workspace), None) => format!("workspace {workspace}"),
-                (None, None) => "no scope".to_owned(),
-            };
-            return Err(erris::report!(
-                "OpenTodo field {name:?} ({}) is of type {} in {scope}, not a global text field; rename or remove it",
-                field.id,
-                field.kind,
-            ));
-        }
-        let found = live.into_iter().min_by(|a, b| oldest((a.created_at, &a.id), (b.created_at, &b.id)));
-        Ok(found.map(|field| field.id))
-    }
-
-    /// The id of the live global text field named exactly `name`, created when no live field has that name; no
-    /// second one is ever made beside a field of that name of another type or scope.
-    pub async fn ensure_text_field(&self, name: &str) -> erris::Result<String> {
-        let found = self.find_text_field(name).await?;
-        if let Some(id) = found {
-            return Ok(id);
-        }
-        let body = serde_json::json!({ "name": name, "type": "text", "workspace_id": GLOBAL_WORKSPACE });
-        let (request, what) = self.request(Method::POST, &["fields"], None)?;
-        let created: Created = self.send(request.json(&body), &what).await?;
-        Ok(created.id)
     }
 
     /// The account of this client's token.
@@ -401,12 +257,6 @@ impl Client {
         }
         serde_json::from_slice(&body).wrap_report(format_args!("reading OpenTodo's answer to {what}"))
     }
-}
-
-/// Orders by creation time, then id; an entry without a creation time goes last.
-fn oldest(a: (Option<i64>, &String), b: (Option<i64>, &String)) -> std::cmp::Ordering {
-    let created = |created_at: Option<i64>| created_at.unwrap_or(i64::MAX);
-    created(a.0).cmp(&created(b.0)).then_with(|| a.1.cmp(b.1))
 }
 
 /// OpenTodo's refusal of `what`: the status, with its `code` and `message` when the body is OpenTodo's error shape.

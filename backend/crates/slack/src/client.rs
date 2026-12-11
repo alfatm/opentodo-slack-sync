@@ -358,8 +358,7 @@ struct OneTodo {
     todo: TodoWire,
 }
 
-/// A to-do as Slack sends it; the fields the model does not hold (`channel_id`, `message_ts`, `date_completed`, any
-/// new one) are passed by.
+/// A to-do as Slack sends it; the fields the model does not hold (`date_completed`, any new one) are passed by.
 #[derive(Deserialize)]
 struct TodoWire {
     id: String,
@@ -372,12 +371,17 @@ struct TodoWire {
     source_type: String,
     #[serde(default)]
     permalink: Option<String>,
+    #[serde(default)]
+    channel_id: Option<String>,
+    #[serde(default)]
+    message_ts: Option<String>,
 }
 
 impl TodoWire {
     /// The to-do in the model's words; a status this build does not know is an error naming it.
     fn into_model(self) -> erris::Result<SlackTodo> {
-        let TodoWire { id, title, status, date_created, date_due, source_type, permalink } = self;
+        let TodoWire { id, title, status, date_created, date_due, source_type, permalink, channel_id, message_ts } =
+            self;
         let status = match status.as_str() {
             "pending" => TodoStatus::Pending,
             "completed" => TodoStatus::Completed,
@@ -394,6 +398,16 @@ impl TodoWire {
             "salesforce_task" => TodoSource::SalesforceTask,
             _ => TodoSource::Other(source_type),
         };
-        Ok(SlackTodo { id, title: title.unwrap_or_default(), status, date_created, date_due, source, permalink })
+        Ok(SlackTodo {
+            id,
+            title: title.unwrap_or_default(),
+            status,
+            date_created,
+            date_due,
+            source,
+            permalink,
+            channel_id,
+            message_ts,
+        })
     }
 }
