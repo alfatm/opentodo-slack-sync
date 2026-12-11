@@ -6,6 +6,15 @@
 //! to went through. When both sides changed the same attribute, Slack wins. On doubt (a second task for one to-do,
 //! a to-do gone from Slack, a due that cannot be read) the pass changes nothing and reports a [`Skip`] or leaves the
 //! attribute as it is: it never deletes a task and never completes a to-do it is unsure about.
+//!
+//! A task can also be made from a message before the message is a to-do: [`task_for_message`] makes it and
+//! [`task_of_message`] finds the one that already stands for a message, so a second request makes no second task.
+//! Such a task names the message by [`message_key`], its channel and timestamp, since Slack's to-do ids are opaque
+//! and the to-do does not exist yet; a to-do saved from that message later pairs with it by the same key.
+//!
+//! [`push`] is the cheap half of a pass: what a person changed on their tasks goes to Slack without listing Slack's
+//! to-dos. It cannot see what changed in Slack meanwhile, so it never touches a task; the next full [`plan`] does,
+//! and Slack still wins there.
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, civil};
@@ -123,32 +132,51 @@ pub enum SkipReason {
     TrashedWithoutMemory,
 }
 
+/// The origin id of a task made from a Slack message: `message:<channel_id>:<message_ts>`. A message is known by
+/// its channel and timestamp before it is a to-do and after; the to-do's own id is opaque and comes later.
+#[must_use]
+pub fn message_key(channel_id: &str, message_ts: &str) -> String {
+    format!("message:{channel_id}:{message_ts}")
+}
+
 /// Plans one pass over the user's to-dos and every task of theirs, tombstones included. The result is
 /// deterministic: creates, pairs and skips follow the order of `todos`, then the skips of tasks whose to-do is
 /// gone follow by task id. Applying the plan to both sides and planning again gives an empty plan.
+///
+/// A task belongs to a to-do when its origin names the to-do's id or, for a to-do of a message, the message's
+/// [`message_key`]; a new task for a message to-do is made under that key, so asking for the message again finds it.
 #[must_use]
 pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
     let mut out = Plan { create: Vec::new(), pairs: Vec::new(), skipped: Vec::new() };
 
+    let keys: Vec<(&SlackTodo, Option<String>)> = todos.iter().map(|todo| (todo, todo_message_key(todo))).collect();
+    let mut known: BTreeSet<&str> = BTreeSet::new();
+    for (todo, key) in &keys {
+        known.insert(todo.id.as_str());
+        if let Some(key) = key {
+            known.insert(key.as_str());
+        }
+    }
     let mut candidates: BTreeMap<&str, Vec<&Task>> = BTreeMap::new();
     let mut orphans: Vec<&Task> = Vec::new();
-    let todo_ids: BTreeSet<&str> = todos.iter().map(|todo| todo.id.as_str()).collect();
     for task in tasks {
         let Some(origin) = slack_origin(task) else { continue };
         match origin.id.as_deref() {
-            Some(id) if todo_ids.contains(id) => candidates.entry(id).or_default().push(task),
+            Some(id) if known.contains(id) => candidates.entry(id).or_default().push(task),
             _ => orphans.push(task),
         }
     }
 
     // Slack may repeat a to-do when its list shifts between two pages; the second sight would make a second task.
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for todo in todos {
+    for (todo, key) in &keys {
+        let todo = *todo;
         let first_sight = seen.insert(todo.id.as_str());
         if !first_sight {
             continue;
         }
-        let found = candidates.get(todo.id.as_str()).map_or(&[][..], Vec::as_slice);
+        let by_key = key.as_deref().filter(|key| *key != todo.id).and_then(|key| candidates.get(key));
+        let found: Vec<&Task> = candidates.get(todo.id.as_str()).into_iter().chain(by_key).flatten().copied().collect();
         let mut live: Vec<&Task> = found.iter().copied().filter(|task| task.deleted_at.is_none()).collect();
         live.sort_by(|a, b| oldest_first(a, b));
         match live.split_first() {
@@ -199,40 +227,171 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
         return;
     }
     let s_due = slack_due(todo);
-    let (title, text) = text::title_and_description(&todo.title, ctx.names);
-    let title = title.unwrap_or_else(|| UNTITLED.to_owned());
-    let description = match (app_link(todo, ctx), text) {
-        (Some(link), Some(text)) => Some(format!("{link}\n\n{text}")),
-        (Some(link), None) => Some(link),
-        (None, text) => text,
-    };
+    let message = message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref());
+    let (title, description) = title_and_description(&todo.title, message, ctx.team_id, ctx.names);
     // A due jiff cannot hold is left off the task; the memory keeps Slack's value, so later passes leave the due
     // alone instead of clearing it in Slack.
     let due = s_due.and_then(|secs| to_task(secs, ctx));
+    let origin_id = message.map_or_else(|| todo.id.clone(), |(channel, ts)| message_key(channel, ts));
     out.create.push(Creation {
         todo_id: todo.id.clone(),
-        task: NewTask {
-            title,
-            description,
-            due,
-            origin: Origin {
-                kind: ORIGIN_KIND.to_owned(),
-                provider: Some(ORIGIN_PROVIDER.to_owned()),
-                id: Some(todo.id.clone()),
-                url: todo.permalink.clone(),
-            },
-        },
+        task: NewTask { title, description, due, origin: slack_origin_of(origin_id, todo.permalink.clone()) },
         remember: Memory { done: false, due: s_due },
     });
 }
 
-/// The Markdown link that opens a saved message in the Slack app, for a to-do that names its channel and message.
-/// The https permalink opens a browser first; this one goes straight to the app.
-fn app_link(todo: &SlackTodo, ctx: &Context<'_>) -> Option<String> {
-    let channel = todo.channel_id.as_deref().filter(|id| !id.is_empty())?;
-    let message = todo.message_ts.as_deref().filter(|ts| !ts.is_empty())?;
-    let (team, channel, message) = (encode(ctx.team_id), encode(channel), encode(message));
-    Some(format!("[{OPEN_IN_SLACK}](slack://channel?team={team}&id={channel}&message={message})"))
+/// A Slack message a person asked to turn into a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedMessage {
+    pub channel_id: String,
+    pub message_ts: String,
+    /// Slack's raw text of the message, markup included.
+    pub text: String,
+    /// Its web address, when Slack gave one.
+    pub permalink: Option<String>,
+}
+
+/// The task for a message, made the way [`plan`] makes one for a to-do of that message: the same title and
+/// description, an origin under [`message_key`] with the permalink as its address, and no due (a message has none).
+/// A to-do saved from the message later pairs with this task instead of making a second one.
+#[must_use]
+pub fn task_for_message(message: &SavedMessage, team_id: &str, names: &BTreeMap<String, String>) -> NewTask {
+    let linked = message_of(Some(&message.channel_id), Some(&message.message_ts));
+    let (title, description) = title_and_description(&message.text, linked, team_id, names);
+    NewTask {
+        title,
+        description,
+        due: None,
+        origin: slack_origin_of(message_key(&message.channel_id, &message.message_ts), message.permalink.clone()),
+    }
+}
+
+/// The live task that already stands for a message, if any: one of this service's tasks whose origin id is the
+/// message's [`message_key`], or whose origin address is `permalink` (a task made from a to-do of the message
+/// before the key existed carries the to-do's opaque id but the same address). Of several, the oldest. A task in the
+/// Trash never counts.
+#[must_use]
+pub fn task_of_message<'a>(
+    tasks: &'a [Task],
+    channel_id: &str,
+    message_ts: &str,
+    permalink: Option<&str>,
+) -> Option<&'a Task> {
+    let key = message_key(channel_id, message_ts);
+    tasks
+        .iter()
+        .filter(|task| task.deleted_at.is_none())
+        .filter(|task| {
+            slack_origin(task).is_some_and(|origin| {
+                origin.id.as_deref() == Some(key.as_str())
+                    || permalink.is_some_and(|url| origin.url.as_deref() == Some(url))
+            })
+        })
+        .min_by(|a, b| oldest_first(a, b))
+}
+
+/// A pair as the store remembers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paired {
+    pub todo_id: String,
+    pub task_id: String,
+    pub memory: Memory,
+}
+
+/// What to send to Slack for the tasks a person changed in OpenTodo since the memory was written, without reading
+/// Slack. For each remembered pair whose task is in `tasks`: a live task whose done state or due (as Slack would
+/// store it, read in `ctx`) differs from the memory sends that to Slack (`0` clears the due); a task in the Trash
+/// completes a to-do remembered as pending, once, as in [`plan`]; anything else sends nothing. A pair whose task is
+/// not in `tasks`, and a due that cannot be read, are left alone.
+///
+/// The result holds only pairs with something to send, in the order of `pairs`, each with the memory to keep once
+/// Slack took it and no task change: Slack was not read, so a change made there since the memory was written is not
+/// seen here. It waits for the next full [`plan`], where Slack wins as always. Only `tz` and `default_time` of
+/// `ctx` are read.
+#[must_use]
+pub fn push(tasks: &[Task], pairs: &[Paired], ctx: &Context<'_>) -> Vec<PairChange> {
+    let mut out = Vec::new();
+    for paired in pairs {
+        let Some(task) = tasks.iter().find(|task| task.id == paired.task_id) else { continue };
+        let m = paired.memory;
+        let mut update = TodoUpdate::default();
+        let remember = if task.deleted_at.is_some() {
+            if !m.done {
+                update.status = Some(TodoStatus::Completed);
+            }
+            // The due stays as remembered, as in the Trash rule of a full pass.
+            Memory { done: true, due: m.due }
+        } else {
+            let o_done = task.completed_at.is_some();
+            if o_done != m.done {
+                update.status = Some(if o_done { TodoStatus::Completed } else { TodoStatus::Pending });
+            }
+            let due = match task_due(task, ctx) {
+                Ok(due) if due != m.due => {
+                    update.date_due = Some(due.unwrap_or(0));
+                    due
+                }
+                _ => m.due,
+            };
+            Memory { done: o_done, due }
+        };
+        if update != TodoUpdate::default() {
+            out.push(PairChange {
+                todo_id: paired.todo_id.clone(),
+                task_id: paired.task_id.clone(),
+                slack: Some(update),
+                task: None,
+                remember: Some(remember),
+                task_if_refused: None,
+                remember_if_refused: None,
+            });
+        }
+    }
+    out
+}
+
+/// The origin of a task this service makes.
+fn slack_origin_of(id: String, url: Option<String>) -> Origin {
+    Origin { kind: ORIGIN_KIND.to_owned(), provider: Some(ORIGIN_PROVIDER.to_owned()), id: Some(id), url }
+}
+
+/// The channel and timestamp of a message, when both are there.
+fn message_of<'a>(channel_id: Option<&'a str>, message_ts: Option<&'a str>) -> Option<(&'a str, &'a str)> {
+    let channel = channel_id.filter(|id| !id.is_empty())?;
+    let message = message_ts.filter(|ts| !ts.is_empty())?;
+    Some((channel, message))
+}
+
+/// The [`message_key`] of a to-do of a message, when it names its channel and timestamp.
+fn todo_message_key(todo: &SlackTodo) -> Option<String> {
+    message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref()).map(|(channel, ts)| message_key(channel, ts))
+}
+
+/// A task's title and description from Slack's raw text: the cleaned first line (`Slack to-do` when there is no
+/// text), and a description that starts with the link into the Slack app for a message, followed by the full text
+/// when the title does not say it all.
+fn title_and_description(
+    raw: &str,
+    message: Option<(&str, &str)>,
+    team_id: &str,
+    names: &BTreeMap<String, String>,
+) -> (String, Option<String>) {
+    let (title, text) = text::title_and_description(raw, names);
+    let title = title.unwrap_or_else(|| UNTITLED.to_owned());
+    let link = message.map(|(channel, ts)| app_link(team_id, channel, ts));
+    let description = match (link, text) {
+        (Some(link), Some(text)) => Some(format!("{link}\n\n{text}")),
+        (Some(link), None) => Some(link),
+        (None, text) => text,
+    };
+    (title, description)
+}
+
+/// The Markdown link that opens a message in the Slack app. The https permalink opens a browser first; this one
+/// goes straight to the app.
+fn app_link(team_id: &str, channel_id: &str, message_ts: &str) -> String {
+    let (team, channel, message) = (encode(team_id), encode(channel_id), encode(message_ts));
+    format!("[{OPEN_IN_SLACK}](slack://channel?team={team}&id={channel}&message={message})")
 }
 
 /// `value` percent-encoded for a query: the unreserved characters of RFC 3986 pass, every other byte is `%XX`.

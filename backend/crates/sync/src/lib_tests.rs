@@ -1,6 +1,22 @@
-//! Unit tests for [`crate::plan`]: one pass over hand-made to-dos, tasks and memory, in Berlin's winter time (UTC+1).
+//! Unit tests for [`crate::plan`], [`crate::push`] and the task of a message: hand-made to-dos, tasks and memory, in
+//! Berlin's winter time (UTC+1).
 
-use crate::{Context, Creation, Memory, PairChange, Plan, Skip, SkipReason, plan};
+use crate::{
+    Context,
+    Creation,
+    Memory,
+    PairChange,
+    Paired,
+    Plan,
+    SavedMessage,
+    Skip,
+    SkipReason,
+    message_key,
+    plan,
+    push,
+    task_for_message,
+    task_of_message,
+};
 use erris::be;
 use erris::prelude::*;
 use jiff::tz::TimeZone;
@@ -811,5 +827,261 @@ fn a_trashed_task_without_memory_leaves_its_todo_alone() -> erris::Result<()> {
     let nothing = BTreeMap::new();
     let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[trashed], &ctx(&tz, &nothing));
     be::eq!(got, only_skips(vec![skip("T1", "k1", SkipReason::TrashedWithoutMemory)]))?;
+    Ok(())
+}
+
+/// The channel and timestamp of the message of [`message`].
+const CHANNEL: &str = "C024BE91L";
+const TS: &str = "1700000000.000100";
+const PERMALINK: &str = "https://acme.slack.com/archives/C024BE91L/p1700000000000100";
+const APP_LINK: &str = "[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=1700000000.000100)";
+
+/// A Slack origin with an address.
+fn origin_at(id: &str, url: Option<&str>) -> Option<Origin> {
+    Some(Origin {
+        kind: "import".into(),
+        provider: Some("slack".into()),
+        id: Some(id.into()),
+        url: url.map(str::to_owned),
+    })
+}
+
+/// A live, open task made for the message of [`message`] under its key.
+fn keyed(id: &str, created_at: i64) -> Task {
+    Task { created_at, origin: slack_origin(&message_key(CHANNEL, TS)), ..task(id, "unused") }
+}
+
+/// The key of a message is its channel and timestamp, prefixed. Mutations: the parts swapped, the prefix or a
+/// separator dropped.
+#[test]
+fn a_message_key_names_channel_and_timestamp() -> erris::Result<()> {
+    be::eq!(message_key("C1", "1700000000.000100"), "message:C1:1700000000.000100")?;
+    Ok(())
+}
+
+/// A to-do of a message pairs with a task made under the message's key; with a task under its id as well, the
+/// older one is the pair and the other a duplicate; a to-do without a channel does not pair by key; a task under
+/// the key of another message is gone. Mutations: the key not looked up (a second task made), the candidates of
+/// one rule taken before the oldest of both, the key built for a to-do missing its channel, a key task paired with
+/// any message to-do.
+#[test]
+fn a_todo_of_a_message_pairs_by_the_message_key() -> erris::Result<()> {
+    let tz = zone()?;
+    let memory = remembers(pending(None));
+    be::eq!(plan(&[message("Call Bob")], &[keyed("k1", 1)], &ctx(&tz, &memory)), empty())?;
+
+    let done = SlackTodo { status: TodoStatus::Completed, ..message("Call Bob") };
+    let by_id = Task { created_at: 2, ..task("k2", "T1") };
+    let got = plan(std::slice::from_ref(&done), &[by_id, keyed("k1", 1)], &ctx(&tz, &memory));
+    let patch = TaskPatch { completed_at: Some(Some(NOW_MS)), due: None };
+    let want = Plan {
+        create: Vec::new(),
+        pairs: vec![pair(None, Some(patch), Some(completed(None)))],
+        skipped: vec![skip("T1", "k2", SkipReason::DuplicateTask)],
+    };
+    be::eq!(got, want)?;
+
+    let no_channel = SlackTodo { channel_id: None, ..message("Call Bob") };
+    let got = plan(&[no_channel], &[keyed("k1", 1)], &ctx(&tz, &memory));
+    be::eq!(got.create.len(), 1)?;
+    be::eq!(got.skipped, vec![skip(&message_key(CHANNEL, TS), "k1", SkipReason::TodoGone)])?;
+
+    let other_key = message_key(CHANNEL, "1700000000.000999");
+    let other = Task { origin: slack_origin(&other_key), ..task("k9", "unused") };
+    let got = plan(&[message("Call Bob")], &[keyed("k1", 1), other], &ctx(&tz, &memory));
+    be::eq!(got, only_skips(vec![skip(&other_key, "k9", SkipReason::TodoGone)]))?;
+    Ok(())
+}
+
+/// A new task of a message to-do is made under the message's key, one of a manual to-do under the to-do's id, and
+/// both pair with their to-do on the next pass. Mutations: the to-do's id kept for a message, the key used for a
+/// manual to-do.
+#[test]
+fn a_new_task_of_a_message_is_made_under_its_key() -> erris::Result<()> {
+    let tz = zone()?;
+    let got = plan(&[message("Call Bob"), todo("T2", TodoStatus::Pending, None)], &[], &ctx(&tz, &NO_MEMORY));
+    let ids: Vec<Option<String>> = got.create.into_iter().map(|made| made.task.origin.id).collect();
+    be::eq!(ids, vec![Some(message_key(CHANNEL, TS)), Some("T2".to_owned())])?;
+    converges("a message", vec![message("Call Bob")], Vec::new(), BTreeMap::new())?;
+    converges("a manual to-do", vec![todo("T2", TodoStatus::Pending, None)], Vec::new(), BTreeMap::new())
+}
+
+/// The task of a message reads like the task of its to-do: the cleaned first line, the app link first, the text
+/// when it says more than the title, mentions by name; its origin is the key and the permalink, and it has no due.
+/// Mutations: the to-do rules not shared (no link, no `Slack to-do`, a raw mention), the key or the permalink left
+/// out of the origin, a description that repeats a one-line title.
+#[test]
+fn the_task_of_a_message_reads_like_the_task_of_its_todo() -> erris::Result<()> {
+    let saved = |text: &str, permalink: Option<&str>| {
+        SavedMessage {
+            channel_id: CHANNEL.into(),
+            message_ts: TS.into(),
+            text: text.into(),
+            permalink: permalink.map(str::to_owned),
+        }
+    };
+    let names = BTreeMap::from([("U1".to_owned(), "Ann".to_owned())]);
+    let made = |title: &str, description: String, url: Option<&str>| -> erris::Result<NewTask> {
+        let origin = be::some!(origin_at(&message_key(CHANNEL, TS), url))?;
+        Ok(NewTask { title: title.into(), description: Some(description), due: None, origin })
+    };
+
+    let got = task_for_message(&saved("Call Bob", Some(PERMALINK)), TEAM, &names);
+    be::eq!(got, made("Call Bob", APP_LINK.to_owned(), Some(PERMALINK))?)?;
+    let got = task_for_message(&saved("Call Bob\nabout the &lt;budget&gt;", Some(PERMALINK)), TEAM, &names);
+    be::eq!(got, made("Call Bob", format!("{APP_LINK}\n\nCall Bob\nabout the <budget>"), Some(PERMALINK))?)?;
+    let got = task_for_message(&saved("", Some(PERMALINK)), TEAM, &names);
+    be::eq!(got, made("Slack to-do", APP_LINK.to_owned(), Some(PERMALINK))?)?;
+    let got = task_for_message(&saved("<@U1> call Bob", Some(PERMALINK)), TEAM, &names);
+    be::eq!(got, made("@Ann call Bob", APP_LINK.to_owned(), Some(PERMALINK))?)?;
+    let got = task_for_message(&saved("Call Bob", None), TEAM, &names);
+    be::eq!(got, made("Call Bob", APP_LINK.to_owned(), None)?)?;
+    Ok(())
+}
+
+/// The task of a message is found by its key, or by its permalink for a task made from a to-do before the key
+/// existed; of several the oldest; never one in the Trash, one of another provider, or by an address the caller
+/// does not have. Mutations: the permalink rule dropped, the newest picked, a tombstone returned, any origin with
+/// the address accepted, `None` matching a task without an address.
+#[test]
+fn the_task_of_a_message_is_found_by_key_or_permalink() -> erris::Result<()> {
+    let found = |tasks: &[Task], permalink: Option<&str>| {
+        task_of_message(tasks, CHANNEL, TS, permalink).map(|task| task.id.clone())
+    };
+    let by_key = keyed("k1", 2);
+    let legacy = Task { origin: origin_at("Topaque", Some(PERMALINK)), ..task("k2", "unused") };
+    let no_address = Task { origin: origin_at("Topaque", None), ..task("k3", "unused") };
+
+    be::eq!(found(std::slice::from_ref(&by_key), Some(PERMALINK)), Some("k1".to_owned()))?;
+    be::eq!(found(std::slice::from_ref(&legacy), Some(PERMALINK)), Some("k2".to_owned()))?;
+    be::eq!(found(&[by_key.clone(), legacy.clone()], Some(PERMALINK)), Some("k2".to_owned()))?;
+    be::eq!(found(&[Task { deleted_at: Some(3), ..by_key.clone() }], Some(PERMALINK)), None)?;
+    let jira =
+        Origin { provider: Some("jira".into()), ..be::some!(origin_at(&message_key(CHANNEL, TS), Some(PERMALINK)))? };
+    be::eq!(found(&[Task { origin: Some(jira), ..task("k4", "unused") }], Some(PERMALINK)), None)?;
+    be::eq!(found(&[legacy, no_address], None), None)?;
+    Ok(())
+}
+
+fn paired(todo_id: &str, task_id: &str, memory: Memory) -> Paired {
+    Paired { todo_id: todo_id.into(), task_id: task_id.into(), memory }
+}
+
+/// What [`push`] sends for one pair: a Slack update and the memory to keep, never a task change.
+fn pushed(todo_id: &str, task_id: &str, update: TodoUpdate, remember: Memory) -> PairChange {
+    PairChange {
+        todo_id: todo_id.into(),
+        task_id: task_id.into(),
+        slack: Some(update),
+        task: None,
+        remember: Some(remember),
+        task_if_refused: None,
+        remember_if_refused: None,
+    }
+}
+
+/// A task with a done state and a due, paired with `T1`.
+fn changed(completed_at: Option<i64>, due: Option<Due>) -> Task {
+    Task { completed_at, due, ..task("k1", "T1") }
+}
+
+/// What changed on a task reaches Slack without Slack's list: done state, due (in its own zone or date-only at the
+/// default time), a cleared due, both at once; an unreadable due, an unchanged task, a pair whose task is missing,
+/// and a trashed task whose to-do was completed already send nothing; the Trash completes a pending one. Mutations:
+/// the status inverted or always sent, the due read in UTC or `default_time` ignored, a clear sent as `None`, two
+/// changes for one pair, an unreadable due read as cleared, the Trash ignored or repeated, a missing task read as
+/// trashed, the due of a trashed pair forgotten, a task patch planned, the order of `pairs` lost.
+#[test]
+fn push_sends_what_changed_in_opentodo() -> erris::Result<()> {
+    let tz = zone()?;
+    let at = secs("2026-12-12T08:30:00Z")?;
+    let on_time = Some(berlin("2026-12-12", "09:30"));
+    let one = |task: Task, memory: Memory| push(&[task], &[paired("T1", "k1", memory)], &ctx(&tz, &NO_MEMORY));
+    let status = |status: TodoStatus| TodoUpdate { status: Some(status), date_due: None };
+    let due_to = |secs: i64| TodoUpdate { status: None, date_due: Some(secs) };
+
+    be::eq!(
+        one(changed(Some(5), None), pending(None)),
+        vec![pushed("T1", "k1", status(TodoStatus::Completed), completed(None))]
+    )?;
+    be::eq!(
+        one(changed(None, None), completed(None)),
+        vec![pushed("T1", "k1", status(TodoStatus::Pending), pending(None))]
+    )?;
+    let new_york = secs("2026-12-14T15:15:00Z")?;
+    be::eq!(
+        one(changed(None, Some(due("2026-12-14", Some("10:15"), Some("America/New_York")))), pending(Some(at))),
+        vec![pushed("T1", "k1", due_to(new_york), pending(Some(new_york)))]
+    )?;
+    let date_only = secs("2026-12-15T08:00:00Z")?;
+    be::eq!(
+        one(changed(None, Some(due("2026-12-15", None, None))), pending(Some(at))),
+        vec![pushed("T1", "k1", due_to(date_only), pending(Some(date_only)))]
+    )?;
+    be::eq!(one(changed(None, None), pending(Some(at))), vec![pushed("T1", "k1", due_to(0), pending(None))])?;
+    let both = TodoUpdate { status: Some(TodoStatus::Completed), date_due: Some(date_only) };
+    be::eq!(
+        one(changed(Some(5), Some(due("2026-12-15", None, None))), pending(Some(at))),
+        vec![pushed("T1", "k1", both, completed(Some(date_only)))]
+    )?;
+    let unreadable = Some(due("2026-12-12", Some("09:30"), Some("Mars/Olympus_Mons")));
+    be::eq!(one(changed(None, unreadable.clone()), pending(Some(at))), Vec::new())?;
+    be::eq!(
+        one(changed(Some(5), unreadable), pending(Some(at))),
+        vec![pushed("T1", "k1", status(TodoStatus::Completed), completed(Some(at)))]
+    )?;
+    be::eq!(one(changed(None, on_time.clone()), pending(Some(at))), Vec::new())?;
+
+    let trashed = Task { deleted_at: Some(10), ..changed(None, None) };
+    be::eq!(
+        one(trashed.clone(), pending(Some(at))),
+        vec![pushed("T1", "k1", status(TodoStatus::Completed), completed(Some(at)))]
+    )?;
+    be::eq!(one(trashed, completed(Some(at))), Vec::new())?;
+    be::eq!(push(&[], &[paired("T1", "k1", pending(None))], &ctx(&tz, &NO_MEMORY)), Vec::new())?;
+
+    let second = Task { completed_at: Some(5), ..task("k2", "T2") };
+    let tasks = [changed(Some(5), on_time), second];
+    let pairs =
+        [paired("T2", "k2", pending(None)), paired("T9", "k9", pending(None)), paired("T1", "k1", pending(Some(at)))];
+    be::eq!(
+        push(&tasks, &pairs, &ctx(&tz, &NO_MEMORY)),
+        vec![
+            pushed("T2", "k2", status(TodoStatus::Completed), completed(None)),
+            pushed("T1", "k1", status(TodoStatus::Completed), completed(Some(at))),
+        ]
+    )?;
+    Ok(())
+}
+
+/// What push sent and remembered is what the next full pass finds, so that pass changes nothing: the two paths do
+/// not undo each other. Mutations: a memory from push that disagrees with what was sent (a due not floored to
+/// Slack's form, the Trash memory taking the task's due), a cleared due remembered as `0`.
+#[test]
+fn a_full_pass_after_push_changes_nothing() -> erris::Result<()> {
+    let tz = zone()?;
+    let at = secs("2026-12-12T08:30:00Z")?;
+    let on_time = Some(berlin("2026-12-12", "09:30"));
+    let scenarios = [
+        (
+            "completed and moved",
+            TodoStatus::Pending,
+            changed(Some(5), Some(due("2026-12-14", Some("10:15"), Some("America/New_York")))),
+            pending(Some(at)),
+        ),
+        ("date only", TodoStatus::Pending, changed(None, Some(due("2026-12-15", None, None))), pending(Some(at))),
+        ("cleared", TodoStatus::Pending, changed(None, None), pending(Some(at))),
+        ("reopened", TodoStatus::Completed, changed(None, on_time), completed(Some(at))),
+        ("trashed", TodoStatus::Pending, Task { deleted_at: Some(10), ..changed(None, None) }, pending(Some(at))),
+    ];
+    for (name, status, task, remembered) in scenarios {
+        let mut todos = vec![todo("T1", status, Some(at))];
+        let mut tasks = vec![task];
+        let mut memory = remembers(remembered);
+        let sent = push(&tasks, &[paired("T1", "k1", remembered)], &ctx(&tz, &memory));
+        be::sure!(!sent.is_empty(), "{name}: push sent nothing")?;
+        apply(&mut todos, &mut tasks, &mut memory, &only_pairs(sent))?;
+        be::eq!(plan(&todos, &tasks, &ctx(&tz, &memory)), empty(), "{name}")?;
+    }
     Ok(())
 }
