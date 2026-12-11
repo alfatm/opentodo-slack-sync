@@ -1,9 +1,10 @@
-//! The OpenTodo REST client: tasks, projects and custom field definitions, for one account's API token.
+//! The OpenTodo REST client: tasks, projects, custom field definitions and accounts, for one account's API token.
 //!
 //! - Every method is one request (two for an `ensure_*` that has to create), never retried: the caller's next pass is
 //!   the retry.
 //! - A refusal (any status outside 2xx) is an error naming the method, the path and the status, with OpenTodo's
-//!   `code` and `message` when its body carries them. No error and no `Debug` output names the token.
+//!   `code` and `message` when its body carries them. No error and no `Debug` output names the token. [`dead_token`]
+//!   tells a refusal of the token itself from a failure that may pass.
 //! - A task is read in the shape a pass needs ([`model::Task`]); members OpenTodo leaves out or sends as `null` read as
 //!   absent, and members this client does not know are ignored.
 
@@ -23,6 +24,24 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The `workspace_id` of a field definition every project can use.
 const GLOBAL_WORKSPACE: &str = "*";
+
+/// The account a token belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+}
+
+/// One account of the server, as its administrators see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    /// `status == "active"`: a deactivated account, or one whose status the server left out, is not.
+    pub active: bool,
+}
 
 /// A client of one OpenTodo server under one account's API token.
 pub struct Client {
@@ -157,11 +176,54 @@ impl FieldWire {
     }
 }
 
+/// `GET /me`.
+#[derive(Deserialize)]
+struct MeWire {
+    user: AccountWire,
+}
+
+/// An account as `GET /me` and `GET /users` send it.
+#[derive(Deserialize)]
+struct AccountWire {
+    id: String,
+    email: String,
+    name: Option<String>,
+    status: Option<String>,
+}
+
+/// `GET /users`.
+#[derive(Deserialize)]
+struct UserList {
+    users: Vec<AccountWire>,
+}
+
 /// What a create answers that this client reads.
 #[derive(Deserialize)]
 struct Created {
     id: String,
 }
+
+/// OpenTodo's refusal of one request. The status stays a value rather than only text, so [`dead_token`] reads it
+/// and never a number that happens to stand in a path or a message.
+#[derive(Debug)]
+struct Refused {
+    what: String,
+    status: StatusCode,
+    /// OpenTodo's `code` and `message`, when the body is its error shape.
+    detail: Option<RefusalBody>,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { what, status, detail } = self;
+        match detail {
+            Some(RefusalBody { code, message }) => write!(f, "OpenTodo refused {what}: {status}, {code}: {message}"),
+            None => write!(f, "OpenTodo refused {what}: {status}"),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// OpenTodo's refusal body: `{"error":{"code","message"}}`.
 #[derive(Deserialize)]
@@ -169,7 +231,7 @@ struct Refusal {
     error: RefusalBody,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct RefusalBody {
     #[serde(default)]
     code: String,
@@ -285,6 +347,29 @@ impl Client {
         Ok(created.id)
     }
 
+    /// The account of this client's token.
+    pub async fn me(&self) -> erris::Result<Account> {
+        let (request, what) = self.request(Method::GET, &["me"], None)?;
+        let me: MeWire = self.send(request, &what).await?;
+        let AccountWire { id, email, name, status: _ } = me.user;
+        Ok(Account { id, email, name: name.unwrap_or_default() })
+    }
+
+    /// Every account of the server, oldest first as the server answers. Takes a token of an owner or admin with the
+    /// `admin` scope; with any other token the server's refusal is an ordinary error.
+    pub async fn list_users(&self) -> erris::Result<Vec<User>> {
+        let (request, what) = self.request(Method::GET, &["users"], None)?;
+        let list: UserList = self.send(request, &what).await?;
+        let users = list
+            .users
+            .into_iter()
+            .map(|AccountWire { id, email, name, status }| {
+                User { id, email, name: name.unwrap_or_default(), active: status.as_deref() == Some("active") }
+            })
+            .collect();
+        Ok(users)
+    }
+
     /// A request to `segments` under `/api/v1`, each one escaped, and the words that name it in an error.
     fn request(
         &self,
@@ -326,11 +411,15 @@ fn oldest(a: (Option<i64>, &String), b: (Option<i64>, &String)) -> std::cmp::Ord
 
 /// OpenTodo's refusal of `what`: the status, with its `code` and `message` when the body is OpenTodo's error shape.
 fn refused(what: &str, status: StatusCode, body: &[u8]) -> erris::Report {
-    let refusal = serde_json::from_slice::<Refusal>(body).ok();
-    match refusal {
-        Some(Refusal { error: RefusalBody { code, message } }) => {
-            erris::report!("OpenTodo refused {what}: {status}, {code}: {message}")
-        }
-        None => erris::report!("OpenTodo refused {what}: {status}"),
-    }
+    let detail = serde_json::from_slice::<Refusal>(body).ok().map(|refusal| refusal.error);
+    erris::Report::from_error(Refused { what: what.to_owned(), status, detail })
+}
+
+/// Whether `error`, from any method of [`Client`], says the token itself no longer works: OpenTodo answered 401
+/// because the token was deleted or revoked or its account deactivated. Asking again with it is pointless. A 403
+/// (the token lacks a right), any other refusal and a failure to reach the server are not a dead token: they may
+/// pass. Context added around the error does not hide it.
+#[must_use]
+pub fn dead_token(error: &erris::Report) -> bool {
+    error.unwrap_recursive::<Refused>().is_some_and(|refused| refused.status == StatusCode::UNAUTHORIZED)
 }

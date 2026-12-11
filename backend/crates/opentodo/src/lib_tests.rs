@@ -1,7 +1,7 @@
 //! Unit tests for the client: each method against a loopback stand-in for OpenTodo that records what it was sent and
 //! answers as scripted.
 
-use crate::Client;
+use crate::{Account, Client, User, dead_token};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -355,5 +355,138 @@ async fn ensure_text_field_reuses_creates_and_refuses_a_foreign_one() -> erris::
         assert!(said.contains(name) && said.contains("not a global text field"), "{said}");
         assert_eq!(calls(&requests).await, vec!["GET /api/v1/fields"]);
     }
+    Ok(())
+}
+
+/// `me` reads the account's id, email and name, a missing name as the empty string, ignoring the rest of the answer;
+/// an answer without `user.id` is an error. The request is `GET /api/v1/me` with the bearer token. Mutations: `name`
+/// made required; a member read from the wrong key; a missing `id` defaulted instead of refused; the wrong path; the
+/// token not sent.
+#[tokio::test]
+async fn me_reads_the_account_of_the_token() -> erris::Result<()> {
+    let answer = json!({
+        "user": { "id": "d80e", "email": "ann@example.com", "name": "Ann", "role": "member" },
+        "mfa": { "enabled": false }
+    });
+    let (base, requests) = stand_in(vec![("GET /api/v1/me", ok(answer))]).await?;
+    let account = Client::new(&base, TOKEN)?.me().await?;
+    assert_eq!(account, Account { id: "d80e".into(), email: "ann@example.com".into(), name: "Ann".into() });
+    let seen = seen(&requests).await;
+    be::len!(seen, 1)?;
+    let first = be::some!(seen.into_iter().next())?;
+    assert_eq!(first.call, "GET /api/v1/me");
+    assert_eq!(first.authorization, Some(format!("Bearer {TOKEN}")));
+
+    let nameless = json!({ "user": { "id": "d81e", "email": "bob@example.com", "role": "member" } });
+    let (base, _) = stand_in(vec![("GET /api/v1/me", ok(nameless))]).await?;
+    let account = Client::new(&base, TOKEN)?.me().await?;
+    assert_eq!(account, Account { id: "d81e".into(), email: "bob@example.com".into(), name: String::new() });
+
+    let idless = json!({ "user": { "email": "bob@example.com", "name": "Bob" } });
+    let (base, _) = stand_in(vec![("GET /api/v1/me", ok(idless))]).await?;
+    let failed = Client::new(&base, TOKEN)?.me().await;
+    let report = be::err!(failed)?;
+    let said = format!("{report:?}");
+    assert!(said.contains("GET /api/v1/me") && said.contains("`id`"), "{said}");
+    Ok(())
+}
+
+/// `list_users` keeps the server's order and counts an account active only for `"status":"active"`; a deactivated
+/// account and one without a status are not. A 403 is an error naming the status and OpenTodo's code. Mutations: the
+/// list sorted or reversed; `active` read as "status is not deactivated" (a missing status then counts active) or as
+/// "status present"; a refusal read as an empty list.
+#[tokio::test]
+async fn list_users_keeps_order_and_counts_only_active_status_active() -> erris::Result<()> {
+    let users = json!({ "users": [
+        { "id": "u2", "email": "owner@example.com", "name": "Owner", "role": "owner",
+          "createdAt": 1760000000000_i64, "lastLoginAt": 1760090000000_i64, "status": "active" },
+        { "id": "u1", "email": "gone@example.com", "name": "Gone", "status": "deactivated" },
+        { "id": "u3", "email": "quiet@example.com" }
+    ] });
+    let (base, requests) = stand_in(vec![("GET /api/v1/users", ok(users))]).await?;
+    let listed = Client::new(&base, TOKEN)?.list_users().await?;
+    let user = |id: &str, email: &str, name: &str, active| {
+        User { id: id.into(), email: email.into(), name: name.into(), active }
+    };
+    let want = vec![
+        user("u2", "owner@example.com", "Owner", true),
+        user("u1", "gone@example.com", "Gone", false),
+        user("u3", "quiet@example.com", "", false),
+    ];
+    assert_eq!(listed, want);
+    assert_eq!(calls(&requests).await, vec!["GET /api/v1/users"]);
+
+    let refusal = json!({ "error": { "code": "insufficient_scope", "message": "the token lacks the admin scope" } });
+    let forbidden = Answer { status: StatusCode::FORBIDDEN, body: refusal.to_string() };
+    let (base, _) = stand_in(vec![("GET /api/v1/users", forbidden)]).await?;
+    let failed = Client::new(&base, TOKEN)?.list_users().await;
+    let report = be::err!(failed)?;
+    let said = report.to_string();
+    assert!(said.contains("403") && said.contains("insufficient_scope"), "{said}");
+    Ok(())
+}
+
+/// `dead_token` is true for a 401 from any method, also under added context, and false for a 403, for a 400 whose
+/// path and message carry the text `401`, for a 500, for a 502 that is not JSON and for a refused connection.
+/// Mutations: the status read from the error's text (the 400 then counts); any refusal counted dead (the 403 then
+/// counts); any error counted dead (the refused connection then counts); the 401 recognised only from one method or
+/// lost under context.
+#[tokio::test]
+async fn dead_token_is_a_401_and_nothing_else() -> erris::Result<()> {
+    let unauthorized = json!({ "error": { "code": "unauthorized", "message": "authentication required" } });
+    let dead = Answer { status: StatusCode::UNAUTHORIZED, body: unauthorized.to_string() };
+    let (base, _) = stand_in(vec![
+        ("GET /api/v1/me", dead.clone()),
+        ("GET /api/v1/tasks", dead.clone()),
+        ("PATCH /api/v1/tasks/t1", dead),
+    ])
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    let patch = TaskPatch { completed_at: Some(Some(1)), ..TaskPatch::default() };
+
+    let failed = client.me().await;
+    let report = be::err!(failed)?;
+    assert!(dead_token(&report), "{report:?}");
+    let wrapped = report.with_message("checking whose token this is");
+    assert!(dead_token(&wrapped), "{wrapped:?}");
+    let failed = client.list_tasks().await;
+    let report = be::err!(failed)?;
+    assert!(dead_token(&report), "{report:?}");
+    let failed = client.patch_task("t1", &patch).await;
+    let report = be::err!(failed)?;
+    assert!(dead_token(&report), "{report:?}");
+
+    let forbidden = json!({ "error": { "code": "forbidden", "message": "admins only" } });
+    let invalid = json!({ "error": { "code": "invalid_input", "message": "due 401 is not a date" } });
+    let (base, _) = stand_in(vec![
+        ("GET /api/v1/users", Answer { status: StatusCode::FORBIDDEN, body: forbidden.to_string() }),
+        ("PATCH /api/v1/tasks/t401", Answer { status: StatusCode::BAD_REQUEST, body: invalid.to_string() }),
+        ("GET /api/v1/me", Answer { status: StatusCode::INTERNAL_SERVER_ERROR, body: "{}".into() }),
+        ("GET /api/v1/tasks", Answer { status: StatusCode::BAD_GATEWAY, body: "<html>401</html>".into() }),
+    ])
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+
+    let failed = client.list_users().await;
+    let report = be::err!(failed)?;
+    assert!(!dead_token(&report), "{report:?}");
+    let failed = client.patch_task("t401", &patch).await;
+    let report = be::err!(failed)?;
+    let said = report.to_string();
+    assert!(said.contains("400") && said.contains("401"), "{said}");
+    assert!(!dead_token(&report), "{report:?}");
+    let failed = client.me().await;
+    let report = be::err!(failed)?;
+    assert!(!dead_token(&report), "{report:?}");
+    let failed = client.list_tasks().await;
+    let report = be::err!(failed)?;
+    assert!(!dead_token(&report), "{report:?}");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let closed = format!("http://{}", listener.local_addr()?);
+    drop(listener);
+    let failed = Client::new(&closed, TOKEN)?.me().await;
+    let report = be::err!(failed)?;
+    assert!(!dead_token(&report), "{report:?}");
     Ok(())
 }
