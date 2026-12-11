@@ -19,7 +19,8 @@ A Rust workspace, crates flat under `backend/crates`, each depending only on the
 
 ## Rules
 
-- `just check` is the one check; run it before handing anything on. Tests run through `cargo nextest`, never
+- `just check` is the one check; run it before handing anything on, and `just test-db` after a change to `store`
+  or `server`. CI runs neither: it only builds the image of a new version. Tests run through `cargo nextest`, never
   plain `cargo test`. Tools come from mise (`mise.toml`), the compiler from `rust-toolchain.toml`: never name a
   toolchain on a command.
 - No panic reaches production or a test: no `unwrap`, `expect`, `panic!`, indexing or slicing. A failure is an
