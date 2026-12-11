@@ -5,6 +5,7 @@ use crate::config::Zone;
 use erris::prelude::*;
 use jiff::Timestamp;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use sync::{Context, Memory, PairChange, Plan};
 
 pub struct Sides {
@@ -14,9 +15,42 @@ pub struct Sides {
     pub team_id: String,
     pub zone: Zone,
     pub dry_run: bool,
-    /// Slack user ids to names, looked up once per process; `None` for an id Slack could not name, so it is not
-    /// asked about on every pass.
-    pub names: tokio::sync::Mutex<BTreeMap<String, Option<String>>>,
+    pub names: Arc<Names>,
+}
+
+/// Slack user ids to names, looked up once per process and shared by every pass and command; `None` for an id Slack
+/// could not name, so it is not asked about again.
+#[derive(Default)]
+pub struct Names {
+    known: tokio::sync::Mutex<BTreeMap<String, Option<String>>>,
+}
+
+impl Names {
+    /// The names of `ids` and of everyone named before, by id. A lookup that fails leaves the id in the text: a task
+    /// with an id in its title is better than no task.
+    pub async fn of(&self, slack: &slack::Client, ids: Vec<String>) -> BTreeMap<String, String> {
+        let mut known = self.known.lock().await;
+        let mut complained = false;
+        for id in ids {
+            if known.contains_key(&id) {
+                continue;
+            }
+            let looked_up = slack.user_name(&id).await;
+            let name = match looked_up {
+                Ok(name) => name,
+                Err(report) => {
+                    // One line per call, not one per mention: without the scope every lookup fails alike.
+                    if !complained {
+                        tracing::warn!(user = %id, error = ?report, "a mentioned user could not be named");
+                        complained = true;
+                    }
+                    None
+                }
+            };
+            known.insert(id, name);
+        }
+        known.iter().filter_map(|(id, name)| name.clone().map(|name| (id.clone(), name))).collect()
+    }
 }
 
 /// What a pass did, for the log line and the health answer.
@@ -53,7 +87,8 @@ impl Sides {
         // OpenTodo is read first, so a pass whose two tokens are both dead is told apart by OpenTodo's refusal.
         let tasks = self.opentodo.list_tasks().await.wrap_report("listing the OpenTodo tasks")?;
         let todos = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
-        let names = self.names_for(&todos).await;
+        let mentioned = todos.iter().flat_map(|todo| sync::mentioned_users(&todo.title)).collect();
+        let names = self.names.of(&self.slack, mentioned).await;
         let ctx = Context {
             tz: &self.zone.tz,
             tz_name: &self.zone.name,
@@ -71,32 +106,6 @@ impl Sides {
             return Ok(describe(&plan));
         }
         Ok(self.send(&plan, remembered).await)
-    }
-
-    /// The names of the users the to-dos mention. A lookup that fails leaves the id in the text: a task with an
-    /// id in its title is better than no task.
-    async fn names_for(&self, todos: &[model::SlackTodo]) -> BTreeMap<String, String> {
-        let mut known = self.names.lock().await;
-        let mut complained = false;
-        for id in todos.iter().flat_map(|todo| sync::mentioned_users(&todo.title)) {
-            if known.contains_key(&id) {
-                continue;
-            }
-            let looked_up = self.slack.user_name(&id).await;
-            let name = match looked_up {
-                Ok(name) => name,
-                Err(report) => {
-                    // One line per pass, not one per mention: without the scope every lookup fails alike.
-                    if !complained {
-                        tracing::warn!(user = %id, error = ?report, "a mentioned user could not be named");
-                        complained = true;
-                    }
-                    None
-                }
-            };
-            known.insert(id, name);
-        }
-        known.iter().filter_map(|(id, name)| name.clone().map(|name| (id.clone(), name))).collect()
     }
 
     async fn send(&self, plan: &Plan, remembered: &mut Vec<Remembered>) -> Outcome {
@@ -175,8 +184,8 @@ impl Sides {
 /// A dry run's answer: the same counts, with every item logged and nothing sent.
 fn describe(plan: &Plan) -> Outcome {
     for creation in &plan.create {
-        let (todo, title) = (&creation.todo_id, &creation.task.title);
-        tracing::info!(%todo, %title, "dry run: would create a task");
+        let todo = &creation.todo_id;
+        tracing::info!(%todo, "dry run: would create a task");
     }
     for pair in &plan.pairs {
         let (todo, task) = (&pair.todo_id, &pair.task_id);

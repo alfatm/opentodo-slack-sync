@@ -1,25 +1,32 @@
-//! `opentodo-slack-sync`: configuration, the sync and invitation loops, and the HTTP server of health and the connect
-//! flow.
+//! `opentodo-slack-sync`: configuration, the Socket Mode loop of what people ask, the OpenTodo watch, the invitation
+//! loop, and the HTTP server of health and the connect flow.
 
+mod commands;
 mod config;
 mod fleet;
 mod invite;
 mod pass;
+mod socket;
 mod web;
 
+#[cfg(test)]
+mod commands_tests;
 #[cfg(test)]
 mod fleet_tests;
 #[cfg(test)]
 mod invite_tests;
+#[cfg(test)]
+mod test_rig;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod web_tests;
 
 use clap::{Parser, Subcommand};
+use commands::Commands;
 use config::Env;
 use erris::prelude::*;
-use fleet::Fleet;
+use fleet::{Clock, Fleet};
 use invite::Inviter;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
@@ -38,7 +45,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Migrate the database, then serve the connect flow and sync every connection on a timer until stopped.
+    /// Migrate the database, then serve the connect flow, answer what people ask in Slack and watch OpenTodo until
+    /// stopped.
     Run,
 }
 
@@ -64,13 +72,14 @@ async fn run(env: &Env) -> erris::Result<()> {
         &env.slack.authorize_url,
         &env.slack.client_id,
         &env.slack.client_secret,
-        invitations.map(|(bot, _)| bot),
+        env.bot_token(),
     )?);
 
-    // No pass finished for three periods is a stall worth a restart; one failed round is the database being away.
-    let poll_seconds = env.poll_seconds.max(5);
-    // The longest one pass may take (fleet's timeout) is inside the window, or a single slow person would read as a
-    // stall.
+    // No watch round finished for three periods is a stall worth a restart; one failed round is the database being
+    // away.
+    let poll_seconds = env.opentodo.poll_seconds.max(10);
+    // The longest one person may hold a round (fleet's timeout) is inside the window, or a single slow person would
+    // read as a stall.
     let stale_after = i64::try_from(poll_seconds.saturating_mul(3).saturating_add(240)).unwrap_or(i64::MAX);
     let last_round = Arc::new(AtomicI64::new(0));
     let health = web::Health { last_round: Arc::clone(&last_round), stale_after };
@@ -91,16 +100,26 @@ async fn run(env: &Env) -> erris::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt()).wrap_report("listening for SIGINT")?;
     let (stop, stopped) = watch::channel(false);
 
-    let fleet = Fleet::new(
+    let fleet = Arc::new(Fleet::new(
         fleet::Settings {
             slack_api_url: env.slack.api_url.clone(),
             opentodo_url: env.opentodo.url.clone(),
             zone,
             dry_run: env.dry_run,
+            cooldown: Duration::from_secs(env.sync_cooldown_seconds),
         },
         last_round,
-    );
-    let syncing = tokio::spawn(fleet::run(fleet, store.clone(), Duration::from_secs(poll_seconds), stopped.clone()));
+        Clock::default(),
+    ));
+    let watching = tokio::spawn(fleet::watch(
+        Arc::clone(&fleet),
+        store.clone(),
+        Duration::from_secs(poll_seconds),
+        stopped.clone(),
+    ));
+    let commands = Commands::new(fleet, store.clone(), Arc::clone(&app), &public.origin);
+    let listening =
+        tokio::spawn(socket::run(commands, env.slack.api_url.clone(), env.slack.app_token.clone(), stopped.clone()));
     let invite_seconds = env.invite_seconds.max(60);
     let inviting = match invitations {
         Some((_, admin_token)) => {
@@ -111,6 +130,7 @@ async fn run(env: &Env) -> erris::Result<()> {
     };
     tracing::info!(
         poll_seconds,
+        sync_cooldown_seconds = env.sync_cooldown_seconds,
         invitations = inviting.is_some(),
         invite_seconds,
         dry_run = env.dry_run,
@@ -123,9 +143,13 @@ async fn run(env: &Env) -> erris::Result<()> {
         _ = interrupt.recv() => {},
     }
     stop.send_replace(true);
-    let synced = syncing.await;
-    if let Some(failure) = synced.err() {
-        tracing::warn!(error = %failure, "the sync loop ended abnormally");
+    let watched = watching.await;
+    if let Some(failure) = watched.err() {
+        tracing::warn!(error = %failure, "the OpenTodo watch ended abnormally");
+    }
+    let listened = listening.await;
+    if let Some(failure) = listened.err() {
+        tracing::warn!(error = %failure, "the Socket Mode loop ended abnormally");
     }
     if let Some(inviting) = inviting {
         let invited = inviting.await;

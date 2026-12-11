@@ -4,18 +4,20 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use erris::prelude::*;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use store::Store;
 
 /// One request a stand-in received.
 #[derive(Debug, Clone)]
 pub struct Seen {
+    pub method: Method,
     pub path: String,
     pub query: Option<String>,
     pub authorization: Option<String>,
@@ -46,11 +48,14 @@ pub type Log = Arc<Mutex<Vec<Seen>>>;
 struct Stand {
     script: Script,
     log: Log,
+    /// How long each answer waits before it is sent.
+    pace: Duration,
 }
 
-async fn handle(State(stand): State<Stand>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+async fn handle(State(stand): State<Stand>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let raw = String::from_utf8_lossy(&body).into_owned();
     let seen = Seen {
+        method,
         path: uri.path().to_owned(),
         query: uri.query().map(str::to_owned),
         authorization: headers.get("authorization").and_then(|value| value.to_str().ok()).map(str::to_owned),
@@ -59,15 +64,28 @@ async fn handle(State(stand): State<Stand>, uri: Uri, headers: HeaderMap, body: 
     };
     let (status, answer) = (stand.script)(&seen);
     stand.log.lock().unwrap_or_else(PoisonError::into_inner).push(seen);
+    tokio::time::sleep(stand.pace).await;
+    if status == StatusCode::NO_CONTENT {
+        return status.into_response();
+    }
     (status, [("content-type", "application/json")], answer.to_string()).into_response()
 }
 
-/// Serves `script` on a loopback port: its base address (`http://127.0.0.1:<port>`) and the log of what it saw.
+/// Serves `script` on a loopback port: its base address (`http://127.0.0.1:<port>`) and the log of what it saw. A
+/// 204 is sent without a body.
 pub async fn stand_in(
     script: impl Fn(&Seen) -> (StatusCode, Value) + Send + Sync + 'static,
 ) -> erris::Result<(String, Log)> {
+    paced_stand_in(script, Duration::ZERO).await
+}
+
+/// [`stand_in`], each answer sent `pace` after its request arrived, so requests of concurrent callers overlap.
+pub async fn paced_stand_in(
+    script: impl Fn(&Seen) -> (StatusCode, Value) + Send + Sync + 'static,
+    pace: Duration,
+) -> erris::Result<(String, Log)> {
     let log: Log = Arc::default();
-    let stand = Stand { script: Arc::new(script), log: Arc::clone(&log) };
+    let stand = Stand { script: Arc::new(script), log: Arc::clone(&log), pace };
     let base = serve(Router::new().fallback(handle).with_state(stand)).await?;
     Ok((base, log))
 }
