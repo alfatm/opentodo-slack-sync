@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 mod lib_tests;
+mod text;
 
 /// The origin `kind` and `provider` of a task this service created.
 const ORIGIN_KIND: &str = "import";
@@ -166,13 +167,15 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
         return;
     }
     let s_due = slack_due(todo);
-    let title = if todo.title.trim().is_empty() { UNTITLED.to_owned() } else { todo.title.clone() };
+    let (title, description) = text::title_and_description(&todo.title);
+    let title = title.unwrap_or_else(|| UNTITLED.to_owned());
     // A due jiff cannot hold is left off the task; the memory keeps Slack's value, so later passes leave the due
     // alone instead of clearing it in Slack.
     let due = s_due.and_then(|secs| to_task(secs, ctx));
     let memory = Memory { done: false, due: s_due };
     out.create.push(NewTask {
         title,
+        description,
         project_id: ctx.project_id.to_owned(),
         due,
         origin: Origin {

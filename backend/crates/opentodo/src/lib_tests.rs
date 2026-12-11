@@ -214,6 +214,7 @@ async fn create_task_leaves_out_what_is_unset() -> erris::Result<()> {
     let client = Client::new(&base, TOKEN)?;
     let new = NewTask {
         title: "From slack".into(),
+        description: None,
         project_id: "p1".into(),
         due: None,
         origin: slack_origin(),
@@ -230,11 +231,12 @@ async fn create_task_leaves_out_what_is_unset() -> erris::Result<()> {
 
     let (base, requests) = stand_in(vec![("POST /api/v1/tasks", created(bare_task("t10")))]).await?;
     let due = Due { date: "2026-12-12".into(), time: Some("10:30".into()), tz: Some("Europe/Moscow".into()) };
-    let dated = NewTask { due: Some(due), fields: BTreeMap::new(), ..new };
+    let dated = NewTask { due: Some(due), description: Some("all of it".into()), fields: BTreeMap::new(), ..new };
     Client::new(&base, TOKEN)?.create_task(&dated).await?;
     let body = only_body(&requests).await?;
     assert_eq!(body.get("due"), Some(&json!({ "date": "2026-12-12", "time": "10:30", "tz": "Europe/Moscow" })));
     assert_eq!(body.get("fields"), None);
+    assert_eq!(body.get("description"), Some(&json!("all of it")));
     Ok(())
 }
 

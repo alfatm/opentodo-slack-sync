@@ -21,7 +21,7 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
 
 | Situation | Result |
 |---|---|
-| A pending or snoozed to-do without a task | a task in the project, with the title, the due time and a link to the message |
+| A pending or snoozed to-do without a task | a task in the project, with the due time and a link to the message. Its title is the first line of the message, at most 200 characters, with Slack's link and mention markup read as text; a longer message is the task's description in full |
 | A completed to-do without a task | nothing |
 | Completed or reopened in Slack | the task follows |
 | Completed or reopened in OpenTodo | the to-do follows |
@@ -36,7 +36,8 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
 
 Limits:
 
-- A title is copied once, when the task is made.
+- A title and a description are written once, when the task is made.
+- A mention stays an id (`@U036D7P16HE`): a name would take the scope `users:read`.
 - A task purged from the Trash while its to-do is still pending is made again.
 - A snooze is not carried over: a snoozed to-do counts as pending.
 - A Slack due time inside the repeated hour of a clock change moves one hour earlier once.

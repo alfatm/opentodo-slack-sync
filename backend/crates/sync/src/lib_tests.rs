@@ -176,6 +176,7 @@ fn a_new_pending_todo_gets_a_task_and_a_completed_one_nothing() -> erris::Result
         create: vec![
             NewTask {
                 title: "Call Bob".into(),
+                description: None,
                 project_id: PROJECT.into(),
                 due: Some(berlin("2026-12-12", "09:30")),
                 origin: origin("T1", Some("https://slack.example/archives/C1/p1")),
@@ -183,6 +184,7 @@ fn a_new_pending_todo_gets_a_task_and_a_completed_one_nothing() -> erris::Result
             },
             NewTask {
                 title: "Slack to-do".into(),
+                description: None,
                 project_id: PROJECT.into(),
                 due: None,
                 origin: origin("T2", None),

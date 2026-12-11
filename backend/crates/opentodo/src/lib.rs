@@ -91,6 +91,8 @@ impl TaskWire {
 #[derive(Serialize)]
 struct NewTaskWire<'a> {
     title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
     project_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     due: Option<&'a Due>,
@@ -202,8 +204,9 @@ impl Client {
 
     /// Creates `task` and answers it as OpenTodo stored it.
     pub async fn create_task(&self, task: &NewTask) -> erris::Result<Task> {
-        let NewTask { title, project_id, due, origin, fields } = task;
-        let body = NewTaskWire { title, project_id, due: due.as_ref(), origin, fields };
+        let NewTask { title, description, project_id, due, origin, fields } = task;
+        let body =
+            NewTaskWire { title, description: description.as_deref(), project_id, due: due.as_ref(), origin, fields };
         let (request, what) = self.request(Method::POST, &["tasks"], None)?;
         let created: TaskWire = self.send(request.json(&body), &what).await?;
         Ok(created.into_task())

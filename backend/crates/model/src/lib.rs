@@ -99,6 +99,8 @@ pub struct Task {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTask {
     pub title: String,
+    /// Markdown; `None` when the title says it all.
+    pub description: Option<String>,
     pub project_id: String,
     pub due: Option<Due>,
     pub origin: Origin,
