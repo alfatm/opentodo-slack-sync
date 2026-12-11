@@ -11,12 +11,28 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # The store's database tests; locally `just test-db` starts the same server in docker.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
     steps:
       - uses: actions/checkout@v4
       # The tools of mise.toml; the compiler comes from rust-toolchain.toml through rustup.
       - run: rustup toolchain install
       - uses: jdx/mise-action@v2
       - run: just check
+      - run: cargo nextest run -p store --run-ignored only
+        env:
+          TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:55432/postgres
 
   # A new version in Cargo.toml on main is a release: the image and the tag v<version>.
   release:

@@ -23,5 +23,25 @@ lint:
 test *args:
     cargo nextest run --workspace --no-tests=pass "$@"
 
+# The store's database tests, against a throwaway PostgreSQL 17 on 127.0.0.1:55432, removed afterwards.
+test-db:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    name="opentodo-slack-sync-test-db-$$-$RANDOM"
+    trap 'docker stop "$name" >/dev/null 2>&1 || true' EXIT
+    docker run -d --rm --name "$name" -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17 >/dev/null
+    for _ in $(seq 60); do
+        if docker exec "$name" pg_isready -U postgres -h 127.0.0.1 -q; then
+            ready=1
+            break
+        fi
+        sleep 0.5
+    done
+    if [ -z "${ready:-}" ]; then
+        echo "PostgreSQL did not become ready within 30 s" >&2
+        exit 1
+    fi
+    TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres cargo nextest run -p store --run-ignored only
+
 build:
     cargo build --release -p server

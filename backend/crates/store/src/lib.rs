@@ -1,1 +1,304 @@
 //! What the service keeps: who connected which Slack user to which OpenTodo account, with both tokens sealed.
+//!
+//! - Tokens are sealed with AES-256-GCM under the service's key (`ENCRYPTION_KEY`) before they reach PostgreSQL, each
+//!   bound to its column and its row's owner: a ciphertext copied to another row or column does not open. A value
+//!   that does not open is an error naming the table and the row, never a token.
+//! - No token, sealed or opened, appears in an error, a log line or a `Debug` output.
+//! - A Slack sign-in waits at most 15 minutes for its OpenTodo half, by the database's clock, and is read once.
+//! - One connection per Slack user and one per OpenTodo account: a new connection replaces every row holding either.
+
+mod seal;
+#[cfg(test)]
+mod seal_tests;
+#[cfg(test)]
+mod store_tests;
+
+use crate::seal::{Sealer, aad};
+use aws_lc_rs::rand;
+use erris::prelude::*;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Connections one service holds to PostgreSQL at most.
+const MAX_CONNECTIONS: u32 = 5;
+/// How long a query waits for a free connection before it fails.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a Slack sign-in waits for its OpenTodo half.
+const PENDING_MINUTES: i32 = 15;
+/// Random bytes of a pending sign-in's id: unguessable, since the id alone completes the sign-in.
+const PENDING_ID_BYTES: usize = 32;
+/// The longest reason a disabled connection keeps, in characters.
+const MAX_REASON_CHARS: usize = 500;
+
+const CONNECTION_SLACK_TOKEN: &str = "connection.slack_token";
+const CONNECTION_OPENTODO_TOKEN: &str = "connection.opentodo_token";
+const PENDING_SLACK_TOKEN: &str = "pending_slack.slack_token";
+
+/// A `connection` row as read: id, Slack user, Slack team, sealed Slack token, OpenTodo user, sealed OpenTodo token.
+type ConnectionRow = (i64, String, String, Vec<u8>, String, Vec<u8>);
+
+/// One person's connection, with both tokens opened for the caller.
+pub struct Connection {
+    pub id: i64,
+    pub slack_user_id: String,
+    pub slack_team_id: String,
+    pub slack_token: String,
+    pub opentodo_user_id: String,
+    pub opentodo_token: String,
+}
+
+/// Shows the ids only: the tokens stay out of every log line and error that prints a connection.
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection")
+            .field("id", &self.id)
+            .field("slack_user_id", &self.slack_user_id)
+            .field("slack_team_id", &self.slack_team_id)
+            .field("opentodo_user_id", &self.opentodo_user_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A connection to keep: both halves of a finished sign-in.
+pub struct NewConnection {
+    pub slack_user_id: String,
+    pub slack_team_id: String,
+    pub slack_token: String,
+    pub opentodo_user_id: String,
+    pub opentodo_token: String,
+}
+
+/// Shows the ids only: the tokens stay out of every log line and error that prints it.
+impl std::fmt::Debug for NewConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewConnection")
+            .field("slack_user_id", &self.slack_user_id)
+            .field("slack_team_id", &self.slack_team_id)
+            .field("opentodo_user_id", &self.opentodo_user_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A Slack sign-in that waits for its OpenTodo half.
+pub struct PendingSlack {
+    pub slack_user_id: String,
+    pub slack_team_id: String,
+    pub slack_token: String,
+}
+
+/// Shows the ids only: the token stays out of every log line and error that prints it.
+impl std::fmt::Debug for PendingSlack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingSlack")
+            .field("slack_user_id", &self.slack_user_id)
+            .field("slack_team_id", &self.slack_team_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The service's database and the key its tokens are sealed with. Cheap to clone: clones share the pool.
+#[derive(Clone)]
+pub struct Store {
+    pool: PgPool,
+    sealer: Arc<Sealer>,
+}
+
+impl Store {
+    /// Opens a pool of at most 5 connections to `database_url`; a query waits at most 10 s for a free connection.
+    ///
+    /// `key_base64` is 32 random bytes in standard base64; anything else is an error naming the variable
+    /// `ENCRYPTION_KEY` (never the value), raised before the database is reached.
+    pub async fn connect(database_url: &str, key_base64: &str) -> erris::Result<Self> {
+        let sealer = Sealer::from_base64(key_base64)?;
+        let pool = PgPoolOptions::new()
+            .max_connections(MAX_CONNECTIONS)
+            .acquire_timeout(ACQUIRE_TIMEOUT)
+            .connect(database_url)
+            .await
+            .wrap_report("connecting to PostgreSQL")?;
+        Ok(Self { pool, sealer: Arc::new(sealer) })
+    }
+
+    /// Applies the migrations this build carries that the database lacks, forward only. A database migrated by a
+    /// newer build, or one whose applied migration differs from this build's, is an error.
+    pub async fn migrate(&self) -> erris::Result<()> {
+        sqlx::migrate!("../../../migrations").run(&self.pool).await.wrap_report("migrating the database")?;
+        Ok(())
+    }
+
+    /// Keeps the Slack half for 15 minutes and answers its id: 32 random bytes in lowercase hex, the only handle
+    /// to it. Sign-ins older than 15 minutes are dropped on the way.
+    pub async fn save_pending(&self, pending: &PendingSlack) -> erris::Result<String> {
+        sqlx::query("DELETE FROM pending_slack WHERE created_at <= now() - make_interval(mins => $1)")
+            .bind(PENDING_MINUTES)
+            .execute(&self.pool)
+            .await
+            .wrap_report("dropping expired Slack sign-ins")?;
+        let mut random = [0_u8; PENDING_ID_BYTES];
+        rand::fill(&mut random).wrap_report("drawing the id of a Slack sign-in")?;
+        let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let token = self.sealer.seal(&aad(PENDING_SLACK_TOKEN, &id), &pending.slack_token)?;
+        sqlx::query(
+            "INSERT INTO pending_slack (id, slack_user_id, slack_team_id, slack_token) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&id)
+        .bind(&pending.slack_user_id)
+        .bind(&pending.slack_team_id)
+        .bind(token)
+        .execute(&self.pool)
+        .await
+        .wrap_report("keeping a Slack sign-in")?;
+        Ok(id)
+    }
+
+    /// Takes the Slack half out: it is gone afterwards, so an id completes one sign-in only. `None` when the id is
+    /// unknown, malformed or older than 15 minutes.
+    pub async fn take_pending(&self, id: &str) -> erris::Result<Option<PendingSlack>> {
+        let well_formed =
+            id.len() == PENDING_ID_BYTES * 2 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        if !well_formed {
+            return Ok(None);
+        }
+        let row: Option<(String, String, Vec<u8>, bool)> = sqlx::query_as(
+            "DELETE FROM pending_slack WHERE id = $1 \
+             RETURNING slack_user_id, slack_team_id, slack_token, created_at > now() - make_interval(mins => $2)",
+        )
+        .bind(id)
+        .bind(PENDING_MINUTES)
+        .fetch_optional(&self.pool)
+        .await
+        .wrap_report("taking a Slack sign-in")?;
+        let Some((slack_user_id, slack_team_id, token, fresh)) = row else {
+            return Ok(None);
+        };
+        if !fresh {
+            return Ok(None);
+        }
+        let slack_token = self
+            .sealer
+            .open(&aad(PENDING_SLACK_TOKEN, id), &token)
+            .wrap_report(format_args!("pending_slack {id}: slack_token"))?;
+        Ok(Some(PendingSlack { slack_user_id, slack_team_id, slack_token }))
+    }
+
+    /// Keeps `new` as the one connection of its Slack user and of its OpenTodo account: every row holding either
+    /// id goes, in the same transaction, so a reconnect or a person switching accounts leaves exactly one row. The
+    /// new connection is active.
+    pub async fn upsert_connection(&self, new: &NewConnection) -> erris::Result<Connection> {
+        let slack_token = self.sealer.seal(&aad(CONNECTION_SLACK_TOKEN, &new.slack_user_id), &new.slack_token)?;
+        let opentodo_token =
+            self.sealer.seal(&aad(CONNECTION_OPENTODO_TOKEN, &new.opentodo_user_id), &new.opentodo_token)?;
+        let mut tx = self.pool.begin().await.wrap_report("starting to keep a connection")?;
+        sqlx::query("DELETE FROM connection WHERE slack_user_id = $1 OR opentodo_user_id = $2")
+            .bind(&new.slack_user_id)
+            .bind(&new.opentodo_user_id)
+            .execute(&mut *tx)
+            .await
+            .wrap_report("removing the connections a new one replaces")?;
+        let (id,): (i64,) = sqlx::query_as(
+            "INSERT INTO connection (slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token) \
+             VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        )
+        .bind(&new.slack_user_id)
+        .bind(&new.slack_team_id)
+        .bind(slack_token)
+        .bind(&new.opentodo_user_id)
+        .bind(opentodo_token)
+        .fetch_one(&mut *tx)
+        .await
+        .wrap_report("keeping a connection")?;
+        tx.commit().await.wrap_report("keeping a connection")?;
+        Ok(Connection {
+            id,
+            slack_user_id: new.slack_user_id.clone(),
+            slack_team_id: new.slack_team_id.clone(),
+            slack_token: new.slack_token.clone(),
+            opentodo_user_id: new.opentodo_user_id.clone(),
+            opentodo_token: new.opentodo_token.clone(),
+        })
+    }
+
+    /// Connections that are not disabled, oldest first, tokens opened. A token that does not open fails the whole
+    /// listing, naming the connection.
+    pub async fn active_connections(&self) -> erris::Result<Vec<Connection>> {
+        let rows: Vec<ConnectionRow> = sqlx::query_as(
+            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token \
+             FROM connection WHERE disabled_at IS NULL ORDER BY created_at, id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .wrap_report("listing active connections")?;
+        let mut connections = Vec::with_capacity(rows.len());
+        for (id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token) in rows {
+            let slack_token = self
+                .sealer
+                .open(&aad(CONNECTION_SLACK_TOKEN, &slack_user_id), &slack_token)
+                .wrap_report(format_args!("connection {id}: slack_token"))?;
+            let opentodo_token = self
+                .sealer
+                .open(&aad(CONNECTION_OPENTODO_TOKEN, &opentodo_user_id), &opentodo_token)
+                .wrap_report(format_args!("connection {id}: opentodo_token"))?;
+            connections.push(Connection {
+                id,
+                slack_user_id,
+                slack_team_id,
+                slack_token,
+                opentodo_user_id,
+                opentodo_token,
+            });
+        }
+        Ok(connections)
+    }
+
+    /// Stops syncing a connection and keeps why (e.g. a revoked token), cut to 500 characters. The first reason
+    /// stays: disabling an already disabled connection, or an unknown id, changes nothing and is not an error.
+    pub async fn disable(&self, id: i64, reason: &str) -> erris::Result<()> {
+        let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
+        sqlx::query(
+            "UPDATE connection SET disabled_at = now(), disabled_reason = $2 WHERE id = $1 AND disabled_at IS NULL",
+        )
+        .bind(id)
+        .bind(reason)
+        .execute(&self.pool)
+        .await
+        .wrap_report(format_args!("disabling connection {id}"))?;
+        Ok(())
+    }
+
+    /// OpenTodo user ids that have a connection, disabled ones included: a person who connected once is not invited
+    /// again.
+    pub async fn connected_opentodo_users(&self) -> erris::Result<BTreeSet<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT opentodo_user_id FROM connection")
+            .fetch_all(&self.pool)
+            .await
+            .wrap_report("listing connected OpenTodo users")?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// OpenTodo user ids the invitation round has already handled, whether or not Slack knew them.
+    pub async fn invited_opentodo_users(&self) -> erris::Result<BTreeSet<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT opentodo_user_id FROM invite")
+            .fetch_all(&self.pool)
+            .await
+            .wrap_report("listing invited OpenTodo users")?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// Remembers that an OpenTodo user was handled: invited as `slack_user_id`, or `None` when Slack knows nobody by
+    /// their email, so the lookup is not repeated every round. Recording the same user again replaces the record.
+    pub async fn record_invite(&self, opentodo_user_id: &str, slack_user_id: Option<&str>) -> erris::Result<()> {
+        sqlx::query(
+            "INSERT INTO invite (opentodo_user_id, slack_user_id) VALUES ($1, $2) \
+             ON CONFLICT (opentodo_user_id) DO UPDATE SET slack_user_id = EXCLUDED.slack_user_id, invited_at = now()",
+        )
+        .bind(opentodo_user_id)
+        .bind(slack_user_id)
+        .execute(&self.pool)
+        .await
+        .wrap_report(format_args!("recording the invitation of OpenTodo user {opentodo_user_id}"))?;
+        Ok(())
+    }
+}
