@@ -1,0 +1,307 @@
+//! The Slack app's own calls, apart from any person's to-dos: the OAuth exchange that hands over a person's user
+//! token, and the bot's lookup by email and invitation message.
+
+use crate::client::{CALL_TIMEOUT, JSON_UTF8, RateLimited, read_answer};
+use erris::prelude::*;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+
+/// The user scopes the app asks a person for: their to-dos, and names of the people a to-do mentions.
+const USER_SCOPES: &str = "todos:read,todos:write,users:read";
+/// The body type of `oauth.v2.access`, which takes no JSON.
+const FORM: &str = "application/x-www-form-urlencoded";
+
+/// What Slack hands over when a person allows the app. `Debug` leaves the token out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthGrant {
+    pub user_id: String,
+    pub team_id: String,
+    pub user_token: String,
+    pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for OAuthGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthGrant")
+            .field("user_id", &self.user_id)
+            .field("team_id", &self.team_id)
+            .field("scopes", &self.scopes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The Slack app itself: its client credentials for the OAuth exchange, and its bot token, when the service sends
+/// invitations, for finding people and writing to them.
+pub struct App {
+    http: reqwest::Client,
+    /// The Web API base without a trailing slash; a method's name is appended to it.
+    api_base: String,
+    /// The browser's authorization page without a trailing slash.
+    authorize_base: String,
+    client_id: String,
+    client_secret: String,
+    /// `Bearer <bot token>`, marked sensitive; `None` when the service runs without invitations.
+    bot_authorization: Option<HeaderValue>,
+}
+
+/// Names the addresses and the client id only: the client secret and the bot token stay out of every log line and
+/// error that prints the app.
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("api_base", &self.api_base)
+            .field("authorize_base", &self.authorize_base)
+            .field("client_id", &self.client_id)
+            .field("invitations", &self.bot_authorization.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl App {
+    /// `api_base` e.g. `https://slack.com/api`, `authorize_base` e.g. `https://slack.com/oauth/v2/authorize` (both
+    /// tolerate a trailing slash). `bot_token` is `None` when the service runs without invitations; the bot's calls
+    /// then fail without a request. Request timeout 20 s, no redirects followed.
+    ///
+    /// Fails when the bot token cannot travel in an HTTP header or the HTTP client cannot start. No request is made.
+    pub fn new(
+        api_base: &str,
+        authorize_base: &str,
+        client_id: &str,
+        client_secret: &str,
+        bot_token: Option<&str>,
+    ) -> erris::Result<Self> {
+        let bot_authorization = match bot_token {
+            None => None,
+            Some(token) => {
+                let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .wrap_report("the Slack bot token cannot travel in an HTTP header")?;
+                header.set_sensitive(true);
+                Some(header)
+            }
+        };
+        // The Web API does not redirect; a hop followed would carry the secret or the token to wherever it points.
+        let http = reqwest::Client::builder()
+            .timeout(CALL_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .wrap_report("building the Slack app's HTTP client")?;
+        Ok(Self {
+            http,
+            api_base: api_base.trim_end_matches('/').to_owned(),
+            authorize_base: authorize_base.trim_end_matches('/').to_owned(),
+            client_id: client_id.to_owned(),
+            client_secret: client_secret.to_owned(),
+            bot_authorization,
+        })
+    }
+
+    /// The address a browser is sent to so the person allows the app their to-dos: user scopes only, no bot scope,
+    /// every value percent-encoded. Slack sends the browser back to `redirect_uri` with `state` and a `code` for
+    /// [`App::exchange`].
+    #[must_use]
+    pub fn authorize_url(&self, redirect_uri: &str, state: &str) -> String {
+        let query = encode_pairs(&[
+            ("client_id", &self.client_id),
+            ("user_scope", USER_SCOPES),
+            ("redirect_uri", redirect_uri),
+            ("state", state),
+        ]);
+        format!("{}?{query}", self.authorize_base)
+    }
+
+    /// Trades the `code` Slack handed the browser for the person's user token (`oauth.v2.access`); `redirect_uri`
+    /// must be the one the browser was sent with. The client id and secret travel in the form body only.
+    ///
+    /// An answer without a user token is an error saying the person granted no user scopes; a bot token in the
+    /// answer is passed by.
+    pub async fn exchange(&self, code: &str, redirect_uri: &str) -> erris::Result<OAuthGrant> {
+        const METHOD: &str = "oauth.v2.access";
+        let body = encode_pairs(&[
+            ("client_id", &self.client_id),
+            ("client_secret", &self.client_secret),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+        ]);
+        let request = self.http.post(self.url(METHOD)).header(CONTENT_TYPE, FORM).body(body);
+        let body = send(METHOD, request).await?;
+        let answer: OAuthAnswer = read_answer(METHOD, &body)?;
+        let user = answer.authed_user.unwrap_or_default();
+        let Some(user_token) = user.access_token.filter(|token| !token.is_empty()) else {
+            return Err(erris::report!(
+                "{METHOD} handed over no user token: the person granted no user scopes, so their to-dos stay closed"
+            ));
+        };
+        let Some(user_id) = user.id.filter(|id| !id.is_empty()) else {
+            return Err(erris::report!("{METHOD} handed over a user token without the user's id"));
+        };
+        let Some(team_id) = answer.team.and_then(|team| team.id).filter(|id| !id.is_empty()) else {
+            return Err(erris::report!("{METHOD} handed over a user token without the workspace's id"));
+        };
+        let scopes = user
+            .scope
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(OAuthGrant { user_id, team_id, user_token, scopes })
+    }
+
+    /// The Slack user id of the person with this email (`users.lookupByEmail`, as the bot), or `None` when Slack
+    /// knows nobody by it. Without a bot token this is an error and no request is made.
+    pub async fn user_by_email(&self, email: &str) -> erris::Result<Option<String>> {
+        const METHOD: &str = "users.lookupByEmail";
+        let authorization = self.bot(METHOD)?;
+        let url = format!("{}?{}", self.url(METHOD), encode_pairs(&[("email", email)]));
+        let request = self.http.get(url).header(AUTHORIZATION, authorization.clone());
+        let body = send(METHOD, request).await?;
+        let answer: LookupAnswer =
+            serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {METHOD} answer"))?;
+        if !answer.ok {
+            let code = answer.error.unwrap_or_else(|| "no error code".to_owned());
+            if code == "users_not_found" {
+                return Ok(None);
+            }
+            return Err(erris::report!("{METHOD} answered {code}"));
+        }
+        let Some(user) = answer.user else {
+            return Err(erris::report!("{METHOD} answered ok without a user"));
+        };
+        Ok(Some(user.id))
+    }
+
+    /// Writes `text` as the bot into the person's direct messages with the app (`chat.postMessage`), with one button
+    /// labelled `button_text` that opens `url`. Without a bot token this is an error and no request is made.
+    pub async fn send_invite(
+        &self,
+        slack_user_id: &str,
+        text: &str,
+        button_text: &str,
+        url: &str,
+    ) -> erris::Result<()> {
+        const METHOD: &str = "chat.postMessage";
+        let authorization = self.bot(METHOD)?;
+        let message = serde_json::json!({
+            "channel": slack_user_id,
+            "text": text,
+            "blocks": [
+                { "type": "section", "text": { "type": "mrkdwn", "text": text } },
+                {
+                    "type": "actions",
+                    "elements": [
+                        { "type": "button", "text": { "type": "plain_text", "text": button_text }, "url": url }
+                    ]
+                }
+            ]
+        });
+        let body = serde_json::to_vec(&message).wrap_report(format_args!("writing the arguments of {METHOD}"))?;
+        let request = self
+            .http
+            .post(self.url(METHOD))
+            .header(AUTHORIZATION, authorization.clone())
+            .header(CONTENT_TYPE, JSON_UTF8)
+            .body(body);
+        let body = send(METHOD, request).await?;
+        let _: IgnoredAny = read_answer(METHOD, &body)?;
+        Ok(())
+    }
+
+    fn url(&self, method: &str) -> String {
+        format!("{}/{method}", self.api_base)
+    }
+
+    /// The bot's `Authorization` header, or an error naming `method` when the service runs without invitations.
+    fn bot(&self, method: &str) -> erris::Result<&HeaderValue> {
+        self.bot_authorization
+            .as_ref()
+            .ok_or_report(format_args!("{method} needs the bot token, and the service runs without one"))
+    }
+}
+
+/// Sends one request for `method` and hands back the body of a 2xx answer. A 429 is an error naming Slack's
+/// `Retry-After`, any other status an error naming itself; nothing is retried.
+async fn send(method: &str, request: reqwest::RequestBuilder) -> erris::Result<Vec<u8>> {
+    let sent = request.send().await;
+    let response = sent.wrap_report(format_args!("calling Slack's {method}"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after =
+            response.headers().get(RETRY_AFTER).map(|value| value.to_str().unwrap_or("unreadable").to_owned());
+        return Err(RateLimited { retry_after }.report(method));
+    }
+    if !status.is_success() {
+        return Err(erris::report!("Slack answered {method} with HTTP {status}"));
+    }
+    let body = response.bytes().await.wrap_report(format_args!("reading Slack's {method} answer"))?;
+    Ok(body.to_vec())
+}
+
+/// `name=value` pairs joined by `&`, each value percent-encoded: a query string, or a form body.
+fn encode_pairs(pairs: &[(&str, &str)]) -> String {
+    let encoded: Vec<String> = pairs.iter().map(|(name, value)| format!("{name}={}", percent_encode(value))).collect();
+    encoded.join("&")
+}
+
+/// `value` with every byte of its UTF-8 but the unreserved `A-Z a-z 0-9 - . _ ~` written as `%XX`, so it reads the
+/// same in a URL query and in a form body (where a bare `+` would read as a space).
+pub(crate) fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(hex_digit(byte >> 4));
+            encoded.push(hex_digit(byte & 0x0F));
+        }
+    }
+    encoded
+}
+
+/// The upper-case hex digit of a nibble (`0..=15`).
+fn hex_digit(nibble: u8) -> char {
+    let ascii = if nibble < 10 { b'0' + nibble } else { b'A' + nibble - 10 };
+    char::from(ascii)
+}
+
+/// The answer of `oauth.v2.access`; the bot's fields at the top level are passed by.
+#[derive(Deserialize)]
+struct OAuthAnswer {
+    #[serde(default)]
+    authed_user: Option<AuthedUser>,
+    #[serde(default)]
+    team: Option<Team>,
+}
+
+#[derive(Deserialize, Default)]
+struct AuthedUser {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Team {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// The answer of `users.lookupByEmail`.
+#[derive(Deserialize)]
+struct LookupAnswer {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    user: Option<LookupUser>,
+}
+
+#[derive(Deserialize)]
+struct LookupUser {
+    id: String,
+}
