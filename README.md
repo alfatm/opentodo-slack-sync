@@ -37,7 +37,8 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
 Limits:
 
 - A title and a description are written once, when the task is made.
-- A mention stays an id (`@U036D7P16HE`): a name would take the scope `users:read`.
+- A mention reads as the person's name when the token has the user scope `users:read`, and as the user id
+  (`@U036D7P16HE`) without it or when the lookup fails on the pass that makes the task.
 - A task purged from the Trash while its to-do is still pending is made again.
 - A snooze is not carried over: a snoozed to-do counts as pending.
 - A Slack due time inside the repeated hour of a clock change moves one hour earlier once.
@@ -53,7 +54,7 @@ Limits:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SLACK_TOKEN` | required | a user token (`xoxp-…`) with the scopes `todos:read` and `todos:write` |
+| `SLACK_TOKEN` | required | a user token (`xoxp-…`) with the scopes `todos:read` and `todos:write`, and `users:read` for names in mentions |
 | `SLACK_API_URL` | `https://slack.com/api` | |
 | `OPENTODO_URL` | required | the server's address, e.g. `https://todo.example.com` |
 | `OPENTODO_TOKEN` | required | an API token of the account (Settings → Integrations → API tokens, full access) |

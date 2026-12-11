@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
 ]
@@ -929,7 +929,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "opentodo"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "erris",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "clap",
@@ -1441,7 +1441,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slack"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "erris",
@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "erris",
  "jiff",

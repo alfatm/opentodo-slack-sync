@@ -67,6 +67,7 @@ fn sides(env: &Env, slack: slack::Client) -> erris::Result<Sides> {
         field_name: env.opentodo.field.clone(),
         zone: env.zone()?,
         dry_run: env.dry_run,
+        names: tokio::sync::Mutex::default(),
     })
 }
 

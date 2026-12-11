@@ -2,13 +2,15 @@
 //! angle brackets, `&`, `<` and `>` as entities, every line of it. A task's title is one clean line; the rest
 //! goes to its description.
 
+use std::collections::BTreeMap;
+
 /// The longest title, in characters; a longer first line is cut and ends in `…`.
 const TITLE_CHARS: usize = 200;
 
 /// The title of a task for a to-do titled `raw`, and its description when the title does not say it all.
 /// `None` for the title when `raw` has no text at all.
-pub(crate) fn title_and_description(raw: &str) -> (Option<String>, Option<String>) {
-    let text = plain(raw);
+pub(crate) fn title_and_description(raw: &str, names: &BTreeMap<String, String>) -> (Option<String>, Option<String>) {
+    let text = plain(raw, names);
     let text = text.trim();
     let first_line = text.lines().map(str::trim).find(|line| !line.trim_matches('`').trim().is_empty());
     let Some(line) = first_line else {
@@ -24,16 +26,33 @@ pub(crate) fn title_and_description(raw: &str) -> (Option<String>, Option<String
     (Some(title), description)
 }
 
-/// Slack's message text without its markup: `<url|label>` is the label, `<url>` the url, a mention keeps its
-/// sign and id (a name would take another scope), entities are the characters they stand for.
-fn plain(raw: &str) -> String {
+/// The ids of the users `raw` mentions without a name of its own (`<@U123>`), each once, in order.
+#[must_use]
+pub fn mentioned_users(raw: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut rest = raw;
+    while let Some((_, after)) = rest.split_once("<@") {
+        let Some((token, tail)) = after.split_once('>') else {
+            return ids;
+        };
+        if !token.contains('|') && !ids.iter().any(|id| id == token) {
+            ids.push(token.to_owned());
+        }
+        rest = tail;
+    }
+    ids
+}
+
+/// Slack's message text without its markup: `<url|label>` is the label, `<url>` the url, a mention is `@` and
+/// the user's name when `names` has it, else the id; entities are the characters they stand for.
+fn plain(raw: &str, names: &BTreeMap<String, String>) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some((before, after)) = rest.split_once('<') {
         out.push_str(before);
         match after.split_once('>') {
             Some((token, tail)) => {
-                out.push_str(&reference(token));
+                out.push_str(&reference(token, names));
                 rest = tail;
             }
             // Slack writes a literal `<` as an entity, so this is not its markup: kept as it is.
@@ -49,7 +68,7 @@ fn plain(raw: &str) -> String {
 }
 
 /// What stands between `<` and `>`.
-fn reference(token: &str) -> String {
+fn reference(token: &str, names: &BTreeMap<String, String>) -> String {
     let (target, label) = match token.split_once('|') {
         Some((target, label)) if !label.is_empty() => (target, Some(label)),
         Some((target, _)) => (target, None),
@@ -59,6 +78,10 @@ fn reference(token: &str) -> String {
         // `<#C123|general>`: the label is the bare channel name.
         (Some('#'), Some(label)) => format!("#{label}"),
         (_, Some(label)) => label.to_owned(),
+        (Some('@'), None) => {
+            let id = target.trim_start_matches('@');
+            format!("@{}", names.get(id).map_or(id, String::as_str))
+        }
         // `<!here>`, `<!channel>`.
         (Some('!'), None) => format!("@{}", target.trim_start_matches('!')),
         (_, None) => target.strip_prefix("mailto:").unwrap_or(target).to_owned(),
@@ -67,12 +90,25 @@ fn reference(token: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::title_and_description;
+    use super::{mentioned_users, title_and_description};
     use erris::be;
     use erris::prelude::*;
+    use std::collections::BTreeMap;
 
     fn both(raw: &str) -> (Option<String>, Option<String>) {
-        title_and_description(raw)
+        title_and_description(raw, &BTreeMap::new())
+    }
+
+    /// A mention reads as the user's name when it is known, and as the id otherwise. Mutations: the name of
+    /// another user taken, a labelled mention looked up, an id listed twice.
+    #[test]
+    fn a_mention_reads_as_the_name_when_it_is_known() -> erris::Result<()> {
+        let names = BTreeMap::from([("U1".to_owned(), "Ann".to_owned())]);
+        let raw = "<@U1> ask <@U2> and <@U1> again, cc <@U3|carl>";
+        be::eq!(title_and_description(raw, &names).0.as_deref(), Some("@Ann ask @U2 and @Ann again, cc carl"))?;
+        be::eq!(mentioned_users(raw), vec!["U1".to_owned(), "U2".to_owned()])?;
+        be::eq!(mentioned_users("no mention, a <@broken"), Vec::<String>::new())?;
+        Ok(())
     }
 
     /// Links, mentions and entities read as text. Mutations: a label dropped for its url, an entity left in,

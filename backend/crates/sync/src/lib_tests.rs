@@ -19,8 +19,12 @@ fn zone() -> erris::Result<TimeZone> {
     Ok(TimeZone::get(ZONE)?)
 }
 
+/// Nobody is known by name.
+static NO_NAMES: BTreeMap<String, String> = BTreeMap::new();
+
 fn ctx(tz: &TimeZone) -> Context<'_> {
     Context {
+        names: &NO_NAMES,
         project_id: PROJECT,
         field_id: FIELD,
         tz,

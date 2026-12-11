@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod lib_tests;
 mod text;
 
+pub use text::mentioned_users;
+
 /// The origin `kind` and `provider` of a task this service created.
 const ORIGIN_KIND: &str = "import";
 const ORIGIN_PROVIDER: &str = "slack";
@@ -37,6 +39,8 @@ pub struct Context<'a> {
     pub default_time: civil::Time,
     /// Unix milliseconds, for `completed_at`.
     pub now_ms: i64,
+    /// Slack user ids to the names shown for them; a mention of an id that is not here stays the id.
+    pub names: &'a BTreeMap<String, String>,
 }
 
 /// The changes of one pass and what it left alone on doubt.
@@ -167,7 +171,7 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
         return;
     }
     let s_due = slack_due(todo);
-    let (title, description) = text::title_and_description(&todo.title);
+    let (title, description) = text::title_and_description(&todo.title, ctx.names);
     let title = title.unwrap_or_else(|| UNTITLED.to_owned());
     // A due jiff cannot hold is left off the task; the memory keeps Slack's value, so later passes leave the due
     // alone instead of clearing it in Slack.

@@ -407,3 +407,35 @@ async fn an_endless_cursor_stops_with_an_error() -> erris::Result<()> {
     be::len!(requests(&log), 3)?;
     Ok(())
 }
+
+/// A user's name is the display name, else the real name, else the handle; an unknown user is `None`; a missing
+/// scope is an error naming it; anything but an id never reaches the address. Mutations: the handle preferred
+/// over the display name, an empty display name taken, `user_not_found` an error, `missing_scope` read as `None`
+/// (mentions would then silently stay ids), an id with `&` sent.
+#[tokio::test]
+async fn a_user_name_prefers_what_slack_shows() -> erris::Result<()> {
+    let (base, log) = stand_in(|seen| {
+        if seen.uri.ends_with("user=U1") {
+            ok(json!({ "ok": true, "user": { "name": "ann", "real_name": "Ann Lee", "profile": { "display_name": "Ann" } } }))
+        } else if seen.uri.ends_with("user=U2") {
+            ok(json!({ "ok": true, "user": { "name": "bob", "real_name": "Bob Ray", "profile": { "display_name": " " } } }))
+        } else if seen.uri.ends_with("user=U3") {
+            ok(json!({ "ok": false, "error": "user_not_found" }))
+        } else {
+            ok(json!({ "ok": false, "error": "missing_scope" }))
+        }
+    })
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    be::eq!(client.user_name("U1").await?, Some("Ann".to_owned()))?;
+    be::eq!(client.user_name("U2").await?, Some("Bob Ray".to_owned()))?;
+    be::eq!(client.user_name("U3").await?, None)?;
+    let refused = be::err!(client.user_name("U4").await)?.to_string();
+    be::contains!(refused, "missing_scope")?;
+    let not_an_id = be::err!(client.user_name("U1&x=1").await)?.to_string();
+    be::contains!(not_an_id, "not a Slack user id")?;
+    let seen = requests(&log);
+    be::len!(seen, 4)?;
+    be::sure!(seen.iter().all(|request| request.authorization.as_deref() == Some(&format!("Bearer {TOKEN}"))))?;
+    Ok(())
+}

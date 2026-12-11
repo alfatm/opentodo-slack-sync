@@ -2,8 +2,9 @@
 # Create New App -> From a manifest -> pick the workspace -> paste this file. Then Install App -> Install to
 # Workspace, and take the "User OAuth Token" (xoxp-...) as SLACK_TOKEN.
 #
-# No bot user, no events, no redirect URL: the service only calls todos.list, todos.create and todos.update
-# for the person who installed the app.
+# No bot user, no events, no redirect URL: the service only calls todos.list, todos.create, todos.update and
+# users.info for the person who installed the app. After a change of scopes: Install App -> Reinstall to
+# Workspace, or the token keeps its old scopes.
 display_information:
   name: OpenTodo Sync
   description: Keeps my Slack To-dos and my OpenTodo tasks in step
@@ -12,6 +13,8 @@ oauth_config:
     user:
       - todos:read
       - todos:write
+      # Optional: with it a mention in a task's title reads as the person's name, without it as the user id.
+      - users:read
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false

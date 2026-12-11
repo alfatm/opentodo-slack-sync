@@ -4,6 +4,7 @@
 use crate::config::Zone;
 use erris::prelude::*;
 use jiff::Timestamp;
+use std::collections::BTreeMap;
 use sync::{Context, PairChange, Plan};
 
 /// A dry run's stand-in for the id of a project or field a real pass would make first.
@@ -16,6 +17,9 @@ pub struct Sides {
     pub field_name: String,
     pub zone: Zone,
     pub dry_run: bool,
+    /// Slack user ids to names, looked up once per process; `None` for an id Slack could not name, so it is not
+    /// asked about on every pass.
+    pub names: tokio::sync::Mutex<BTreeMap<String, Option<String>>>,
 }
 
 /// What a pass did, for the log line and the health answer.
@@ -44,7 +48,9 @@ impl Sides {
         };
         let todos = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
         let tasks = self.opentodo.list_tasks().await.wrap_report("listing the OpenTodo tasks")?;
+        let names = self.names_for(&todos).await;
         let ctx = Context {
+            names: &names,
             project_id: &project_id,
             field_id: &field_id,
             tz: &self.zone.tz,
@@ -60,6 +66,32 @@ impl Sides {
             return Ok(describe(&plan));
         }
         Ok(self.send(&plan).await)
+    }
+
+    /// The names of the users the to-dos mention. A lookup that fails leaves the id in the text: a task with an
+    /// id in its title is better than no task.
+    async fn names_for(&self, todos: &[model::SlackTodo]) -> BTreeMap<String, String> {
+        let mut known = self.names.lock().await;
+        let mut complained = false;
+        for id in todos.iter().flat_map(|todo| sync::mentioned_users(&todo.title)) {
+            if known.contains_key(&id) {
+                continue;
+            }
+            let looked_up = self.slack.user_name(&id).await;
+            let name = match looked_up {
+                Ok(name) => name,
+                Err(report) => {
+                    // One line per pass, not one per mention: without the scope every lookup fails alike.
+                    if !complained {
+                        tracing::warn!(user = %id, error = ?report, "a mentioned user could not be named");
+                        complained = true;
+                    }
+                    None
+                }
+            };
+            known.insert(id, name);
+        }
+        known.iter().filter_map(|(id, name)| name.clone().map(|name| (id.clone(), name))).collect()
     }
 
     async fn send(&self, plan: &Plan) -> Outcome {

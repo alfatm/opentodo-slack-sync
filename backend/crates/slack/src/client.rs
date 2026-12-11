@@ -93,6 +93,43 @@ impl Client {
         ))
     }
 
+    /// The name Slack shows for the user `user_id` (the display name, else the real name, else the handle), or
+    /// `None` when Slack knows no such user. Takes the user scope `users:read`; without it this is an error
+    /// naming `missing_scope`.
+    pub async fn user_name(&self, user_id: &str) -> erris::Result<Option<String>> {
+        // The id goes into the address as it is, so nothing but an id may be there.
+        let plain_id = !user_id.is_empty() && user_id.chars().all(|c| c.is_ascii_alphanumeric());
+        if !plain_id {
+            return Err(erris::report!("{user_id:?} is not a Slack user id"));
+        }
+        let url = format!("{}/users.info?user={user_id}", self.base);
+        let sent = self.http.get(&url).header(AUTHORIZATION, self.authorization.clone()).send().await;
+        let response = sent.wrap_report("calling Slack's users.info")?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(erris::report!("Slack answered users.info with HTTP {status}"));
+        }
+        let body = response.bytes().await.wrap_report("reading Slack's users.info answer")?;
+        let answer: UserAnswer = serde_json::from_slice(&body).wrap_report("reading Slack's users.info answer")?;
+        if !answer.ok {
+            let code = answer.error.unwrap_or_else(|| "no error code".to_owned());
+            if code == "user_not_found" {
+                return Ok(None);
+            }
+            return Err(erris::report!("users.info answered {code}"));
+        }
+        let Some(user) = answer.user else {
+            return Ok(None);
+        };
+        let profile = user.profile.unwrap_or_default();
+        let name = [profile.display_name, user.real_name, profile.real_name, user.name]
+            .into_iter()
+            .flatten()
+            .map(|name| name.trim().to_owned())
+            .find(|name| !name.is_empty());
+        Ok(name)
+    }
+
     /// A new manual to-do titled `title` (Slack takes 1 to 500 characters), due at `date_due` (unix seconds) or
     /// without a due date; the to-do as Slack stored it.
     pub async fn create(&self, title: &str, date_due: Option<i64>) -> erris::Result<SlackTodo> {
@@ -238,6 +275,34 @@ struct UpdateArgs<'a> {
     status: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     date_due: Option<i64>,
+}
+
+/// The answer of `users.info`.
+#[derive(Deserialize)]
+struct UserAnswer {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    user: Option<UserWire>,
+}
+
+#[derive(Deserialize)]
+struct UserWire {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    real_name: Option<String>,
+    #[serde(default)]
+    profile: Option<ProfileWire>,
+}
+
+#[derive(Deserialize, Default)]
+struct ProfileWire {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    real_name: Option<String>,
 }
 
 /// The fields every answer carries: whether it is a success, and Slack's code when it is not.
