@@ -45,6 +45,8 @@ Limits:
 - When Slack refuses a change made in OpenTodo, the task keeps it, the log names the refusal on every pass, and
   what Slack itself changes still reaches the task.
 - A to-do in a status this build does not know is passed by, with a warning.
+- A task trashed while in the Inbox leaves its to-do as it is.
+- When the Trash completed a to-do but the task could not be told so, a later reopening in Slack is undone once.
 
 ## Configuration
 

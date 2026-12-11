@@ -197,11 +197,18 @@ fn in_trash(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
         out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReopenedAfterTrash));
         return;
     }
+    // The memory could not be written there, and without it the to-do would be completed again on every pass.
+    if task.project_id.is_none() {
+        out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::InboxTask));
+        return;
+    }
     if !editable(todo) {
         out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReadOnlySource));
         return;
     }
-    let memory = Memory { done: true, due: slack_due(todo) };
+    // The due stays as remembered: a due either side moved and the other has not seen yet is then still told apart
+    // when the task comes back out of the Trash.
+    let memory = Memory { done: true, due: remembered.map_or_else(|| slack_due(todo), |memory| memory.due) };
     out.pairs.push(PairChange {
         todo_id: todo.id.clone(),
         task_id: task.id.clone(),
@@ -257,10 +264,7 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
         }
         Some(m) => {
             let slack_moved_due = s_due != m.due && s_task_due.is_some();
-            from_slack = Some(Memory {
-                done: if s_done != m.done { s_done } else { m.done },
-                due: if slack_moved_due { s_due } else { m.due },
-            });
+            from_slack = Some(Memory { done: s_done, due: if slack_moved_due { s_due } else { m.due } });
             let done = if s_done != m.done {
                 if s_done != o_done {
                     patch.completed_at = Some(s_done.then_some(ctx.now_ms));

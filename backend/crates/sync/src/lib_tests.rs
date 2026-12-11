@@ -381,13 +381,39 @@ fn the_trash_completes_a_todo_once_and_a_restore_reopens_it() -> erris::Result<(
     Ok(())
 }
 
-/// A to-do Slack lists twice, as it may when the list shifts between pages, makes one task. Mutation: the second
+/// A trashed task keeps the due it remembered, so a due Slack moved before the Trash still reaches the task when it
+/// is restored; in the Inbox, where the memory cannot be written, a trashed task is left alone. Mutations: the
+/// Trash memory taking Slack's current due (the restore then sends the task's old due to Slack), a to-do
+/// completed for a trashed Inbox task (again on every pass, since nothing remembers it).
+#[test]
+fn the_trash_keeps_the_remembered_due_and_leaves_the_inbox_alone() -> erris::Result<()> {
+    let tz = zone()?;
+    let moved = secs("2026-12-12T08:30:00Z")?;
+    let mut trashed = task("k1", "T1", Some("pending 1765000800"));
+    trashed.deleted_at = Some(10);
+    let got = plan(&[todo("T1", TodoStatus::Pending, Some(moved))], &[trashed.clone()], &ctx(&tz));
+    let update = TodoUpdate { status: Some(TodoStatus::Completed), date_due: None };
+    let remember = TaskPatch { fields: memory("completed 1765000800"), ..TaskPatch::default() };
+    be::eq!(got, only_pairs(vec![pair(Some(update), Some(remember))]))?;
+
+    trashed.project_id = None;
+    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[trashed], &ctx(&tz));
+    be::eq!(got, only_skips(vec![skip("T1", "k1", SkipReason::InboxTask)]))?;
+    Ok(())
+}
+
+/// A to-do Slack lists twice, as it may when the list shifts between pages, makes one task and one change of a
+/// pair. Mutation: the second
 /// sight planned like the first.
 #[test]
 fn a_todo_listed_twice_makes_one_task() -> erris::Result<()> {
     let tz = zone()?;
     let twice = [todo("T1", TodoStatus::Pending, None), todo("T1", TodoStatus::Pending, None)];
     be::eq!(plan(&twice, &[], &ctx(&tz)).create.len(), 1)?;
+
+    let mut done = task("k1", "T1", Some("pending -"));
+    done.completed_at = Some(5);
+    be::eq!(plan(&twice, &[done], &ctx(&tz)).pairs.len(), 1)?;
     Ok(())
 }
 
