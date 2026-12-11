@@ -20,14 +20,10 @@ function paragraph(text) {
   return node;
 }
 
-function link(href, text, newTab) {
+function link(href, text) {
   const node = document.createElement('a');
   node.href = href;
   node.textContent = text;
-  if (newTab) {
-    node.target = '_blank';
-    node.rel = 'noopener';
-  }
   return node;
 }
 
@@ -90,6 +86,52 @@ async function revokeToken(tokenId) {
   }
 }
 
+// OpenTodo hands out a token only to a session that proved who it is in the last ten minutes. A person who signs
+// in through the provider has no password to type: going through the provider again is their proof. That is a
+// navigation, and OpenTodo returns from it to its own Settings, never here, so it happens in a window of its own
+// that this page watches and closes once it is back on this origin.
+function confirmButton() {
+  return button('Подтвердить вход', () => {
+    const popup = window.open('/api/v1/auth/oidc/start', '_blank');
+    if (!popup) {
+      show(paragraph('Браузер не открыл окно подтверждения. Разрешите всплывающие окна для этого сайта.'), confirmButton());
+      return;
+    }
+    show(paragraph('Подтвердите вход в открывшемся окне…'));
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+      let returned = false;
+      let refused = false;
+      try {
+        // While the window is at the provider it is another origin and reading its address throws.
+        const address = new URL(popup.location.href);
+        returned = address.origin === location.origin && !address.pathname.startsWith('/api/');
+        refused = returned && address.searchParams.has('error');
+      } catch (_) {
+        returned = false;
+      }
+      if (!returned && !popup.closed && ticks < 360) {
+        return;
+      }
+      clearInterval(timer);
+      if (!returned) {
+        show(paragraph('Вход не подтверждён.'), confirmButton());
+        return;
+      }
+      popup.close();
+      if (refused) {
+        show(
+          paragraph('Этот аккаунт OpenTodo не связан со входом через провайдера. Войдите в OpenTodo заново и откройте эту страницу в течение 10 минут.'),
+          link('/', 'Открыть OpenTodo'),
+        );
+        return;
+      }
+      show(paragraph('Вход подтверждён.'), button('Завершить подключение', finishConnection));
+    }, 500);
+  });
+}
+
 // Step 4: mint an OpenTodo token and hand it to the service. Runs only from a click on a button: nothing calls it
 // when the page loads, so a page opened by someone else's link connects nothing.
 async function finishConnection() {
@@ -109,11 +151,7 @@ async function finishConnection() {
   if (created.status !== 201) {
     const code = await openTodoCode(created);
     if (created.status === 403 && code === 'reauth_required') {
-      show(
-        paragraph('OpenTodo просит подтвердить вход'),
-        link('/api/v1/auth/oidc/start', 'Подтвердить вход', true),
-        button('Повторить', finishConnection),
-      );
+      show(paragraph('OpenTodo просит подтвердить вход: это нужно, чтобы выдать доступ к вашим задачам.'), confirmButton());
       return;
     }
     show(paragraph('Не удалось создать токен OpenTodo: ' + code));
@@ -173,7 +211,7 @@ async function main() {
     return;
   }
   if (me.status === 401) {
-    show(paragraph('Сначала войдите в OpenTodo'), link('/', 'Войти в OpenTodo', false));
+    show(paragraph('Сначала войдите в OpenTodo'), link('/', 'Войти в OpenTodo'));
     return;
   }
   let user;

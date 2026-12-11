@@ -205,6 +205,22 @@ fn the_script_writes_no_markup_logs_nothing_and_stores_nothing() -> erris::Resul
     Ok(())
 }
 
+/// A person who signs in through the provider has no password: the page proves who they are by sending them
+/// through the provider again, in a window it opens on their click, and never asks for a password. Mutations: a
+/// password field added, the confirmation opened without a click (browsers block that window), the plain link
+/// back, which left the person in OpenTodo's Settings with no way to this page.
+#[test]
+fn a_sign_in_is_confirmed_through_the_provider_never_by_a_password() -> erris::Result<()> {
+    // A password field or a call of OpenTodo's password confirmation; the word in a comment is not one.
+    for asking in ["'password'", "\"password\"", "/auth/reauth"] {
+        be::sure!(!SCRIPT.contains(asking), "connect.js asks for a password: {asking}")?;
+    }
+    be::eq!(SCRIPT.matches("window.open('/api/v1/auth/oidc/start'").count(), 1)?;
+    be::eq!(SCRIPT.matches("confirmButton()").count(), 4, "the confirmation is offered from a button only")?;
+    be::sure!(!SCRIPT.contains("link('/api/v1/auth/oidc/start'"), "the confirmation is a plain link again")?;
+    Ok(())
+}
+
 /// Nothing connects without a click: `finishConnection`, the one function that mints a token and calls finish, is
 /// never called directly, only handed to `button(...)` as its click handler, and the minting and the finish call
 /// appear nowhere else; `slack=ok` triggers nothing; after minting, every failure revokes the token. Read on the
