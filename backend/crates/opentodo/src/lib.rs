@@ -203,6 +203,20 @@ impl Client {
         Ok(patched.into_task())
     }
 
+    /// Moves the task to the Trash, from where the person can take it back. A task OpenTodo does not find (404) counts
+    /// as moved: it is gone already, and saying so twice changes nothing.
+    pub async fn delete_task(&self, id: &str) -> erris::Result<()> {
+        let (request, what) = self.request(Method::DELETE, &["tasks", id], None)?;
+        let sent = request.bearer_auth(&self.token).send().await;
+        let response = sent.wrap_report(format_args!("calling OpenTodo: {what}"))?;
+        let status = response.status();
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let body = response.bytes().await.wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
+        Err(refused(&what, status, &body))
+    }
+
     /// The account of this client's token.
     pub async fn me(&self) -> erris::Result<Account> {
         let (request, what) = self.request(Method::GET, &["me"], None)?;

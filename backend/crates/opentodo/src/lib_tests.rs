@@ -402,3 +402,33 @@ async fn dead_token_is_a_401_and_nothing_else() -> erris::Result<()> {
     assert!(!dead_token(&report), "{report:?}");
     Ok(())
 }
+
+/// `delete_task` sends `DELETE /api/v1/tasks/{id}` with the bearer token; a 204 and a 404 (already gone) are
+/// success, a 403 is OpenTodo's refusal naming the status and its code. Mutations: the wrong method or path; a 404
+/// read as a failure; any refusal read as success; the token not sent.
+#[tokio::test]
+async fn delete_task_moves_to_the_trash_and_a_missing_task_is_gone_already() -> erris::Result<()> {
+    let forbidden = json!({ "error": { "code": "forbidden", "message": "not your task" } });
+    let (base, requests) = stand_in(vec![
+        ("DELETE /api/v1/tasks/t1", Answer { status: StatusCode::NO_CONTENT, body: String::new() }),
+        ("DELETE /api/v1/tasks/t3", Answer { status: StatusCode::FORBIDDEN, body: forbidden.to_string() }),
+    ])
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    client.delete_task("t1").await?;
+    client.delete_task("t2").await?;
+    let failed = client.delete_task("t3").await;
+    let report = be::err!(failed)?;
+    let said = format!("{report:?} {report}");
+    for part in ["DELETE /api/v1/tasks/t3", "403", "forbidden"] {
+        be::contains!(said, part)?;
+    }
+    be::sure!(!said.contains(TOKEN), "{said}")?;
+
+    let seen = seen(&requests).await;
+    let calls: Vec<_> = seen.iter().map(|seen| seen.call.as_str()).collect();
+    be::eq!(calls, vec!["DELETE /api/v1/tasks/t1", "DELETE /api/v1/tasks/t2", "DELETE /api/v1/tasks/t3"])?;
+    let bearer = format!("Bearer {TOKEN}");
+    be::sure!(seen.iter().all(|seen| seen.authorization.as_deref() == Some(bearer.as_str())), "{seen:?}")?;
+    Ok(())
+}

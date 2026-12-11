@@ -111,6 +111,14 @@ pub struct PairMemory {
     pub due: Option<i64>,
 }
 
+/// One remembered pair of a connection: the to-do, its task, and what Slack said about the to-do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPair {
+    pub todo_id: String,
+    pub task_id: String,
+    pub memory: PairMemory,
+}
+
 /// The service's database and the key its tokens are sealed with. Cheap to clone: clones share the pool.
 #[derive(Clone)]
 pub struct Store {
@@ -292,6 +300,24 @@ impl Store {
         Ok(connections)
     }
 
+    /// The active connection of a Slack user, tokens opened; `None` when the user has none or theirs is disabled. A
+    /// row whose token does not open is an error naming the row, never a token: the person is then told it failed,
+    /// not that they never connected.
+    pub async fn connection_by_slack_user(&self, slack_user_id: &str) -> erris::Result<Option<Connection>> {
+        let row: Option<ConnectionRow> = sqlx::query_as(
+            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token \
+             FROM connection WHERE slack_user_id = $1 AND disabled_at IS NULL",
+        )
+        .bind(slack_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .wrap_report(format_args!("reading the connection of Slack user {slack_user_id}"))?;
+        match row {
+            Some(row) => self.open_connection(row).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// A `connection` row with both tokens opened; the error names the row and the column, never a token.
     fn open_connection(&self, row: ConnectionRow) -> erris::Result<Connection> {
         let (id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token) = row;
@@ -365,6 +391,22 @@ impl Store {
                 .await
                 .wrap_report(format_args!("reading the to-dos of connection {connection_id}"))?;
         Ok(rows.into_iter().map(|(todo_id, done, due)| (todo_id, PairMemory { done, due })).collect())
+    }
+
+    /// Every remembered pair of a connection, by to-do id. Empty for a connection that has none or does not exist.
+    pub async fn pairs(&self, connection_id: i64) -> erris::Result<Vec<StoredPair>> {
+        let rows: Vec<(String, String, bool, Option<i64>)> = sqlx::query_as(
+            "SELECT todo_id, task_id, slack_done, slack_due FROM pair WHERE connection_id = $1 ORDER BY todo_id",
+        )
+        .bind(connection_id)
+        .fetch_all(&self.pool)
+        .await
+        .wrap_report(format_args!("reading the pairs of connection {connection_id}"))?;
+        let pairs = rows
+            .into_iter()
+            .map(|(todo_id, task_id, done, due)| StoredPair { todo_id, task_id, memory: PairMemory { done, due } })
+            .collect();
+        Ok(pairs)
     }
 
     /// Remembers what Slack said about a to-do and which task it is paired with; a second call for the same to-do of

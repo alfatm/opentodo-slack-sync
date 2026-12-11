@@ -1,7 +1,7 @@
 //! Tests of [`crate::Store`]. The `Debug` ones are pure; the rest need PostgreSQL (`just test-db`), each in a
 //! schema of its own so they run in parallel.
 
-use crate::{Connection, NewConnection, PairMemory, PendingSlack, Store};
+use crate::{Connection, NewConnection, PairMemory, PendingSlack, Store, StoredPair};
 use aws_lc_rs::rand;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -402,5 +402,65 @@ async fn remembering_a_pair_of_an_unknown_connection_is_an_error() -> erris::Res
 async fn the_pairs_of_an_unknown_connection_are_empty() -> erris::Result<()> {
     let store = fresh_store().await?;
     be::empty!(store.pair_memories(4242).await?)?;
+    Ok(())
+}
+
+/// The pairs of a connection read back with their task and memory, ordered by to-do id whatever the order they were
+/// remembered in; another connection's pairs stay out; an unknown connection has none. Mutations: the read not
+/// filtered by connection, the order dropped, the task id or the due read from the wrong column.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn the_pairs_of_a_connection_read_back_in_to_do_order() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }).await?;
+    store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(1_700_000_040) }).await?;
+    store.remember_pair(theirs.id, "Td0", "task-9", PairMemory { done: true, due: None }).await?;
+    let want = vec![
+        StoredPair {
+            todo_id: "Td1".to_owned(),
+            task_id: "task-1".to_owned(),
+            memory: PairMemory { done: false, due: Some(1_700_000_040) },
+        },
+        StoredPair {
+            todo_id: "Td2".to_owned(),
+            task_id: "task-2".to_owned(),
+            memory: PairMemory { done: true, due: None },
+        },
+    ];
+    be::eq!(store.pairs(mine.id).await?, want)?;
+    be::empty!(store.pairs(4242).await?)?;
+    Ok(())
+}
+
+/// A Slack user's active connection is found with both tokens opened; a disabled one and an unknown user are `None`;
+/// a row whose token does not open is an error naming the row, never a token. Mutations: `disabled_at` not filtered,
+/// the lookup by the wrong column, a broken row read as no connection, the token formatted into the error.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_connection_is_found_by_its_slack_user_while_it_is_active() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let active = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let disabled = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    store.disable(disabled.id, "token_revoked").await?;
+    let broken = store.upsert_connection(&new_connection("U3", "O3", "c")).await?;
+    sqlx::query("UPDATE connection SET slack_token = '\\x00'::bytea || slack_token WHERE id = $1")
+        .bind(broken.id)
+        .execute(&store.pool)
+        .await?;
+
+    let found = be::some!(store.connection_by_slack_user("U1").await?)?;
+    be::eq!((found.id, found.opentodo_user_id.as_str()), (active.id, "O1"))?;
+    be::eq!(found.slack_token, format!("{SLACK_TOKEN}-a"))?;
+    be::eq!(found.opentodo_token, format!("{OPENTODO_TOKEN}-a"))?;
+    be::none!(store.connection_by_slack_user("U2").await?)?;
+    be::none!(store.connection_by_slack_user("O1").await?)?;
+    be::none!(store.connection_by_slack_user("U404").await?)?;
+
+    let failed = be::err!(store.connection_by_slack_user("U3").await)?;
+    let said = format!("{failed:?}");
+    be::contains!(said, &format!("connection {}", broken.id))?;
+    be::sure!(!said.contains(SLACK_TOKEN) && !said.contains(OPENTODO_TOKEN), "the error shows a token: {said}")?;
     Ok(())
 }
