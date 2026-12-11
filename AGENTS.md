@@ -1,8 +1,8 @@
 # opentodo-slack-sync
 
 Keeps each connected person's Slack To-dos tab and their OpenTodo tasks in step. The pair of a to-do and a task
-is the task's `origin`, and the state last seen in Slack is a custom field of the task; the database holds only
-who connected which Slack user to which OpenTodo account, with both tokens sealed.
+is the task's `origin`; the database holds who connected which Slack user to which OpenTodo account, with both
+tokens sealed, and what Slack said about each to-do on the last pass.
 
 ## Layout
 

@@ -17,6 +17,8 @@ use store::{NewConnection, Store};
 const REVOKED: &str = "xoxp-revoked-secret";
 const LIVE: &str = "xoxp-live-secret";
 const CHANGING: &str = "xoxp-changing-secret";
+/// The token of a person with one pending to-do, `T1`, whose task `k1` is completed in OpenTodo's Inbox.
+const PAIRED: &str = "xoxp-paired-secret";
 
 /// What Slack answers the `CHANGING` token, set by the test between rounds.
 const ANSWER_REVOKED: u8 = 0;
@@ -31,6 +33,14 @@ fn bearer(seen: &Seen, token: &str) -> bool {
 /// gets what `changing` says: refused as revoked, listed, or HTTP 500.
 fn slack_script(changing: Arc<AtomicU8>) -> impl Fn(&Seen) -> (StatusCode, Value) + Send + Sync + 'static {
     move |seen: &Seen| {
+        let todo =
+            json!({ "id": "T1", "title": "Call Bob", "status": "pending", "date_created": 1, "source_type": "manual" });
+        if bearer(seen, PAIRED) && seen.path.ends_with("/todos.update") {
+            return (StatusCode::OK, json!({ "ok": true, "todo": todo }));
+        }
+        if bearer(seen, PAIRED) && seen.path.ends_with("/todos.list") {
+            return (StatusCode::OK, json!({ "ok": true, "todos": [todo] }));
+        }
         if !seen.path.ends_with("/todos.list") {
             return (StatusCode::NOT_FOUND, json!({ "ok": false, "error": "unknown_method" }));
         }
@@ -54,6 +64,17 @@ fn slack_script(changing: Arc<AtomicU8>) -> impl Fn(&Seen) -> (StatusCode, Value
 fn opentodo_script(seen: &Seen) -> (StatusCode, Value) {
     if seen.authorization.as_deref().is_some_and(|value| value.contains("O_DEAD")) {
         return (StatusCode::UNAUTHORIZED, json!({ "error": { "code": "unauthorized", "message": "bad token" } }));
+    }
+    let paired = json!({
+        "id": "k1", "title": "Call Bob", "created_at": 1, "completed_at": 5,
+        "origin": { "kind": "import", "provider": "slack", "id": "T1" }
+    });
+    if seen.authorization.as_deref().is_some_and(|value| value.contains("O_PAIRED")) {
+        return match seen.path.as_str() {
+            "/api/v1/tasks" => (StatusCode::OK, json!({ "tasks": [paired] })),
+            "/api/v1/tasks/k1" => (StatusCode::OK, paired),
+            _ => (StatusCode::NOT_FOUND, json!({ "error": { "code": "not_found", "message": "no route" } })),
+        };
     }
     match seen.path.as_str() {
         "/api/v1/tasks" => (StatusCode::OK, json!({ "tasks": [] })),
@@ -204,5 +225,32 @@ async fn only_the_dead_connection_is_disabled() -> erris::Result<()> {
         .filter(|seen| seen.authorization.as_deref().is_some_and(|value| value.contains("O_DEAD1")))
         .count();
     be::eq!(dead_asked, 3)?;
+    Ok(())
+}
+
+/// The memory of a pass is stored and read by the next one. The stand-ins never change: the to-do stays pending
+/// and its task, in the Inbox, stays completed. The first pass has no memory, takes Slack as the truth and reopens
+/// the task; the second remembers that Slack said pending, so the completed task reads as completed in OpenTodo and
+/// goes to Slack. Mutations: the memory not stored or not loaded (every pass would reopen the task again, undoing
+/// what the person did in OpenTodo, and Slack would never hear of it), the memory of another connection read.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_pass_remembers_what_slack_said_for_the_next_one() -> erris::Result<()> {
+    let mut rig = rig().await?;
+    let other = rig.store.upsert_connection(&connection("U2", "O2", LIVE)).await?;
+    let paired = rig.store.upsert_connection(&connection("U1", "O_PAIRED", PAIRED)).await?;
+    let patches = |rig: &Rig| requests(&rig.opentodo).iter().filter(|seen| seen.path == "/api/v1/tasks/k1").count();
+    let updates = |rig: &Rig| requests(&rig.slack).iter().filter(|seen| seen.path.ends_with("/todos.update")).count();
+
+    rig.rounds(1).await;
+    be::eq!((patches(&rig), updates(&rig)), (1, 0))?;
+    let remembered = rig.store.pair_memories(paired.id).await?;
+    be::eq!(remembered.get("T1").map(|pair| (pair.done, pair.due)), Some((false, None)))?;
+    be::sure!(rig.store.pair_memories(other.id).await?.is_empty())?;
+
+    rig.rounds(1).await;
+    be::eq!((patches(&rig), updates(&rig)), (1, 1))?;
+    let remembered = rig.store.pair_memories(paired.id).await?;
+    be::eq!(remembered.get("T1").map(|pair| pair.done), Some(true))?;
     Ok(())
 }

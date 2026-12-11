@@ -26,12 +26,14 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
   switched on, the worker would sandbox the page and the connect flow would stop working.
 - **OpenTodo's OAuth was not usable**: its tokens work on the MCP endpoint only, and each person would have to
   switch on "Let AI apps and agents change my tasks" by hand.
-- **The database holds connections, not tasks.** Who connected which Slack user to which OpenTodo account, both
-  tokens sealed with the service's key (AES-256-GCM), and who was invited. The pair of a to-do and a task is
-  still the task's `origin`, and what Slack said on the last pass is one global custom text field of the task,
-  because Slack keeps no modification time. The price is one visible field on every task.
-- **Polling, both sides.** Slack has no event for a to-do; reading both lists on every pass is simpler than a
-  stream on one of them and loses nothing.
+- **The database holds connections and a memory, not tasks.** Who connected which Slack user to which OpenTodo
+  account, both tokens sealed with the service's key (AES-256-GCM), who was invited, and what Slack said about
+  each to-do on the last pass. Slack keeps no modification time, so without that memory "completed in OpenTodo"
+  and "reopened in Slack" look the same. The pair of a to-do and a task is the task's `origin`; the memory was
+  first kept in a custom field of the task, which showed on every task and could not be written in the Inbox.
+- **Polling, both sides.** Slack's Events API has no event for a to-do (its index was read on 2026-12-11: the
+  nearest are `star_added` and `star_removed`, of the older saved items), so Slack can only be asked. Reading
+  both lists on every pass is then simpler than a stream on OpenTodo's side alone, and loses nothing.
 - **One replica.** Two at once can each make a task for the same new to-do and each send the same invitation, so
   a deployment stops the old pod before it starts the new.
 - **On doubt, nothing.** The service never deletes a task and never completes a to-do it is unsure about. A
@@ -42,15 +44,14 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
 
 | Situation | Result |
 |---|---|
-| A pending or snoozed to-do without a task | a task in the person's project, with the due time and a link to the message. Its title is the first line of the message, at most 200 characters, with Slack's link and mention markup read as text; a longer message is the task's description in full |
+| A pending or snoozed to-do without a task | a task in the person's Inbox, with the due time and a link to the message. Its title is the first line of the message, at most 200 characters, with Slack's link and mention markup read as text; a longer message is the task's description in full. A task of a saved message starts its description with a link that opens the message in the Slack app, and its origin is the message's web address |
 | A completed to-do without a task | nothing |
 | Completed or reopened in Slack | the task follows |
 | Completed or reopened in OpenTodo | the to-do follows |
 | Due moved or cleared on one side | the other follows; a date-only task due reaches Slack at `DEFAULT_DUE_TIME` |
 | Both sides changed the same thing | Slack wins |
 | The task is in the Trash | its to-do is completed, once; the task is never made again. Reopened in Slack afterwards, the to-do stays open; taken back out of the Trash, the task reopens it |
-| The task is in the Inbox | left alone: OpenTodo refuses custom fields there. Move it to any project |
-| The task has no memory (the field was cleared) | the task is made to match Slack |
+| The pair has no memory (a new connection, a reconnect) | the task is made to match Slack |
 | A Salesforce to-do changed in OpenTodo | left alone: Slack does not let it change |
 | The to-do is gone from Slack | the task is left alone |
 | Two tasks claim one to-do | the older one is the pair, the other is left alone |
@@ -58,6 +59,10 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
 Limits:
 
 - A title and a description are written once, when the task is made.
+- The link into the Slack app (`slack://…`) opens only for a person who allowed the scheme `slack` in OpenTodo:
+  Settings → Integrations → Links to other apps. Until then it reads as text; the origin's web address works for
+  everybody.
+- A reconnect starts without memory: on its first pass every task takes Slack's state.
 - A mention reads as the person's name when the token has the user scope `users:read`, and as the user id
   (`@U036D7P16HE`) without it or when the lookup fails on the pass that makes the task.
 - A task purged from the Trash while its to-do is still pending is made again.
@@ -68,7 +73,6 @@ Limits:
 - When Slack refuses a change made in OpenTodo, the task keeps it, the log names the refusal on every pass, and
   what Slack itself changes still reaches the task.
 - A to-do in a status this build does not know is passed by, with a warning.
-- A task trashed while in the Inbox leaves its to-do as it is.
 - When the Trash completed a to-do but the task could not be told so, a later reopening in Slack is undone once.
 - A token OpenTodo made for a connection that was later replaced stays in the person's API tokens until they
   delete it.
@@ -87,8 +91,6 @@ Limits:
 | `INVITE_SECONDS` | `300` | seconds between invitation rounds, at least 60; a round invites at most 20 people |
 | `SLACK_API_URL` | `https://slack.com/api` | |
 | `SLACK_AUTHORIZE_URL` | `https://slack.com/oauth/v2/authorize` | |
-| `OPENTODO_PROJECT` | `Slack` | the project new tasks are made in, in each person's account; made when missing |
-| `OPENTODO_FIELD` | `Slack sync` | the global text field of the memory; made when missing |
 | `TIMEZONE` | `UTC` | the IANA zone a Slack due time is written in on a task |
 | `DEFAULT_DUE_TIME` | `09:00` | the wall time a date-only task due stands for in Slack |
 | `POLL_SECONDS` | `60` | seconds between rounds; fewer than 5 counts as 5 |

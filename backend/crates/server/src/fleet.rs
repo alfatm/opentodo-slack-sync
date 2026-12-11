@@ -11,7 +11,7 @@
 //! - Each connection keeps its own clients and name cache across rounds, rebuilt when either token changes.
 
 use crate::config::Zone;
-use crate::pass::{Outcome, Sides};
+use crate::pass::{Outcome, Remembered, Sides};
 use erris::prelude::*;
 use jiff::Timestamp;
 use std::collections::BTreeMap;
@@ -19,7 +19,8 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
-use store::{Connection, Store};
+use store::{Connection, PairMemory, Store};
+use sync::Memory;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
@@ -86,7 +87,7 @@ impl Fleet {
         self.strikes.retain(|id, _| connections.iter().any(|connection| connection.id == *id));
         let mut dead = Vec::new();
         for connection in &connections {
-            let verdict = self.pass_one(connection).await;
+            let verdict = self.pass_one(store, connection).await;
             self.stamp();
             match verdict {
                 Verdict::Other => {
@@ -114,7 +115,7 @@ impl Fleet {
         self.progress.store(Timestamp::now().as_second(), Ordering::Relaxed);
     }
 
-    async fn pass_one(&mut self, connection: &Connection) -> Verdict {
+    async fn pass_one(&mut self, store: &Store, connection: &Connection) -> Verdict {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let built = self.sides_for(connection);
         let sides = match built {
@@ -124,14 +125,34 @@ impl Fleet {
                 return Verdict::Other;
             }
         };
-        // TODO(store): load and save the memory
-        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass(&BTreeMap::new())).await;
+        // Without the memory every pair would take Slack as the truth and undo what was done in OpenTodo since the
+        // last pass: a pass that cannot read it is not run.
+        let loaded = store.pair_memories(connection.id).await;
+        let memory: BTreeMap<String, Memory> = match loaded {
+            Ok(pairs) => {
+                pairs.into_iter().map(|(todo, pair)| (todo, Memory { done: pair.done, due: pair.due })).collect()
+            }
+            Err(report) => {
+                tracing::warn!(%slack_user, %opentodo_user, error = ?report, "the memory could not be read; no pass");
+                return Verdict::Other;
+            }
+        };
+        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass(&memory)).await;
         let Some(passed) = timed.ok() else {
             tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "pass given up, too slow");
             return Verdict::Other;
         };
         let report = match passed {
-            Ok((outcome, _)) => {
+            Ok((outcome, remembered)) => {
+                // A memory that could not be stored is learnt again on the next pass: the sides already agree, so
+                // that pass changes nothing but the memory.
+                for Remembered { todo_id, task_id, memory } in remembered {
+                    let pair = PairMemory { done: memory.done, due: memory.due };
+                    let stored = store.remember_pair(connection.id, &todo_id, &task_id, pair).await;
+                    if let Err(report) = stored {
+                        tracing::warn!(%slack_user, %opentodo_user, error = ?report, "a memory could not be stored");
+                    }
+                }
                 if outcome == (Outcome { skipped: outcome.skipped, ..Outcome::default() }) {
                     tracing::debug!(%slack_user, %opentodo_user, ?outcome, "pass done, nothing to send");
                 } else {
