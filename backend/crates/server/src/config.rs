@@ -60,12 +60,6 @@ pub struct OpenTodoEnv {
     pub url: String,
     /// A token of an OpenTodo administrator: the invitation round lists the accounts with it.
     pub admin_token: Option<String>,
-    /// The project new tasks are created in; created when missing.
-    #[env(default = "Slack")]
-    pub project: String,
-    /// The global text field that remembers what Slack last said; created when missing.
-    #[env(default = "Slack sync")]
-    pub field: String,
 }
 
 /// The settings of a pass that are checked once, at boot, so a typo stops the start instead of every pass.

@@ -1,20 +1,17 @@
 //! One pass: read both sides, plan, send. A failure of one item never stops the others, and a pass that cannot
-//! read a side sends nothing.
+//! read a side sends nothing. The caller keeps the memory: it hands it in and stores what the pass gives back.
 
 use crate::config::Zone;
 use erris::prelude::*;
 use jiff::Timestamp;
 use std::collections::BTreeMap;
-use sync::{Context, PairChange, Plan};
-
-/// A dry run's stand-in for the id of a project or field a real pass would make first.
-const MISSING: &str = "(not made yet)";
+use sync::{Context, Memory, PairChange, Plan};
 
 pub struct Sides {
     pub slack: slack::Client,
     pub opentodo: opentodo::Client,
-    pub project_name: String,
-    pub field_name: String,
+    /// The person's Slack workspace, for the links that open a saved message in the Slack app.
+    pub team_id: String,
     pub zone: Zone,
     pub dry_run: bool,
     /// Slack user ids to names, looked up once per process; `None` for an id Slack could not name, so it is not
@@ -32,38 +29,38 @@ pub struct Outcome {
     pub failed: usize,
 }
 
+/// One to-do's memory to store after a pass: its paired task and what Slack said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remembered {
+    pub todo_id: String,
+    pub task_id: String,
+    pub memory: Memory,
+}
+
 impl Sides {
-    pub async fn pass(&self) -> erris::Result<Outcome> {
-        // Looked up on every pass: a project or field removed by hand is made again instead of failing forever.
-        // A dry run writes nothing, these two included: what is missing gets a name that says so.
-        let (project_id, field_id) = if self.dry_run {
-            let project = self.opentodo.find_project(&self.project_name).await.wrap_report("finding the project")?;
-            let field = self.opentodo.find_text_field(&self.field_name).await.wrap_report("finding the sync field")?;
-            (project.unwrap_or_else(|| MISSING.to_owned()), field.unwrap_or_else(|| MISSING.to_owned()))
-        } else {
-            let project = self.opentodo.ensure_project(&self.project_name).await.wrap_report("finding the project")?;
-            let field =
-                self.opentodo.ensure_text_field(&self.field_name).await.wrap_report("finding the sync field")?;
-            (project, field)
-        };
-        let todos = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
+    /// One pass with `memory`, what Slack said on the last pass by to-do id. Gives back what was done and the
+    /// memory to store: only what the sends it belongs to made true, nothing for a send that failed and nothing in a
+    /// dry run. A to-do missing from what is given back keeps the memory it had.
+    pub async fn pass(&self, memory: &BTreeMap<String, Memory>) -> erris::Result<(Outcome, Vec<Remembered>)> {
+        // OpenTodo is read first, so a pass whose two tokens are both dead is told apart by OpenTodo's refusal.
         let tasks = self.opentodo.list_tasks().await.wrap_report("listing the OpenTodo tasks")?;
+        let todos = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
         let names = self.names_for(&todos).await;
         let ctx = Context {
-            names: &names,
-            project_id: &project_id,
-            field_id: &field_id,
             tz: &self.zone.tz,
             tz_name: &self.zone.name,
             default_time: self.zone.default_time,
             now_ms: Timestamp::now().as_millisecond(),
+            names: &names,
+            memory,
+            team_id: &self.team_id,
         };
         let plan = sync::plan(&todos, &tasks, &ctx);
         for skip in &plan.skipped {
             tracing::debug!(todo = ?skip.todo_id, task = ?skip.task_id, reason = ?skip.reason, "left alone");
         }
         if self.dry_run {
-            return Ok(describe(&plan));
+            return Ok((describe(&plan), Vec::new()));
         }
         Ok(self.send(&plan).await)
     }
@@ -94,59 +91,75 @@ impl Sides {
         known.iter().filter_map(|(id, name)| name.clone().map(|name| (id.clone(), name))).collect()
     }
 
-    async fn send(&self, plan: &Plan) -> Outcome {
+    async fn send(&self, plan: &Plan) -> (Outcome, Vec<Remembered>) {
         let mut outcome = Outcome { skipped: plan.skipped.len(), ..Outcome::default() };
-        for task in &plan.create {
-            let created = self.opentodo.create_task(task).await;
+        let mut remembered = Vec::new();
+        for creation in &plan.create {
+            let created = self.opentodo.create_task(&creation.task).await;
             match created {
                 Ok(made) => {
-                    tracing::info!(task = %made.id, todo = ?task.origin.id, "task created from a to-do");
+                    tracing::info!(task = %made.id, todo = %creation.todo_id, "task created from a to-do");
                     outcome.created += 1;
+                    remembered.push(Remembered {
+                        todo_id: creation.todo_id.clone(),
+                        task_id: made.id,
+                        memory: creation.remember,
+                    });
                 }
                 Err(report) => {
-                    tracing::warn!(todo = ?task.origin.id, error = ?report, "creating a task failed");
+                    tracing::warn!(todo = %creation.todo_id, error = ?report, "creating a task failed");
                     outcome.failed += 1;
                 }
             }
         }
         for pair in &plan.pairs {
-            self.send_pair(pair, &mut outcome).await;
+            let memory = self.send_pair(pair, &mut outcome).await;
+            if let Some(memory) = memory {
+                remembered.push(Remembered { todo_id: pair.todo_id.clone(), task_id: pair.task_id.clone(), memory });
+            }
         }
-        outcome
+        (outcome, remembered)
     }
 
-    /// Slack first: were the task to remember a change Slack then refused, the next pass would read Slack's old
-    /// state as a change made there and undo the task.
-    async fn send_pair(&self, pair: &PairChange, outcome: &mut Outcome) {
+    /// Slack first, and the memory only once every send it belongs to went through: were the memory to hold a
+    /// change Slack then refused, the next pass would read Slack's old state as a change made there and undo the
+    /// task. The memory to store, if any.
+    async fn send_pair(&self, pair: &PairChange, outcome: &mut Outcome) -> Option<Memory> {
         if let Some(update) = &pair.slack {
             let sent = self.slack.update(&pair.todo_id, update).await;
             if let Err(report) = sent {
                 tracing::warn!(todo = %pair.todo_id, task = %pair.task_id, error = ?report, "to-do update failed");
                 outcome.failed += 1;
                 // What Slack itself changed still reaches the task; the refused change is planned again next pass.
-                if let Some(patch) = &pair.task_if_refused {
-                    self.patch(pair, patch, outcome).await;
-                }
-                return;
+                let patched = match &pair.task_if_refused {
+                    Some(patch) => self.patch(pair, patch, outcome).await,
+                    None => true,
+                };
+                return pair.remember_if_refused.filter(|_| patched);
             }
             tracing::info!(todo = %pair.todo_id, task = %pair.task_id, ?update, "to-do updated");
             outcome.to_slack += 1;
         }
-        if let Some(patch) = &pair.task {
-            self.patch(pair, patch, outcome).await;
-        }
+        let patched = match &pair.task {
+            Some(patch) => self.patch(pair, patch, outcome).await,
+            None => true,
+        };
+        pair.remember.filter(|_| patched)
     }
 
-    async fn patch(&self, pair: &PairChange, patch: &model::TaskPatch, outcome: &mut Outcome) {
+    /// Whether the task took `patch`.
+    async fn patch(&self, pair: &PairChange, patch: &model::TaskPatch, outcome: &mut Outcome) -> bool {
         let sent = self.opentodo.patch_task(&pair.task_id, patch).await;
         match sent {
             Ok(_) => {
                 tracing::info!(todo = %pair.todo_id, task = %pair.task_id, ?patch, "task updated");
                 outcome.to_opentodo += 1;
+                true
             }
             Err(report) => {
                 tracing::warn!(todo = %pair.todo_id, task = %pair.task_id, error = ?report, "task update failed");
                 outcome.failed += 1;
+                false
             }
         }
     }
@@ -154,12 +167,13 @@ impl Sides {
 
 /// A dry run's answer: the same counts, with every item logged and nothing sent.
 fn describe(plan: &Plan) -> Outcome {
-    for task in &plan.create {
-        tracing::info!(todo = ?task.origin.id, title = %task.title, "dry run: would create a task");
+    for creation in &plan.create {
+        let (todo, title) = (&creation.todo_id, &creation.task.title);
+        tracing::info!(%todo, %title, "dry run: would create a task");
     }
     for pair in &plan.pairs {
         let (todo, task) = (&pair.todo_id, &pair.task_id);
-        tracing::info!(%todo, %task, slack = ?pair.slack, opentodo = ?pair.task, "dry run: would update");
+        tracing::info!(%todo, %task, slack = ?pair.slack, opentodo = ?pair.task, remember = ?pair.remember, "dry run: would update");
     }
     Outcome {
         created: plan.create.len(),

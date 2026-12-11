@@ -11,7 +11,7 @@ use erris::be;
 use erris::prelude::*;
 use model::{Due, NewTask, Origin, Task, TaskPatch};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -109,9 +109,9 @@ fn bare_task(id: &str) -> serde_json::Value {
 }
 
 /// `list_tasks` asks for tombstones and reads a task whose optional members are all left out, one that sends them as
-/// `null`, and one that carries them all, keeping only the string field. Mutations: the query dropped; any optional
-/// member made required; a member read from the wrong key; a number field value kept (or stringified); an unknown
-/// member of `origin` refused; the trailing slash of the address doubled into the path.
+/// `null`, and one that carries them all, passing custom `fields` and other unknown members by. Mutations: the query
+/// dropped; any optional member made required; a member read from the wrong key; an unknown member of a task or of
+/// `origin` refused; the trailing slash of the address doubled into the path.
 #[tokio::test]
 async fn list_tasks_reads_tombstones_with_members_absent_null_and_present() -> erris::Result<()> {
     let full = json!({
@@ -143,7 +143,6 @@ async fn list_tasks_reads_tombstones_with_members_absent_null_and_present() -> e
             deleted_at: None,
             created_at,
             origin: None,
-            fields: BTreeMap::new(),
         }
     };
     let present = Task {
@@ -155,7 +154,6 @@ async fn list_tasks_reads_tombstones_with_members_absent_null_and_present() -> e
         deleted_at: Some(1_797_001_412_808),
         created_at: 1_797_001_412_732,
         origin: Some(slack_origin()),
-        fields: BTreeMap::from([("f-text".into(), "pending 1765524600".into())]),
     };
     assert_eq!(tasks, vec![absent("t1", 1), absent("t2", 2), present]);
 
@@ -167,25 +165,23 @@ async fn list_tasks_reads_tombstones_with_members_absent_null_and_present() -> e
     Ok(())
 }
 
-/// `patch_task` sends `Some(None)` as an explicit `null`, leaves out every outer `None`, sends `fields` as the
-/// partial object given and leaves it out when empty; an empty patch makes no request. Mutations: `Some(None)` left
-/// out (or `None` sent as `null`); `fields` sent when empty; the empty-patch guard removed (the stand-in then sees a
-/// third request) or made to refuse a patch that only sets `fields`.
+/// `patch_task` sends `Some(None)` as an explicit `null` and leaves out every outer `None`; an empty patch makes no
+/// request. Mutations: `Some(None)` left out (or `None` sent as `null`); the empty-patch guard removed (the stand-in
+/// then sees a fourth request) or made to refuse a patch that only clears the due.
 #[tokio::test]
 async fn patch_task_sends_null_for_a_clear_and_only_what_changed() -> erris::Result<()> {
     let (base, requests) = stand_in(vec![("PATCH /api/v1/tasks/t1", ok(bare_task("t1")))]).await?;
     let client = Client::new(&base, TOKEN)?;
 
-    let reopen =
-        TaskPatch { completed_at: Some(None), due: None, fields: BTreeMap::from([("f1".into(), "pending 5".into())]) };
+    let reopen = TaskPatch { completed_at: Some(None), due: None };
     let task = client.patch_task("t1", &reopen).await?;
     assert_eq!(task.id, "t1");
 
     let due = Due { date: "2026-12-12".into(), time: None, tz: None };
-    let reschedule = TaskPatch { completed_at: Some(Some(7)), due: Some(Some(due)), fields: BTreeMap::new() };
+    let reschedule = TaskPatch { completed_at: Some(Some(7)), due: Some(Some(due)) };
     client.patch_task("t1", &reschedule).await?;
 
-    let clear_due = TaskPatch { completed_at: None, due: Some(None), fields: BTreeMap::new() };
+    let clear_due = TaskPatch { completed_at: None, due: Some(None) };
     client.patch_task("t1", &clear_due).await?;
 
     let empty = client.patch_task("t1", &TaskPatch::default()).await;
@@ -195,7 +191,7 @@ async fn patch_task_sends_null_for_a_clear_and_only_what_changed() -> erris::Res
     let seen = seen(&requests).await;
     let bodies: Vec<_> = seen.iter().map(|seen| seen.body.clone()).collect();
     let want = vec![
-        Some(json!({ "completed_at": null, "fields": { "f1": "pending 5" } })),
+        Some(json!({ "completed_at": null })),
         Some(json!({ "completed_at": 7, "due": { "date": "2026-12-12" } })),
         Some(json!({ "due": null })),
     ];
@@ -204,38 +200,34 @@ async fn patch_task_sends_null_for_a_clear_and_only_what_changed() -> erris::Res
     Ok(())
 }
 
-/// `create_task` sends the title, the project, the origin and the fields, leaves `due` out when `None` and `fields`
-/// out when empty, and reads OpenTodo's 201 answer. Mutations: `due` sent as `null`; `origin` or `fields` left out;
-/// `fields` sent when empty; a 201 taken for a refusal.
+/// `create_task` sends the title and the origin, leaves `due` and `description` out when `None`, and sends no
+/// `project_id` and no `fields`, so the task lands in the Inbox; it reads OpenTodo's 201 answer. Mutations: `due`
+/// sent as `null`; `origin` left out; a `project_id` or `fields` member sent (the task would leave the Inbox, or a
+/// field write OpenTodo refuses there); a 201 taken for a refusal.
 #[tokio::test]
 async fn create_task_leaves_out_what_is_unset() -> erris::Result<()> {
-    let answer = json!({ "id": "t9", "title": "From slack", "project_id": "p1", "created_at": 3 });
+    let answer = json!({ "id": "t9", "title": "From slack", "project_id": null, "created_at": 3 });
     let (base, requests) = stand_in(vec![("POST /api/v1/tasks", created(answer))]).await?;
     let client = Client::new(&base, TOKEN)?;
-    let new = NewTask {
-        title: "From slack".into(),
-        description: None,
-        project_id: "p1".into(),
-        due: None,
-        origin: slack_origin(),
-        fields: BTreeMap::from([("f1".into(), "pending 1".into())]),
-    };
+    let new = NewTask { title: "From slack".into(), description: None, due: None, origin: slack_origin() };
     let task = client.create_task(&new).await?;
-    assert_eq!((task.id.as_str(), task.project_id.as_deref()), ("t9", Some("p1")));
+    assert_eq!((task.id.as_str(), task.project_id.as_deref()), ("t9", None));
     let want = json!({
-        "title": "From slack", "project_id": "p1",
+        "title": "From slack",
         "origin": { "kind": "import", "provider": "slack", "id": "bWVz", "url": "https://x.slack.com/archives/C1/p1" },
-        "fields": { "f1": "pending 1" }
     });
-    assert_eq!(only_body(&requests).await?, want);
+    let body = only_body(&requests).await?;
+    assert_eq!(body.get("project_id"), None);
+    assert_eq!(body.get("fields"), None);
+    assert_eq!(body, want);
 
     let (base, requests) = stand_in(vec![("POST /api/v1/tasks", created(bare_task("t10")))]).await?;
     let due = Due { date: "2026-12-12".into(), time: Some("10:30".into()), tz: Some("Europe/Moscow".into()) };
-    let dated = NewTask { due: Some(due), description: Some("all of it".into()), fields: BTreeMap::new(), ..new };
+    let dated = NewTask { due: Some(due), description: Some("all of it".into()), ..new };
     Client::new(&base, TOKEN)?.create_task(&dated).await?;
     let body = only_body(&requests).await?;
     assert_eq!(body.get("due"), Some(&json!({ "date": "2026-12-12", "time": "10:30", "tz": "Europe/Moscow" })));
-    assert_eq!(body.get("fields"), None);
+    assert_eq!(body.get("project_id"), None);
     assert_eq!(body.get("description"), Some(&json!("all of it")));
     Ok(())
 }
@@ -253,7 +245,7 @@ async fn a_refusal_names_status_code_and_message_but_never_the_token() -> erris:
     ])
     .await?;
     let client = Client::new(&base, TOKEN)?;
-    let patch = TaskPatch { fields: BTreeMap::from([("f1".into(), "x".into())]), ..TaskPatch::default() };
+    let patch = TaskPatch { completed_at: Some(Some(1)), ..TaskPatch::default() };
 
     let failed = client.patch_task("t1", &patch).await;
     let report = be::err!(failed)?;
@@ -275,86 +267,6 @@ async fn a_refusal_names_status_code_and_message_but_never_the_token() -> erris:
     let authorizations: Vec<_> = seen(&requests).await.into_iter().map(|seen| seen.authorization).collect();
     let bearer = Some(format!("Bearer {TOKEN}"));
     assert_eq!(authorizations, vec![bearer.clone(), bearer]);
-    Ok(())
-}
-
-/// `ensure_project` answers an existing live project of exactly that name without creating one, passes over a
-/// project in the Trash and creates, and of two live ones takes the oldest. Mutations: a create although one exists;
-/// a project in the Trash counted live; the name matched ignoring case; the first match (or the smallest id) taken
-/// instead of the oldest.
-#[tokio::test]
-async fn ensure_project_reuses_the_oldest_live_one_and_creates_otherwise() -> erris::Result<()> {
-    let create = ("POST /api/v1/projects", created(json!({ "id": "p-new", "name": "Slack" })));
-
-    let projects = json!({ "projects": [
-        { "id": "p-lower", "name": "slack", "created_at": 1 },
-        { "id": "p1", "name": "Slack", "created_at": 5, "archived": false }
-    ] });
-    let (base, requests) = stand_in(vec![("GET /api/v1/projects", ok(projects)), create.clone()]).await?;
-    assert_eq!(Client::new(&base, TOKEN)?.ensure_project("Slack").await?, "p1");
-    assert_eq!(calls(&requests).await, vec!["GET /api/v1/projects"]);
-
-    let projects = json!({ "projects": [{ "id": "p-gone", "name": "Slack", "created_at": 1, "deleted_at": 9 }] });
-    let (base, requests) = stand_in(vec![("GET /api/v1/projects", ok(projects)), create.clone()]).await?;
-    assert_eq!(Client::new(&base, TOKEN)?.ensure_project("Slack").await?, "p-new");
-    let seen = seen(&requests).await;
-    let bodies: Vec<_> = seen.iter().map(|seen| (seen.call.as_str(), seen.body.clone())).collect();
-    assert_eq!(
-        bodies,
-        vec![("GET /api/v1/projects", None), ("POST /api/v1/projects", Some(json!({ "name": "Slack" })))]
-    );
-
-    let projects = json!({ "projects": [
-        { "id": "a-younger", "name": "Slack", "created_at": 20 },
-        { "id": "b-older", "name": "Slack", "created_at": 10 }
-    ] });
-    let (base, requests) = stand_in(vec![("GET /api/v1/projects", ok(projects)), create]).await?;
-    assert_eq!(Client::new(&base, TOKEN)?.ensure_project("Slack").await?, "b-older");
-    assert_eq!(calls(&requests).await, vec!["GET /api/v1/projects"]);
-    Ok(())
-}
-
-/// `ensure_text_field` answers the live global text field of that name without creating one; creates a global text
-/// field when no live field has the name, a field in the Trash not counting; and refuses, creating nothing, when the
-/// live field of that name is project-scoped or of another type. Mutations: a create although one exists; the type
-/// or the scope not checked (the foreign field reused); a foreign field passed over and a second one created; a field
-/// in the Trash counted live; the create's body without `type` or `workspace_id`.
-#[tokio::test]
-async fn ensure_text_field_reuses_creates_and_refuses_a_foreign_one() -> erris::Result<()> {
-    let name = "Slack sync";
-    let create = ("POST /api/v1/fields", created(json!({ "id": "f-new", "name": name, "type": "text" })));
-    let global_text = json!({ "id": "f1", "name": name, "type": "text", "workspace_id": "*", "created_at": 1 });
-
-    let fields =
-        json!({ "fields": [{ "id": "f0", "name": "Other", "type": "text", "workspace_id": "*" }, global_text] });
-    let (base, requests) = stand_in(vec![("GET /api/v1/fields", ok(fields)), create.clone()]).await?;
-    assert_eq!(Client::new(&base, TOKEN)?.ensure_text_field(name).await?, "f1");
-    assert_eq!(calls(&requests).await, vec!["GET /api/v1/fields"]);
-
-    let want_create = json!({ "name": name, "type": "text", "workspace_id": "*" });
-    for fields in [
-        json!({ "fields": [] }),
-        json!({ "fields": [{ "id": "f-gone", "name": name, "type": "text", "workspace_id": "*", "deleted_at": 9 }] }),
-    ] {
-        let (base, requests) = stand_in(vec![("GET /api/v1/fields", ok(fields)), create.clone()]).await?;
-        assert_eq!(Client::new(&base, TOKEN)?.ensure_text_field(name).await?, "f-new");
-        let seen = seen(&requests).await;
-        let bodies: Vec<_> = seen.iter().map(|seen| (seen.call.as_str(), seen.body.clone())).collect();
-        assert_eq!(bodies, vec![("GET /api/v1/fields", None), ("POST /api/v1/fields", Some(want_create.clone()))]);
-    }
-
-    for foreign in [
-        json!({ "id": "f-scoped", "name": name, "type": "text", "project_id": "p1" }),
-        json!({ "id": "f-number", "name": name, "type": "number", "workspace_id": "*" }),
-    ] {
-        let fields = json!({ "fields": [foreign] });
-        let (base, requests) = stand_in(vec![("GET /api/v1/fields", ok(fields)), create.clone()]).await?;
-        let refused = Client::new(&base, TOKEN)?.ensure_text_field(name).await;
-        let report = be::err!(refused)?;
-        let said = report.to_string();
-        assert!(said.contains(name) && said.contains("not a global text field"), "{said}");
-        assert_eq!(calls(&requests).await, vec!["GET /api/v1/fields"]);
-    }
     Ok(())
 }
 

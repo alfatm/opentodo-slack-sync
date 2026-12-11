@@ -1,7 +1,6 @@
 //! What the two sides hold, in the words both clients and the reconciliation share. No network, no clock.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// A to-do's state in Slack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +38,10 @@ pub struct SlackTodo {
     pub source: TodoSource,
     /// The saved message's link; absent on a manual to-do.
     pub permalink: Option<String>,
+    /// The channel of the saved message; absent on a manual to-do.
+    pub channel_id: Option<String>,
+    /// The saved message's timestamp, its id within the channel; absent on a manual to-do.
+    pub message_ts: Option<String>,
 }
 
 /// A change to one to-do for `todos.update`. A `None` leaves the field as it is.
@@ -81,7 +84,7 @@ pub struct Origin {
 pub struct Task {
     pub id: String,
     pub title: String,
-    /// `None` is the Inbox, where OpenTodo refuses every custom field write.
+    /// `None` is the Inbox.
     pub project_id: Option<String>,
     pub due: Option<Due>,
     /// Unix milliseconds.
@@ -91,20 +94,16 @@ pub struct Task {
     /// Unix milliseconds.
     pub created_at: i64,
     pub origin: Option<Origin>,
-    /// Text values of custom fields by field definition id; values of another type are left out.
-    pub fields: BTreeMap<String, String>,
 }
 
-/// A task to create.
+/// A task to create, always in the Inbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTask {
     pub title: String,
     /// Markdown; `None` when the title says it all.
     pub description: Option<String>,
-    pub project_id: String,
     pub due: Option<Due>,
     pub origin: Origin,
-    pub fields: BTreeMap<String, String>,
 }
 
 /// A change to one task. An outer `None` leaves the field as it is; `Some(None)` clears it.
@@ -113,6 +112,4 @@ pub struct TaskPatch {
     /// Unix milliseconds.
     pub completed_at: Option<Option<i64>>,
     pub due: Option<Option<Due>>,
-    /// Merged into the task's values key by key.
-    pub fields: BTreeMap<String, String>,
 }

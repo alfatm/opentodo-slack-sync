@@ -145,9 +145,10 @@ async fn list_all_follows_the_cursor_across_pages_in_order() -> erris::Result<()
 }
 
 /// A message to-do, a manual one, a Salesforce one and one of a source this build does not know map to the model
-/// exactly: the permalink kept or absent, a missing `date_due` as `None`, a missing title as the empty string, extra
-/// fields passed by; a page without `response_metadata` is the last. An unknown status fails the listing and names
-/// the value. Mutations: a field read from the wrong key, `source_type` mapped to the wrong variant or an unknown one
+/// exactly: the permalink, the channel and the message timestamp kept or absent, a missing `date_due` as `None`, a
+/// missing title as the empty string, extra fields passed by; a page without `response_metadata` is the last. An
+/// unknown status fails the listing and names the value. Mutations: a field read from the wrong key (`channel_id` or
+/// `message_ts` included), either of those made required, `source_type` mapped to the wrong variant or an unknown one
 /// dropped or refused, an unknown status read as one of the known three.
 #[tokio::test]
 async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
@@ -184,6 +185,8 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
             date_due: Some(1_700_086_400),
             source: TodoSource::Message,
             permalink: Some("https://acme.slack.com/archives/C1/p1700000000000100".into()),
+            channel_id: Some("C1".into()),
+            message_ts: Some("1700000000.000100".into()),
         },
         SlackTodo {
             id: "Tn".into(),
@@ -193,6 +196,8 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
             date_due: None,
             source: TodoSource::Manual,
             permalink: None,
+            channel_id: None,
+            message_ts: None,
         },
         SlackTodo {
             id: "Ts".into(),
@@ -202,6 +207,8 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
             date_due: None,
             source: TodoSource::SalesforceTask,
             permalink: None,
+            channel_id: None,
+            message_ts: None,
         },
         SlackTodo {
             id: "Tx".into(),
@@ -211,6 +218,8 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
             date_due: None,
             source: TodoSource::Other("jira_issue".into()),
             permalink: None,
+            channel_id: None,
+            message_ts: None,
         },
     ];
     be::eq!(todos, want)?;

@@ -36,8 +36,6 @@ const PASS_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct Settings {
     pub slack_api_url: String,
     pub opentodo_url: String,
-    pub project: String,
-    pub field: String,
     pub zone: Zone,
     pub dry_run: bool,
 }
@@ -126,13 +124,14 @@ impl Fleet {
                 return Verdict::Other;
             }
         };
-        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass()).await;
+        // TODO(store): load and save the memory
+        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass(&BTreeMap::new())).await;
         let Some(passed) = timed.ok() else {
             tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "pass given up, too slow");
             return Verdict::Other;
         };
         let report = match passed {
-            Ok(outcome) => {
+            Ok((outcome, _)) => {
                 if outcome == (Outcome { skipped: outcome.skipped, ..Outcome::default() }) {
                     tracing::debug!(%slack_user, %opentodo_user, ?outcome, "pass done, nothing to send");
                 } else {
@@ -210,8 +209,7 @@ fn build(settings: &Settings, connection: &Connection) -> erris::Result<Held> {
     let sides = Sides {
         slack: slack::Client::new(&settings.slack_api_url, &connection.slack_token)?,
         opentodo: opentodo::Client::new(&settings.opentodo_url, &connection.opentodo_token)?,
-        project_name: settings.project.clone(),
-        field_name: settings.field.clone(),
+        team_id: connection.slack_team_id.clone(),
         zone: settings.zone.clone(),
         dry_run: settings.dry_run,
         names: tokio::sync::Mutex::default(),

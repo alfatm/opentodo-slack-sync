@@ -1,6 +1,6 @@
-//! Unit tests for [`crate::plan`]: one pass over hand-made to-dos and tasks, in Berlin's winter time (UTC+1).
+//! Unit tests for [`crate::plan`]: one pass over hand-made to-dos, tasks and memory, in Berlin's winter time (UTC+1).
 
-use crate::{Context, PairChange, Plan, Skip, SkipReason, plan};
+use crate::{Context, Creation, Memory, PairChange, Plan, Skip, SkipReason, plan};
 use erris::be;
 use erris::prelude::*;
 use jiff::tz::TimeZone;
@@ -8,9 +8,8 @@ use jiff::{Timestamp, civil};
 use model::{Due, NewTask, Origin, SlackTodo, Task, TaskPatch, TodoSource, TodoStatus, TodoUpdate};
 use std::collections::BTreeMap;
 
-const FIELD: &str = "slack-state";
-const PROJECT: &str = "project-1";
 const ZONE: &str = "Europe/Berlin";
+const TEAM: &str = "T0TEAM";
 const NOW_MS: i64 = 1_765_500_000_000;
 /// When every test to-do was created; Slack writes a cleared due as this value.
 const CREATED: i64 = 1_765_000_000;
@@ -21,16 +20,18 @@ fn zone() -> erris::Result<TimeZone> {
 
 /// Nobody is known by name.
 static NO_NAMES: BTreeMap<String, String> = BTreeMap::new();
+/// No to-do has a memory.
+static NO_MEMORY: BTreeMap<String, Memory> = BTreeMap::new();
 
-fn ctx(tz: &TimeZone) -> Context<'_> {
+fn ctx<'a>(tz: &'a TimeZone, memory: &'a BTreeMap<String, Memory>) -> Context<'a> {
     Context {
-        names: &NO_NAMES,
-        project_id: PROJECT,
-        field_id: FIELD,
         tz,
         tz_name: ZONE,
         default_time: civil::time(9, 0, 0, 0),
         now_ms: NOW_MS,
+        names: &NO_NAMES,
+        memory,
+        team_id: TEAM,
     }
 }
 
@@ -48,6 +49,19 @@ fn berlin(date: &str, time: &str) -> Due {
     due(date, Some(time), Some(ZONE))
 }
 
+fn pending(due: Option<i64>) -> Memory {
+    Memory { done: false, due }
+}
+
+fn completed(due: Option<i64>) -> Memory {
+    Memory { done: true, due }
+}
+
+/// `T1` remembers `memory`.
+fn remembers(memory: Memory) -> BTreeMap<String, Memory> {
+    BTreeMap::from([("T1".to_owned(), memory)])
+}
+
 fn todo(id: &str, status: TodoStatus, date_due: Option<i64>) -> SlackTodo {
     SlackTodo {
         id: id.into(),
@@ -57,6 +71,20 @@ fn todo(id: &str, status: TodoStatus, date_due: Option<i64>) -> SlackTodo {
         date_due,
         source: TodoSource::Manual,
         permalink: None,
+        channel_id: None,
+        message_ts: None,
+    }
+}
+
+/// A pending to-do of a saved message in channel `C024BE91L`, titled `title`.
+fn message(title: &str) -> SlackTodo {
+    SlackTodo {
+        title: title.into(),
+        source: TodoSource::Message,
+        permalink: Some("https://acme.slack.com/archives/C024BE91L/p1700000000000100".into()),
+        channel_id: Some("C024BE91L".into()),
+        message_ts: Some("1700000000.000100".into()),
+        ..todo("T1", TodoStatus::Pending, None)
     }
 }
 
@@ -64,27 +92,30 @@ fn slack_origin(todo_id: &str) -> Option<Origin> {
     Some(Origin { kind: "import".into(), provider: Some("slack".into()), id: Some(todo_id.into()), url: None })
 }
 
-/// A live, open task in the project, paired with `todo_id`, remembering `memory`.
-fn task(id: &str, todo_id: &str, memory: Option<&str>) -> Task {
+/// A live, open task in a project, paired with `todo_id`.
+fn task(id: &str, todo_id: &str) -> Task {
     Task {
         id: id.into(),
         title: "Call Bob".into(),
-        project_id: Some(PROJECT.into()),
+        project_id: Some("project-1".into()),
         due: None,
         completed_at: None,
         deleted_at: None,
         created_at: 1,
         origin: slack_origin(todo_id),
-        fields: memory.map(|text| BTreeMap::from([(FIELD.to_owned(), text.to_owned())])).unwrap_or_default(),
     }
 }
 
-fn memory(text: &str) -> BTreeMap<String, String> {
-    BTreeMap::from([(FIELD.to_owned(), text.to_owned())])
-}
-
-fn pair(slack: Option<TodoUpdate>, task: Option<TaskPatch>) -> PairChange {
-    PairChange { todo_id: "T1".into(), task_id: "k1".into(), slack, task, task_if_refused: None }
+fn pair(slack: Option<TodoUpdate>, task: Option<TaskPatch>, remember: Option<Memory>) -> PairChange {
+    PairChange {
+        todo_id: "T1".into(),
+        task_id: "k1".into(),
+        slack,
+        task,
+        remember,
+        task_if_refused: None,
+        remember_if_refused: None,
+    }
 }
 
 fn only_pairs(pairs: Vec<PairChange>) -> Plan {
@@ -103,21 +134,27 @@ fn skip(todo_id: &str, task_id: &str, reason: SkipReason) -> Skip {
     Skip { todo_id: Some(todo_id.into()), task_id: Some(task_id.into()), reason }
 }
 
-/// Applies a plan the way the two services would: a created task gets an id, Slack writes a cleared due as the
-/// creation time, a patch merges its fields.
-fn apply(todos: &mut [SlackTodo], tasks: &mut Vec<Task>, plan: &Plan) -> erris::Result<()> {
-    for (n, new) in plan.create.iter().enumerate() {
+/// Applies a plan the way the two services and the caller would: a created task gets an id in the Inbox, Slack
+/// writes a cleared due as the creation time, and the memory takes what the plan says to remember.
+fn apply(
+    todos: &mut [SlackTodo],
+    tasks: &mut Vec<Task>,
+    memory: &mut BTreeMap<String, Memory>,
+    plan: &Plan,
+) -> erris::Result<()> {
+    for (n, creation) in plan.create.iter().enumerate() {
+        let new = &creation.task;
         tasks.push(Task {
             id: format!("new-{n}"),
             title: new.title.clone(),
-            project_id: Some(new.project_id.clone()),
+            project_id: None,
             due: new.due.clone(),
             completed_at: None,
             deleted_at: None,
             created_at: NOW_MS,
             origin: Some(new.origin.clone()),
-            fields: new.fields.clone(),
         });
+        memory.insert(creation.todo_id.clone(), creation.remember);
     }
     for change in &plan.pairs {
         if let Some(update) = &change.slack {
@@ -137,37 +174,44 @@ fn apply(todos: &mut [SlackTodo], tasks: &mut Vec<Task>, plan: &Plan) -> erris::
             if let Some(due) = &patch.due {
                 task.due = due.clone();
             }
-            task.fields.extend(patch.fields.clone());
+        }
+        if let Some(remember) = change.remember {
+            memory.insert(change.todo_id.clone(), remember);
         }
     }
     Ok(())
 }
 
 /// Plans, applies, plans again: the first pass must change something and the second nothing.
-fn converges(name: &str, mut todos: Vec<SlackTodo>, mut tasks: Vec<Task>) -> erris::Result<()> {
+fn converges(
+    name: &str,
+    mut todos: Vec<SlackTodo>,
+    mut tasks: Vec<Task>,
+    mut memory: BTreeMap<String, Memory>,
+) -> erris::Result<()> {
     let tz = zone()?;
-    let first = plan(&todos, &tasks, &ctx(&tz));
+    let first = plan(&todos, &tasks, &ctx(&tz, &memory));
     be::sure!(!first.is_empty(), "{name}: the first pass changed nothing")?;
-    apply(&mut todos, &mut tasks, &first)?;
-    let second = plan(&todos, &tasks, &ctx(&tz));
+    apply(&mut todos, &mut tasks, &mut memory, &first)?;
+    let second = plan(&todos, &tasks, &ctx(&tz, &memory));
     be::sure!(second.is_empty(), "{name}: the second pass is not empty: {second:?}")?;
     Ok(())
 }
 
-/// A pending to-do without a task gets one with its origin, its due in the zone and its memory; a completed one
-/// gets nothing; a blank title becomes `Slack to-do`. Mutations: origin or permalink dropped, the due written in
-/// UTC, memory not set, a completed to-do created, a blank title kept.
+/// A pending to-do without a task gets one with its origin and its due in the zone, and the memory to keep; a
+/// completed one gets nothing; a blank title becomes `Slack to-do`. Mutations: origin or permalink dropped, the due
+/// written in UTC, the memory not returned or keyed by another id, a completed to-do created, a blank title kept.
 #[test]
 fn a_new_pending_todo_gets_a_task_and_a_completed_one_nothing() -> erris::Result<()> {
     let tz = zone()?;
     let at = secs("2026-12-12T08:30:00Z")?;
-    let mut pending = todo("T1", TodoStatus::Pending, Some(at));
-    pending.permalink = Some("https://slack.example/archives/C1/p1".into());
+    let mut pending_todo = todo("T1", TodoStatus::Pending, Some(at));
+    pending_todo.permalink = Some("https://slack.example/archives/C1/p1".into());
     let mut blank = todo("T2", TodoStatus::Pending, None);
     blank.title = "  \t".into();
     let done = todo("T3", TodoStatus::Completed, Some(at));
 
-    let got = plan(&[pending, blank, done], &[], &ctx(&tz));
+    let got = plan(&[pending_todo, blank, done], &[], &ctx(&tz, &NO_MEMORY));
     let origin = |id: &str, url: Option<&str>| {
         Origin {
             kind: "import".into(),
@@ -178,21 +222,20 @@ fn a_new_pending_todo_gets_a_task_and_a_completed_one_nothing() -> erris::Result
     };
     let want = Plan {
         create: vec![
-            NewTask {
-                title: "Call Bob".into(),
-                description: None,
-                project_id: PROJECT.into(),
-                due: Some(berlin("2026-12-12", "09:30")),
-                origin: origin("T1", Some("https://slack.example/archives/C1/p1")),
-                fields: memory(&format!("pending {at}")),
+            Creation {
+                todo_id: "T1".into(),
+                task: NewTask {
+                    title: "Call Bob".into(),
+                    description: None,
+                    due: Some(berlin("2026-12-12", "09:30")),
+                    origin: origin("T1", Some("https://slack.example/archives/C1/p1")),
+                },
+                remember: pending(Some(at)),
             },
-            NewTask {
-                title: "Slack to-do".into(),
-                description: None,
-                project_id: PROJECT.into(),
-                due: None,
-                origin: origin("T2", None),
-                fields: memory("pending -"),
+            Creation {
+                todo_id: "T2".into(),
+                task: NewTask { title: "Slack to-do".into(), description: None, due: None, origin: origin("T2", None) },
+                remember: pending(None),
             },
         ],
         pairs: Vec::new(),
@@ -202,40 +245,93 @@ fn a_new_pending_todo_gets_a_task_and_a_completed_one_nothing() -> erris::Result
     Ok(())
 }
 
-/// Slack completing or reopening a to-do moves the task with it, never Slack. Mutations: `completed_at` not set or
-/// set to another time, a reopened task left completed, a Slack update echoed back, memory not rewritten.
+/// A saved message's task starts with a link that opens the message in the Slack app, followed by the full text
+/// when the title does not say it all; a manual to-do, or a message to-do missing its channel or its timestamp, gets
+/// no link; the origin keeps the https permalink. Mutations: the link left out or put after the text, no blank line
+/// between them, the team, channel or message taken from the wrong value, a link made from half the address, the
+/// permalink replaced by the app link.
 #[test]
-fn a_status_changed_in_slack_moves_the_task() -> erris::Result<()> {
+fn a_saved_message_links_into_the_slack_app() -> erris::Result<()> {
     let tz = zone()?;
-    let completed = plan(&[todo("T1", TodoStatus::Completed, None)], &[task("k1", "T1", Some("pending -"))], &ctx(&tz));
-    let patch = TaskPatch { completed_at: Some(Some(NOW_MS)), due: None, fields: memory("completed -") };
-    be::eq!(completed, only_pairs(vec![pair(None, Some(patch))]))?;
+    let link = "[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=1700000000.000100)";
+    let description = |todo: SlackTodo| -> erris::Result<(Option<String>, Option<String>)> {
+        let got = plan(&[todo], &[], &ctx(&tz, &NO_MEMORY));
+        let made = be::some!(got.create.into_iter().next())?;
+        Ok((made.task.description, made.task.origin.url))
+    };
 
-    let mut done = task("k1", "T1", Some("completed -"));
-    done.completed_at = Some(5);
-    let reopened = plan(&[todo("T1", TodoStatus::Pending, None)], &[done], &ctx(&tz));
-    let patch = TaskPatch { completed_at: Some(None), due: None, fields: memory("pending -") };
-    be::eq!(reopened, only_pairs(vec![pair(None, Some(patch))]))?;
+    let (one_line, url) = description(message("Call Bob"))?;
+    be::eq!(one_line.as_deref(), Some(link))?;
+    be::eq!(url.as_deref(), Some("https://acme.slack.com/archives/C024BE91L/p1700000000000100"))?;
+
+    let (multi_line, _) = description(message("Call Bob\nabout the &lt;budget&gt;"))?;
+    be::eq!(multi_line, Some(format!("{link}\n\nCall Bob\nabout the <budget>")))?;
+
+    be::eq!(description(todo("T1", TodoStatus::Pending, None))?.0, None)?;
+    let no_ts = SlackTodo { message_ts: None, ..message("Call Bob") };
+    be::eq!(description(no_ts)?.0, None)?;
+    let no_channel = SlackTodo { channel_id: None, ..message("Call Bob\nand Ann") };
+    be::eq!(description(no_channel)?.0.as_deref(), Some("Call Bob\nand Ann"))?;
     Ok(())
 }
 
-/// OpenTodo completing or reopening a task moves the to-do, and the task only learns the new memory. Mutations:
-/// the Slack status not sent or inverted, `completed_at` rewritten on the task, memory left behind.
+/// The values of the Slack app link are percent-encoded: the unreserved characters pass, every other byte is `%XX`.
+/// Mutations: a value written raw (a `&` or `=` in it would end the parameter), a multi-byte character encoded as one
+/// escape or in lower case, an unreserved character escaped.
+#[test]
+fn the_slack_app_link_encodes_its_values() -> erris::Result<()> {
+    let tz = zone()?;
+    let memory = BTreeMap::new();
+    let odd = Context { team_id: "T-._~ /ü", ..ctx(&tz, &memory) };
+    let todo = SlackTodo {
+        channel_id: Some("C1?".into()),
+        message_ts: Some("1700000000.000100&x=1".into()),
+        ..message("Call Bob")
+    };
+    let got = plan(&[todo], &[], &odd);
+    let made = be::some!(got.create.first())?;
+    be::eq!(
+        made.task.description.as_deref(),
+        Some("[Открыть в Slack](slack://channel?team=T-._~%20%2F%C3%BC&id=C1%3F&message=1700000000.000100%26x%3D1)")
+    )?;
+    Ok(())
+}
+
+/// Slack completing or reopening a to-do moves the task with it, never Slack. Mutations: `completed_at` not set or
+/// set to another time, a reopened task left completed, a Slack update echoed back, the memory not advanced.
+#[test]
+fn a_status_changed_in_slack_moves_the_task() -> erris::Result<()> {
+    let tz = zone()?;
+    let memory = remembers(pending(None));
+    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[task("k1", "T1")], &ctx(&tz, &memory));
+    let patch = TaskPatch { completed_at: Some(Some(NOW_MS)), due: None };
+    be::eq!(got, only_pairs(vec![pair(None, Some(patch), Some(completed(None)))]))?;
+
+    let memory = remembers(completed(None));
+    let mut done = task("k1", "T1");
+    done.completed_at = Some(5);
+    let reopened = plan(&[todo("T1", TodoStatus::Pending, None)], &[done], &ctx(&tz, &memory));
+    let patch = TaskPatch { completed_at: Some(None), due: None };
+    be::eq!(reopened, only_pairs(vec![pair(None, Some(patch), Some(pending(None)))]))?;
+    Ok(())
+}
+
+/// OpenTodo completing or reopening a task moves the to-do, and only the memory learns the new state. Mutations:
+/// the Slack status not sent or inverted, `completed_at` rewritten on the task, the memory left behind.
 #[test]
 fn a_status_changed_in_opentodo_moves_the_todo() -> erris::Result<()> {
     let tz = zone()?;
-    let mut done = task("k1", "T1", Some("pending -"));
+    let memory = remembers(pending(None));
+    let mut done = task("k1", "T1");
     done.completed_at = Some(5);
-    let completed = plan(&[todo("T1", TodoStatus::Pending, None)], &[done], &ctx(&tz));
+    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[done], &ctx(&tz, &memory));
     let update = TodoUpdate { status: Some(TodoStatus::Completed), date_due: None };
-    let patch = TaskPatch { fields: memory("completed -"), ..TaskPatch::default() };
-    be::eq!(completed, only_pairs(vec![pair(Some(update), Some(patch))]))?;
+    be::eq!(got, only_pairs(vec![pair(Some(update), None, Some(completed(None)))]))?;
 
-    let open = task("k1", "T1", Some("completed -"));
-    let reopened = plan(&[todo("T1", TodoStatus::Completed, None)], &[open], &ctx(&tz));
+    let memory = remembers(completed(None));
+    let reopened = plan(&[todo("T1", TodoStatus::Completed, None)], &[task("k1", "T1")], &ctx(&tz, &memory));
     let update = TodoUpdate { status: Some(TodoStatus::Pending), date_due: None };
-    let patch = TaskPatch { fields: memory("pending -"), ..TaskPatch::default() };
-    be::eq!(reopened, only_pairs(vec![pair(Some(update), Some(patch))]))?;
+    be::eq!(reopened, only_pairs(vec![pair(Some(update), None, Some(pending(None)))]))?;
     Ok(())
 }
 
@@ -247,21 +343,18 @@ fn when_both_sides_changed_slack_wins() -> erris::Result<()> {
     let tz = zone()?;
     let old = secs("2026-12-12T08:30:00Z")?;
     let slack_new = secs("2026-12-13T16:00:00Z")?;
-    let mut moved = task("k1", "T1", Some(&format!("pending {old}")));
+    let memory = remembers(pending(Some(old)));
+    let mut moved = task("k1", "T1");
     moved.due = Some(berlin("2026-12-20", "11:00"));
-    let got = plan(&[todo("T1", TodoStatus::Pending, Some(slack_new))], &[moved], &ctx(&tz));
-    let patch = TaskPatch {
-        due: Some(Some(berlin("2026-12-13", "17:00"))),
-        fields: memory(&format!("pending {slack_new}")),
-        ..TaskPatch::default()
-    };
-    be::eq!(got, only_pairs(vec![pair(None, Some(patch))]))?;
+    let got = plan(&[todo("T1", TodoStatus::Pending, Some(slack_new))], &[moved], &ctx(&tz, &memory));
+    let patch = TaskPatch { due: Some(Some(berlin("2026-12-13", "17:00"))), ..TaskPatch::default() };
+    be::eq!(got, only_pairs(vec![pair(None, Some(patch), Some(pending(Some(slack_new))))]))?;
 
-    let mut done = task("k1", "T1", Some("pending -"));
+    let memory = remembers(pending(None));
+    let mut done = task("k1", "T1");
     done.completed_at = Some(5);
-    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[done], &ctx(&tz));
-    let patch = TaskPatch { fields: memory("completed -"), ..TaskPatch::default() };
-    be::eq!(got, only_pairs(vec![pair(None, Some(patch))]))?;
+    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[done], &ctx(&tz, &memory));
+    be::eq!(got, only_pairs(vec![pair(None, None, Some(completed(None)))]))?;
     Ok(())
 }
 
@@ -273,9 +366,9 @@ fn when_both_sides_changed_slack_wins() -> erris::Result<()> {
 fn a_due_changed_on_one_side_moves_the_other() -> erris::Result<()> {
     let tz = zone()?;
     let at = secs("2026-12-12T08:30:00Z")?;
-    let remembered = format!("pending {at}");
+    let memory = remembers(pending(Some(at)));
     let with_due = |due: Option<Due>| {
-        let mut paired = task("k1", "T1", Some(&remembered));
+        let mut paired = task("k1", "T1");
         paired.due = due;
         paired
     };
@@ -284,14 +377,10 @@ fn a_due_changed_on_one_side_moves_the_other() -> erris::Result<()> {
     let got = plan(
         &[todo("T1", TodoStatus::Pending, Some(moved))],
         &[with_due(Some(berlin("2026-12-12", "09:30")))],
-        &ctx(&tz),
+        &ctx(&tz, &memory),
     );
-    let patch = TaskPatch {
-        due: Some(Some(berlin("2026-12-13", "17:00"))),
-        fields: memory(&format!("pending {moved}")),
-        ..TaskPatch::default()
-    };
-    be::eq!(got, only_pairs(vec![pair(None, Some(patch))]))?;
+    let patch = TaskPatch { due: Some(Some(berlin("2026-12-13", "17:00"))), ..TaskPatch::default() };
+    be::eq!(got, only_pairs(vec![pair(None, Some(patch), Some(pending(Some(moved))))]))?;
 
     let cases = [
         (
@@ -304,24 +393,22 @@ fn a_due_changed_on_one_side_moves_the_other() -> erris::Result<()> {
     ];
     for (name, task_due, want_at) in cases {
         let want = secs(want_at)?;
-        let got = plan(&[todo("T1", TodoStatus::Pending, Some(at))], &[with_due(task_due)], &ctx(&tz));
+        let got = plan(&[todo("T1", TodoStatus::Pending, Some(at))], &[with_due(task_due)], &ctx(&tz, &memory));
         let update = TodoUpdate { status: None, date_due: Some(want) };
-        let patch = TaskPatch { fields: memory(&format!("pending {want}")), ..TaskPatch::default() };
-        be::eq!(got, only_pairs(vec![pair(Some(update), Some(patch))]), "{name}")?;
+        be::eq!(got, only_pairs(vec![pair(Some(update), None, Some(pending(Some(want))))]), "{name}")?;
     }
 
-    let cleared = plan(&[todo("T1", TodoStatus::Pending, Some(at))], &[with_due(None)], &ctx(&tz));
+    let cleared = plan(&[todo("T1", TodoStatus::Pending, Some(at))], &[with_due(None)], &ctx(&tz, &memory));
     let update = TodoUpdate { status: None, date_due: Some(0) };
-    let patch = TaskPatch { fields: memory("pending -"), ..TaskPatch::default() };
-    be::eq!(cleared, only_pairs(vec![pair(Some(update), Some(patch))]))?;
+    be::eq!(cleared, only_pairs(vec![pair(Some(update), None, Some(pending(None)))]))?;
 
     let slack_cleared = plan(
         &[todo("T1", TodoStatus::Pending, Some(CREATED))],
         &[with_due(Some(berlin("2026-12-12", "09:30")))],
-        &ctx(&tz),
+        &ctx(&tz, &memory),
     );
-    let patch = TaskPatch { due: Some(None), fields: memory("pending -"), ..TaskPatch::default() };
-    be::eq!(slack_cleared, only_pairs(vec![pair(None, Some(patch))]))?;
+    let patch = TaskPatch { due: Some(None), ..TaskPatch::default() };
+    be::eq!(slack_cleared, only_pairs(vec![pair(None, Some(patch), Some(pending(None)))]))?;
     Ok(())
 }
 
@@ -335,91 +422,93 @@ fn seconds_in_a_slack_due_do_not_ping_pong() -> erris::Result<()> {
     let floored = secs("2026-12-12T08:30:00Z")?;
     let mut todos = vec![todo("T1", TodoStatus::Pending, Some(raw))];
     let mut tasks = Vec::new();
-    let first = plan(&todos, &tasks, &ctx(&tz));
+    let mut memory = BTreeMap::new();
+    let first = plan(&todos, &tasks, &ctx(&tz, &memory));
     let created = be::some!(first.create.first())?;
-    be::eq!(created.due, Some(berlin("2026-12-12", "09:30")))?;
-    be::eq!(created.fields, memory(&format!("pending {floored}")))?;
+    be::eq!(created.task.due, Some(berlin("2026-12-12", "09:30")))?;
+    be::eq!(created.remember, pending(Some(floored)))?;
 
-    apply(&mut todos, &mut tasks, &first)?;
-    be::eq!(plan(&todos, &tasks, &ctx(&tz)), empty())?;
+    apply(&mut todos, &mut tasks, &mut memory, &first)?;
+    be::eq!(plan(&todos, &tasks, &ctx(&tz, &memory)), empty())?;
     Ok(())
 }
 
 /// A task in the Trash completes its pending to-do once (from the oldest tombstone) and is never patched or
-/// recreated; a completed to-do with a trashed task is left alone. Mutations: a `NewTask` for a trashed pair, a
-/// task patch on a tombstone, the newer tombstone picked, a completed to-do sent again.
+/// recreated; the memory learns the to-do as completed; a completed to-do with a trashed task is left alone.
+/// Mutations: a `NewTask` for a trashed pair, a task patch on a tombstone, the newer tombstone picked, the memory not
+/// returned, a completed to-do sent again.
 #[test]
 fn a_trashed_task_completes_its_todo_and_is_never_recreated() -> erris::Result<()> {
     let tz = zone()?;
-    let mut newer = task("k2", "T1", Some("pending -"));
+    let memory = remembers(pending(None));
+    let mut newer = task("k2", "T1");
     newer.created_at = 9;
     newer.deleted_at = Some(10);
-    let mut older = task("k1", "T1", Some("pending -"));
+    let mut older = task("k1", "T1");
     older.deleted_at = Some(11);
     let tasks = vec![newer, older];
 
-    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &tasks, &ctx(&tz));
+    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &tasks, &ctx(&tz, &memory));
     let update = TodoUpdate { status: Some(TodoStatus::Completed), date_due: None };
-    let remember = TaskPatch { fields: memory("completed -"), ..TaskPatch::default() };
-    be::eq!(got, only_pairs(vec![pair(Some(update), Some(remember))]))?;
+    be::eq!(got, only_pairs(vec![pair(Some(update), None, Some(completed(None)))]))?;
 
-    be::eq!(plan(&[todo("T1", TodoStatus::Completed, None)], &tasks, &ctx(&tz)), empty())?;
+    be::eq!(plan(&[todo("T1", TodoStatus::Completed, None)], &tasks, &ctx(&tz, &memory)), empty())?;
     Ok(())
 }
 
 /// The Trash completes a to-do once. Reopened in Slack afterwards, it stays open: only its owner can have done
 /// that. Taken back out of the Trash, the task reads as reopened in OpenTodo and reopens the to-do. Mutations:
-/// the memory not written on the trashed task (the to-do is completed again on every pass), a restored task
-/// completed because Slack is.
+/// the memory not read for a trashed task (the to-do is completed again on every pass), a restored task completed
+/// because Slack is.
 #[test]
 fn the_trash_completes_a_todo_once_and_a_restore_reopens_it() -> erris::Result<()> {
     let tz = zone()?;
-    let mut trashed = task("k1", "T1", Some("completed -"));
+    let memory = remembers(completed(None));
+    let mut trashed = task("k1", "T1");
     trashed.deleted_at = Some(10);
-    let reopened_in_slack = plan(&[todo("T1", TodoStatus::Pending, None)], &[trashed], &ctx(&tz));
+    let reopened_in_slack = plan(&[todo("T1", TodoStatus::Pending, None)], &[trashed], &ctx(&tz, &memory));
     be::eq!(reopened_in_slack, only_skips(vec![skip("T1", "k1", SkipReason::ReopenedAfterTrash)]))?;
 
-    let restored = task("k1", "T1", Some("completed -"));
-    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[restored], &ctx(&tz));
+    let restored = task("k1", "T1");
+    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[restored], &ctx(&tz, &memory));
     let reopen = TodoUpdate { status: Some(TodoStatus::Pending), date_due: None };
-    let remember = TaskPatch { fields: memory("pending -"), ..TaskPatch::default() };
-    be::eq!(got, only_pairs(vec![pair(Some(reopen), Some(remember))]))?;
+    be::eq!(got, only_pairs(vec![pair(Some(reopen), None, Some(pending(None)))]))?;
     Ok(())
 }
 
 /// A trashed task keeps the due it remembered, so a due Slack moved before the Trash still reaches the task when it
-/// is restored; in the Inbox, where the memory cannot be written, a trashed task is left alone. Mutations: the
-/// Trash memory taking Slack's current due (the restore then sends the task's old due to Slack), a to-do
-/// completed for a trashed Inbox task (again on every pass, since nothing remembers it).
+/// is restored; a trashed task in the Inbox completes its to-do the same way. Mutations: the Trash memory taking
+/// Slack's current due (the restore then sends the task's old due to Slack), a trashed Inbox task left alone.
 #[test]
-fn the_trash_keeps_the_remembered_due_and_leaves_the_inbox_alone() -> erris::Result<()> {
+fn the_trash_keeps_the_remembered_due_also_in_the_inbox() -> erris::Result<()> {
     let tz = zone()?;
     let moved = secs("2026-12-12T08:30:00Z")?;
-    let mut trashed = task("k1", "T1", Some("pending 1765000800"));
+    let memory = remembers(pending(Some(1_765_000_800)));
+    let mut trashed = task("k1", "T1");
     trashed.deleted_at = Some(10);
-    let got = plan(&[todo("T1", TodoStatus::Pending, Some(moved))], &[trashed.clone()], &ctx(&tz));
     let update = TodoUpdate { status: Some(TodoStatus::Completed), date_due: None };
-    let remember = TaskPatch { fields: memory("completed 1765000800"), ..TaskPatch::default() };
-    be::eq!(got, only_pairs(vec![pair(Some(update), Some(remember))]))?;
+    let want = only_pairs(vec![pair(Some(update), None, Some(completed(Some(1_765_000_800))))]);
+    let got = plan(&[todo("T1", TodoStatus::Pending, Some(moved))], &[trashed.clone()], &ctx(&tz, &memory));
+    be::eq!(got, want)?;
 
     trashed.project_id = None;
-    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[trashed], &ctx(&tz));
-    be::eq!(got, only_skips(vec![skip("T1", "k1", SkipReason::InboxTask)]))?;
+    let got = plan(&[todo("T1", TodoStatus::Pending, Some(moved))], &[trashed], &ctx(&tz, &memory));
+    be::eq!(got, want)?;
     Ok(())
 }
 
 /// A to-do Slack lists twice, as it may when the list shifts between pages, makes one task and one change of a
-/// pair. Mutation: the second
-/// sight planned like the first.
+/// pair. Mutation: the second sight planned like the first.
 #[test]
 fn a_todo_listed_twice_makes_one_task() -> erris::Result<()> {
     let tz = zone()?;
     let twice = [todo("T1", TodoStatus::Pending, None), todo("T1", TodoStatus::Pending, None)];
-    be::eq!(plan(&twice, &[], &ctx(&tz)).create.len(), 1)?;
+    be::eq!(plan(&twice, &[], &ctx(&tz, &NO_MEMORY)).create.len(), 1)?;
 
-    let mut done = task("k1", "T1", Some("pending -"));
+    let memory = remembers(pending(None));
+    let mut done = task("k1", "T1");
     done.completed_at = Some(5);
-    be::eq!(plan(&twice, &[done], &ctx(&tz)).pairs.len(), 1)?;
+    be::eq!(plan(&twice, &[done], &ctx(&tz, &memory)).pairs.len(), 1)?;
     Ok(())
 }
 
@@ -430,29 +519,44 @@ fn a_todo_listed_twice_makes_one_task() -> erris::Result<()> {
 #[test]
 fn what_slack_changed_reaches_the_task_even_when_slack_refuses_the_update() -> erris::Result<()> {
     let tz = zone()?;
-    let mut moved = task("k1", "T1", Some("pending -"));
+    let memory = remembers(pending(None));
+    let mut moved = task("k1", "T1");
     moved.due = Some(berlin("2026-12-20", "11:00"));
-    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[moved], &ctx(&tz));
+    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[moved], &ctx(&tz, &memory));
     let at = secs("2026-12-20T10:00:00Z")?;
     let expected = PairChange {
         todo_id: "T1".into(),
         task_id: "k1".into(),
         slack: Some(TodoUpdate { status: None, date_due: Some(at) }),
-        task: Some(TaskPatch {
-            completed_at: Some(Some(NOW_MS)),
-            due: None,
-            fields: memory(&format!("completed {at}")),
-        }),
-        task_if_refused: Some(TaskPatch { completed_at: Some(Some(NOW_MS)), due: None, fields: memory("completed -") }),
+        task: Some(TaskPatch { completed_at: Some(Some(NOW_MS)), due: None }),
+        remember: Some(completed(Some(at))),
+        task_if_refused: Some(TaskPatch { completed_at: Some(Some(NOW_MS)), due: None }),
+        remember_if_refused: Some(completed(None)),
     };
     be::eq!(got, only_pairs(vec![expected]))?;
 
-    // Only OpenTodo changed: nothing came from Slack, so a refusal leaves the task as it is.
-    let mut only_task = task("k1", "T1", Some("pending -"));
+    // Only OpenTodo changed: nothing came from Slack, so a refusal leaves the task and the memory as they are.
+    let mut only_task = task("k1", "T1");
     only_task.completed_at = Some(5);
-    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[only_task], &ctx(&tz));
-    be::eq!(got.pairs.first().map(|pair| pair.task_if_refused.clone()), Some(None))?;
+    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[only_task], &ctx(&tz, &memory));
+    let fallback = got.pairs.first().map(|pair| (pair.task_if_refused.clone(), pair.remember_if_refused));
+    be::eq!(fallback, Some((None, None)))?;
     Ok(())
+}
+
+/// A pair that only needs its memory written (none yet, and the task already matches Slack) is a change of its
+/// own with nothing to send to either side. Mutations: a pair planned only when something is sent (the memory is
+/// then never written, and Slack overrides every later change made in OpenTodo), something sent to either side.
+#[test]
+fn a_pair_without_memory_that_matches_slack_only_learns_it() -> erris::Result<()> {
+    let at = secs("2026-12-12T08:30:00Z")?;
+    let tz = zone()?;
+    let mut matching = task("k1", "T1");
+    matching.due = Some(berlin("2026-12-12", "09:30"));
+    let todos = vec![todo("T1", TodoStatus::Pending, Some(at))];
+    let got = plan(&todos, std::slice::from_ref(&matching), &ctx(&tz, &NO_MEMORY));
+    be::eq!(got, only_pairs(vec![pair(None, None, Some(pending(Some(at))))]))?;
+    converges("only the memory", todos, vec![matching], BTreeMap::new())
 }
 
 /// A task without memory whose due cannot be read keeps that due. Mutation: an unreadable due cleared because
@@ -460,58 +564,41 @@ fn what_slack_changed_reaches_the_task_even_when_slack_refuses_the_update() -> e
 #[test]
 fn without_memory_an_unreadable_task_due_is_kept() -> erris::Result<()> {
     let tz = zone()?;
-    let mut odd = task("k1", "T1", None);
+    let mut odd = task("k1", "T1");
     odd.due = Some(due("2026-12-20", Some("11:00"), Some("Nowhere/Zone")));
-    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[odd], &ctx(&tz));
-    let remember = TaskPatch { fields: memory("pending -"), ..TaskPatch::default() };
-    be::eq!(got, only_pairs(vec![pair(None, Some(remember))]))?;
+    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[odd], &ctx(&tz, &NO_MEMORY));
+    be::eq!(got, only_pairs(vec![pair(None, None, Some(pending(None)))]))?;
     Ok(())
 }
 
-/// A pair in the Inbox is skipped even when the sides differ. Mutations: the Inbox check dropped or moved after
-/// the changes are planned.
+/// A pair in the Inbox is reconciled like any other: Slack completing the to-do completes the task. Mutation: the
+/// Inbox skipped.
 #[test]
-fn an_inbox_pair_is_skipped() -> erris::Result<()> {
+fn an_inbox_pair_is_reconciled() -> erris::Result<()> {
     let tz = zone()?;
-    let mut inbox = task("k1", "T1", Some("pending -"));
+    let memory = remembers(pending(None));
+    let mut inbox = task("k1", "T1");
     inbox.project_id = None;
-    inbox.due = Some(berlin("2026-12-20", "11:00"));
-    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[inbox], &ctx(&tz));
-    be::eq!(got, only_skips(vec![skip("T1", "k1", SkipReason::InboxTask)]))?;
+    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[inbox], &ctx(&tz, &memory));
+    let patch = TaskPatch { completed_at: Some(Some(NOW_MS)), due: None };
+    be::eq!(got, only_pairs(vec![pair(None, Some(patch), Some(completed(None)))]))?;
     Ok(())
 }
 
-/// Without a readable memory Slack is the truth: the task takes Slack's status and due and learns the memory, and
-/// Slack gets nothing. Malformed memories read the same as none. Mutations: a lenient parser (extra words, `+5`,
-/// another status, a double space), a Slack update sent, the due or status not matched.
+/// Without a memory Slack is the truth: the task takes Slack's status and due, the memory learns it, and Slack gets
+/// nothing; the memory of another to-do is not this one's. Mutations: a Slack update sent, the due or status not
+/// matched, the memory looked up by another key.
 #[test]
 fn without_memory_the_task_is_made_to_match_slack() -> erris::Result<()> {
     let tz = zone()?;
     let at = secs("2026-12-12T08:30:00Z")?;
-    let malformed = [
-        None,
-        Some(""),
-        Some("pending"),
-        Some("pending  -"),
-        Some("done -"),
-        Some("Pending -"),
-        Some("pending 12x"),
-        Some("pending +5"),
-        Some("pending 05"),
-        Some("completed - extra"),
-    ];
-    for stored in malformed {
-        let mut unknown = task("k1", "T1", stored);
-        unknown.completed_at = Some(5);
-        unknown.due = Some(berlin("2026-12-20", "11:00"));
-        let got = plan(&[todo("T1", TodoStatus::Pending, Some(at))], &[unknown], &ctx(&tz));
-        let patch = TaskPatch {
-            completed_at: Some(None),
-            due: Some(Some(berlin("2026-12-12", "09:30"))),
-            fields: memory(&format!("pending {at}")),
-        };
-        be::eq!(got, only_pairs(vec![pair(None, Some(patch))]), "memory {stored:?}")?;
-    }
+    let others = BTreeMap::from([("T-other".to_owned(), completed(None)), ("k1".to_owned(), completed(None))]);
+    let mut unknown = task("k1", "T1");
+    unknown.completed_at = Some(5);
+    unknown.due = Some(berlin("2026-12-20", "11:00"));
+    let got = plan(&[todo("T1", TodoStatus::Pending, Some(at))], &[unknown], &ctx(&tz, &others));
+    let patch = TaskPatch { completed_at: Some(None), due: Some(Some(berlin("2026-12-12", "09:30"))) };
+    be::eq!(got, only_pairs(vec![pair(None, Some(patch), Some(pending(Some(at))))]))?;
     Ok(())
 }
 
@@ -521,25 +608,26 @@ fn without_memory_the_task_is_made_to_match_slack() -> erris::Result<()> {
 #[test]
 fn a_salesforce_todo_takes_no_change_from_opentodo() -> erris::Result<()> {
     let tz = zone()?;
+    let memory = remembers(pending(None));
     let salesforce = |status: TodoStatus| {
         let mut sf = todo("T1", status, None);
         sf.source = TodoSource::SalesforceTask;
         sf
     };
 
-    let got = plan(&[salesforce(TodoStatus::Completed)], &[task("k1", "T1", Some("pending -"))], &ctx(&tz));
-    let patch = TaskPatch { completed_at: Some(Some(NOW_MS)), due: None, fields: memory("completed -") };
-    be::eq!(got, only_pairs(vec![pair(None, Some(patch))]))?;
+    let got = plan(&[salesforce(TodoStatus::Completed)], &[task("k1", "T1")], &ctx(&tz, &memory));
+    let patch = TaskPatch { completed_at: Some(Some(NOW_MS)), due: None };
+    be::eq!(got, only_pairs(vec![pair(None, Some(patch), Some(completed(None)))]))?;
 
-    let mut changed = task("k1", "T1", Some("pending -"));
+    let mut changed = task("k1", "T1");
     changed.completed_at = Some(5);
     changed.due = Some(berlin("2026-12-20", "11:00"));
-    let got = plan(&[salesforce(TodoStatus::Pending)], &[changed], &ctx(&tz));
+    let got = plan(&[salesforce(TodoStatus::Pending)], &[changed], &ctx(&tz, &memory));
     be::eq!(got, only_skips(vec![skip("T1", "k1", SkipReason::ReadOnlySource)]))?;
 
-    let mut trashed = task("k1", "T1", Some("pending -"));
+    let mut trashed = task("k1", "T1");
     trashed.deleted_at = Some(5);
-    let got = plan(&[salesforce(TodoStatus::Pending)], &[trashed], &ctx(&tz));
+    let got = plan(&[salesforce(TodoStatus::Pending)], &[trashed], &ctx(&tz, &memory));
     be::eq!(got, only_skips(vec![skip("T1", "k1", SkipReason::ReadOnlySource)]))?;
     Ok(())
 }
@@ -551,29 +639,30 @@ fn a_salesforce_todo_takes_no_change_from_opentodo() -> erris::Result<()> {
 #[test]
 fn duplicates_and_gone_todos_are_skipped() -> erris::Result<()> {
     let tz = zone()?;
-    let mut newer = task("k0", "T1", Some("pending -"));
+    let memory = BTreeMap::from([("T1".to_owned(), pending(None)), ("T-gone".to_owned(), pending(None))]);
+    let mut newer = task("k0", "T1");
     newer.created_at = 2;
-    let tie = task("k2", "T1", Some("pending -"));
-    let oldest = task("k1", "T1", Some("pending -"));
-    let mut trashed_older = task("k9", "T1", Some("pending -"));
+    let tie = task("k2", "T1");
+    let oldest = task("k1", "T1");
+    let mut trashed_older = task("k9", "T1");
     trashed_older.created_at = 0;
     trashed_older.deleted_at = Some(3);
-    let gone_z = task("z", "T-gone", Some("pending -"));
-    let gone_a = task("a", "T-gone", Some("pending -"));
-    let mut gone_trashed = task("b", "T-gone", Some("pending -"));
+    let gone_z = task("z", "T-gone");
+    let gone_a = task("a", "T-gone");
+    let mut gone_trashed = task("b", "T-gone");
     gone_trashed.deleted_at = Some(3);
-    let mut foreign = task("c", "T-other", None);
+    let mut foreign = task("c", "T-other");
     foreign.origin =
         Some(Origin { kind: "import".into(), provider: Some("jira".into()), id: Some("T1".into()), url: None });
-    let mut manual = task("d", "T1", None);
+    let mut manual = task("d", "T1");
     manual.origin = None;
     let tasks = vec![newer, tie, gone_z, oldest, trashed_older, gone_a, gone_trashed, foreign, manual];
 
-    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &tasks, &ctx(&tz));
-    let patch = TaskPatch { completed_at: Some(Some(NOW_MS)), due: None, fields: memory("completed -") };
+    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &tasks, &ctx(&tz, &memory));
+    let patch = TaskPatch { completed_at: Some(Some(NOW_MS)), due: None };
     let want = Plan {
         create: Vec::new(),
-        pairs: vec![pair(None, Some(patch))],
+        pairs: vec![pair(None, Some(patch), Some(completed(None)))],
         skipped: vec![
             skip("T1", "k2", SkipReason::DuplicateTask),
             skip("T1", "k0", SkipReason::DuplicateTask),
@@ -591,62 +680,79 @@ fn duplicates_and_gone_todos_are_skipped() -> erris::Result<()> {
 fn a_planned_pass_converges() -> erris::Result<()> {
     let at = secs("2026-12-12T08:30:00Z")?;
     let moved = secs("2026-12-13T16:00:00Z")?;
-    let remembered = format!("pending {at}");
-    let with = |memory: Option<&str>, completed_at: Option<i64>, due: Option<Due>| {
-        let mut paired = task("k1", "T1", memory);
+    let with = |completed_at: Option<i64>, due: Option<Due>| {
+        let mut paired = task("k1", "T1");
         paired.completed_at = completed_at;
         paired.due = due;
         paired
     };
-    let pending = |date_due: Option<i64>| todo("T1", TodoStatus::Pending, date_due);
-    let completed = |date_due: Option<i64>| todo("T1", TodoStatus::Completed, date_due);
+    let pending_todo = |date_due: Option<i64>| todo("T1", TodoStatus::Pending, date_due);
+    let completed_todo = |date_due: Option<i64>| todo("T1", TodoStatus::Completed, date_due);
     let on_time = Some(berlin("2026-12-12", "09:30"));
+    let remembered = remembers(pending(Some(at)));
 
-    let mut blank = pending(Some(secs("2026-12-12T08:30:37Z")?));
+    let mut blank = pending_todo(Some(secs("2026-12-12T08:30:37Z")?));
     blank.title = String::new();
+    let mut inbox = with(None, on_time.clone());
+    inbox.project_id = None;
+    let mut trashed = with(None, None);
+    trashed.deleted_at = Some(5);
     let scenarios = vec![
-        ("create", vec![blank], Vec::new()),
-        ("completed in Slack", vec![completed(Some(at))], vec![with(Some(&remembered), None, on_time.clone())]),
+        ("create", vec![blank], Vec::new(), BTreeMap::new()),
+        ("create from a message", vec![message("Call Bob\nabout it")], Vec::new(), BTreeMap::new()),
+        ("completed in Slack", vec![completed_todo(Some(at))], vec![with(None, on_time.clone())], remembered.clone()),
         (
             "reopened in Slack",
-            vec![pending(Some(at))],
-            vec![with(Some(&format!("completed {at}")), Some(5), on_time.clone())],
+            vec![pending_todo(Some(at))],
+            vec![with(Some(5), on_time.clone())],
+            remembers(completed(Some(at))),
         ),
-        ("completed in OpenTodo", vec![pending(Some(at))], vec![with(Some(&remembered), Some(5), on_time.clone())]),
-        ("reopened in OpenTodo", vec![completed(None)], vec![with(Some("completed -"), None, None)]),
-        ("both completed", vec![completed(Some(at))], vec![with(Some(&remembered), Some(5), on_time.clone())]),
-        ("due moved in Slack", vec![pending(Some(moved))], vec![with(Some(&remembered), None, on_time.clone())]),
+        (
+            "completed in OpenTodo",
+            vec![pending_todo(Some(at))],
+            vec![with(Some(5), on_time.clone())],
+            remembered.clone(),
+        ),
+        ("reopened in OpenTodo", vec![completed_todo(None)], vec![with(None, None)], remembers(completed(None))),
+        ("both completed", vec![completed_todo(Some(at))], vec![with(Some(5), on_time.clone())], remembered.clone()),
+        ("due moved in Slack", vec![pending_todo(Some(moved))], vec![with(None, on_time.clone())], remembered.clone()),
         (
             "due moved on both",
-            vec![pending(Some(moved))],
-            vec![with(Some(&remembered), None, Some(berlin("2026-12-20", "11:00")))],
+            vec![pending_todo(Some(moved))],
+            vec![with(None, Some(berlin("2026-12-20", "11:00")))],
+            remembered.clone(),
         ),
         (
             "due moved in OpenTodo",
-            vec![pending(Some(at))],
-            vec![with(Some(&remembered), None, Some(due("2026-12-14", Some("10:15"), Some("America/New_York"))))],
+            vec![pending_todo(Some(at))],
+            vec![with(None, Some(due("2026-12-14", Some("10:15"), Some("America/New_York"))))],
+            remembered.clone(),
         ),
         (
             "date-only due in OpenTodo",
-            vec![pending(Some(at))],
-            vec![with(Some(&remembered), None, Some(due("2026-12-15", None, None)))],
+            vec![pending_todo(Some(at))],
+            vec![with(None, Some(due("2026-12-15", None, None)))],
+            remembered.clone(),
         ),
-        ("due cleared in OpenTodo", vec![pending(Some(at))], vec![with(Some(&remembered), None, None)]),
-        ("due cleared in Slack", vec![pending(Some(CREATED))], vec![with(Some(&remembered), None, on_time.clone())]),
-        ("no memory", vec![pending(Some(at))], vec![with(None, Some(5), Some(berlin("2026-12-20", "11:00")))]),
-        ("malformed memory", vec![completed(None)], vec![with(Some("done"), None, on_time)]),
+        ("due cleared in OpenTodo", vec![pending_todo(Some(at))], vec![with(None, None)], remembered.clone()),
         (
-            "trash",
-            vec![pending(None)],
-            vec![{
-                let mut trashed = with(Some("pending -"), None, None);
-                trashed.deleted_at = Some(5);
-                trashed
-            }],
+            "due cleared in Slack",
+            vec![pending_todo(Some(CREATED))],
+            vec![with(None, on_time.clone())],
+            remembered.clone(),
         ),
+        (
+            "no memory",
+            vec![pending_todo(Some(at))],
+            vec![with(Some(5), Some(berlin("2026-12-20", "11:00")))],
+            BTreeMap::new(),
+        ),
+        ("no memory, completed in Slack", vec![completed_todo(None)], vec![with(None, on_time)], BTreeMap::new()),
+        ("in the Inbox", vec![completed_todo(Some(at))], vec![inbox], remembered),
+        ("trash", vec![pending_todo(None)], vec![trashed], remembers(pending(None))),
     ];
-    for (name, todos, tasks) in scenarios {
-        converges(name, todos, tasks)?;
+    for (name, todos, tasks, memory) in scenarios {
+        converges(name, todos, tasks, memory)?;
     }
     Ok(())
 }
@@ -656,18 +762,19 @@ fn a_planned_pass_converges() -> erris::Result<()> {
 #[test]
 fn snoozed_counts_as_pending() -> erris::Result<()> {
     let tz = zone()?;
-    let created = plan(&[todo("T1", TodoStatus::Snoozed, None)], &[], &ctx(&tz));
-    let fields = &be::some!(created.create.first())?.fields;
-    be::eq!(*fields, memory("pending -"))?;
+    let created = plan(&[todo("T1", TodoStatus::Snoozed, None)], &[], &ctx(&tz, &NO_MEMORY));
+    be::eq!(be::some!(created.create.first())?.remember, pending(None))?;
 
-    let stays = plan(&[todo("T1", TodoStatus::Snoozed, None)], &[task("k1", "T1", Some("pending -"))], &ctx(&tz));
+    let memory = remembers(pending(None));
+    let stays = plan(&[todo("T1", TodoStatus::Snoozed, None)], &[task("k1", "T1")], &ctx(&tz, &memory));
     be::eq!(stays, empty())?;
 
-    let mut done = task("k1", "T1", Some("completed -"));
+    let memory = remembers(completed(None));
+    let mut done = task("k1", "T1");
     done.completed_at = Some(5);
-    let reopened = plan(&[todo("T1", TodoStatus::Snoozed, None)], &[done], &ctx(&tz));
-    let patch = TaskPatch { completed_at: Some(None), due: None, fields: memory("pending -") };
-    be::eq!(reopened, only_pairs(vec![pair(None, Some(patch))]))?;
+    let reopened = plan(&[todo("T1", TodoStatus::Snoozed, None)], &[done], &ctx(&tz, &memory));
+    let patch = TaskPatch { completed_at: Some(None), due: None };
+    be::eq!(reopened, only_pairs(vec![pair(None, Some(patch), Some(pending(None)))]))?;
     Ok(())
 }
 
@@ -677,6 +784,7 @@ fn snoozed_counts_as_pending() -> erris::Result<()> {
 fn an_unreadable_task_due_changes_nothing() -> erris::Result<()> {
     let tz = zone()?;
     let at = secs("2026-12-12T08:30:00Z")?;
+    let memory = remembers(pending(Some(at)));
     let unreadable = [
         due("2026-12-12", Some("09:30"), Some("Mars/Olympus_Mons")),
         due("12/12/2026", Some("09:30"), Some(ZONE)),
@@ -685,9 +793,9 @@ fn an_unreadable_task_due_changes_nothing() -> erris::Result<()> {
         due("2026-13-40", None, None),
     ];
     for bad in unreadable {
-        let mut paired = task("k1", "T1", Some(&format!("pending {at}")));
+        let mut paired = task("k1", "T1");
         paired.due = Some(bad.clone());
-        let got = plan(&[todo("T1", TodoStatus::Pending, Some(at))], &[paired], &ctx(&tz));
+        let got = plan(&[todo("T1", TodoStatus::Pending, Some(at))], &[paired], &ctx(&tz, &memory));
         be::eq!(got, empty(), "due {bad:?}")?;
     }
     Ok(())

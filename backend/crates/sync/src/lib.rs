@@ -1,11 +1,11 @@
 //! The reconciliation of one pass: pure, no network, no clock of its own.
 //!
 //! A to-do and a task are a pair when the task's origin names the to-do. Slack keeps no modification time, so
-//! what Slack said on the last pass is remembered in one custom text field of the task; a difference from that
-//! memory tells which side changed. When both sides changed the same attribute, Slack wins. On doubt (a task in
-//! the Inbox, a second task for one to-do, a to-do gone from Slack, a due that cannot be read) the pass changes
-//! nothing and reports a [`Skip`] or leaves the attribute as it is: it never deletes a task and never completes a
-//! to-do it is unsure about.
+//! what Slack said on the last pass (its [`Memory`]) tells which side changed. The caller keeps that memory: it
+//! hands it in through [`Context::memory`] and stores what the plan says to remember once the changes it belongs
+//! to went through. When both sides changed the same attribute, Slack wins. On doubt (a second task for one to-do,
+//! a to-do gone from Slack, a due that cannot be read) the pass changes nothing and reports a [`Skip`] or leaves the
+//! attribute as it is: it never deletes a task and never completes a to-do it is unsure about.
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, civil};
@@ -24,13 +24,19 @@ const ORIGIN_KIND: &str = "import";
 const ORIGIN_PROVIDER: &str = "slack";
 /// The title of a task whose to-do has none.
 const UNTITLED: &str = "Slack to-do";
+/// The text of the link that opens a saved message in the Slack app.
+const OPEN_IN_SLACK: &str = "Открыть в Slack";
+
+/// What Slack said about a to-do on the last pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    pub done: bool,
+    /// Unix seconds floored to the minute.
+    pub due: Option<i64>,
+}
 
 /// What a pass needs besides the two lists.
 pub struct Context<'a> {
-    /// The project new tasks are created in.
-    pub project_id: &'a str,
-    /// The custom field that remembers what Slack last said.
-    pub field_id: &'a str,
     /// The zone a Slack due time is written in on a task, and a task's date-only due is read in.
     pub tz: &'a TimeZone,
     /// Its IANA name, written into a task's `due.tz`.
@@ -41,14 +47,27 @@ pub struct Context<'a> {
     pub now_ms: i64,
     /// Slack user ids to the names shown for them; a mention of an id that is not here stays the id.
     pub names: &'a BTreeMap<String, String>,
+    /// The memory of this person's to-dos, by Slack to-do id. A to-do that is not here has no memory: Slack is then
+    /// the truth for its task.
+    pub memory: &'a BTreeMap<String, Memory>,
+    /// The Slack workspace of the person, for links into the Slack app.
+    pub team_id: &'a str,
 }
 
 /// The changes of one pass and what it left alone on doubt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    pub create: Vec<NewTask>,
+    pub create: Vec<Creation>,
     pub pairs: Vec<PairChange>,
     pub skipped: Vec<Skip>,
+}
+
+/// A task to make and what to remember once it is made, under the id OpenTodo gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Creation {
+    pub todo_id: String,
+    pub task: NewTask,
+    pub remember: Memory,
 }
 
 impl Plan {
@@ -59,17 +78,25 @@ impl Plan {
     }
 }
 
-/// What one pair needs. The caller sends `slack` first and sends `task` only when that succeeded (or was `None`).
+/// What one pair needs. The caller sends `slack` first, sends `task` only when that succeeded (or was `None`), and
+/// stores `remember` only when both went through: were the memory to hold a change Slack then refused, the next pass
+/// would read Slack's old state as a change made there and undo the task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairChange {
     pub todo_id: String,
     pub task_id: String,
     pub slack: Option<TodoUpdate>,
     pub task: Option<TaskPatch>,
-    /// What the task still needs when Slack refused `slack`: the changes Slack itself made and the memory of those
-    /// alone. Without it one update Slack keeps refusing (a due in the past, say) would hold back everything Slack
-    /// changes on that to-do. `None` when `slack` is `None` or nothing came from Slack.
+    /// What to remember once `slack` and `task` (those that are `Some`) were sent. `None`: the memory is already
+    /// right.
+    pub remember: Option<Memory>,
+    /// What the task still needs when Slack refused `slack`: the changes Slack itself made. Without it one update
+    /// Slack keeps refusing (a due in the past, say) would hold back everything Slack changes on that to-do. `None`
+    /// when `slack` is `None` or nothing came from Slack.
     pub task_if_refused: Option<TaskPatch>,
+    /// What to remember when Slack refused `slack` and `task_if_refused`, if any, went through: the memory of Slack's
+    /// own changes only. `None` with `slack: None`, or when the memory is already right.
+    pub remember_if_refused: Option<Memory>,
 }
 
 /// A to-do or task the pass left alone, and why.
@@ -82,8 +109,6 @@ pub struct Skip {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
-    /// The paired task is in the Inbox, where OpenTodo refuses custom field writes.
-    InboxTask,
     /// A second live task claims the same to-do.
     DuplicateTask,
     /// OpenTodo changed something Slack does not let this to-do take (a Salesforce task).
@@ -171,42 +196,65 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
         return;
     }
     let s_due = slack_due(todo);
-    let (title, description) = text::title_and_description(&todo.title, ctx.names);
+    let (title, text) = text::title_and_description(&todo.title, ctx.names);
     let title = title.unwrap_or_else(|| UNTITLED.to_owned());
+    let description = match (app_link(todo, ctx), text) {
+        (Some(link), Some(text)) => Some(format!("{link}\n\n{text}")),
+        (Some(link), None) => Some(link),
+        (None, text) => text,
+    };
     // A due jiff cannot hold is left off the task; the memory keeps Slack's value, so later passes leave the due
     // alone instead of clearing it in Slack.
     let due = s_due.and_then(|secs| to_task(secs, ctx));
-    let memory = Memory { done: false, due: s_due };
-    out.create.push(NewTask {
-        title,
-        description,
-        project_id: ctx.project_id.to_owned(),
-        due,
-        origin: Origin {
-            kind: ORIGIN_KIND.to_owned(),
-            provider: Some(ORIGIN_PROVIDER.to_owned()),
-            id: Some(todo.id.clone()),
-            url: todo.permalink.clone(),
+    out.create.push(Creation {
+        todo_id: todo.id.clone(),
+        task: NewTask {
+            title,
+            description,
+            due,
+            origin: Origin {
+                kind: ORIGIN_KIND.to_owned(),
+                provider: Some(ORIGIN_PROVIDER.to_owned()),
+                id: Some(todo.id.clone()),
+                url: todo.permalink.clone(),
+            },
         },
-        fields: BTreeMap::from([(ctx.field_id.to_owned(), memory.text())]),
+        remember: Memory { done: false, due: s_due },
     });
 }
 
-/// A to-do whose task is in the Trash: the user threw the task away, so the to-do is completed, once. The task
-/// then remembers it as completed, so a to-do its owner reopens in Slack is not completed again on every pass, and
-/// a task taken back out of the Trash reads as reopened in OpenTodo. The task is never recreated.
+/// The Markdown link that opens a saved message in the Slack app, for a to-do that names its channel and message.
+/// The https permalink opens a browser first; this one goes straight to the app.
+fn app_link(todo: &SlackTodo, ctx: &Context<'_>) -> Option<String> {
+    let channel = todo.channel_id.as_deref()?;
+    let message = todo.message_ts.as_deref()?;
+    let (team, channel, message) = (encode(ctx.team_id), encode(channel), encode(message));
+    Some(format!("[{OPEN_IN_SLACK}](slack://channel?team={team}&id={channel}&message={message})"))
+}
+
+/// `value` percent-encoded for a query: the unreserved characters of RFC 3986 pass, every other byte is `%XX`.
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// A to-do whose task is in the Trash: the user threw the task away, so the to-do is completed, once. The memory
+/// then holds it as completed, so a to-do its owner reopens in Slack is not completed again on every pass, and a
+/// task taken back out of the Trash reads as reopened in OpenTodo. The task is never recreated.
 fn in_trash(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
     if slack_done(todo) {
         return;
     }
-    let remembered = task.fields.get(ctx.field_id).and_then(|text| Memory::parse(text));
+    let remembered = ctx.memory.get(&todo.id).copied();
     if remembered.is_some_and(|memory| memory.done) {
         out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReopenedAfterTrash));
-        return;
-    }
-    // The memory could not be written there, and without it the to-do would be completed again on every pass.
-    if task.project_id.is_none() {
-        out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::InboxTask));
         return;
     }
     if !editable(todo) {
@@ -220,20 +268,15 @@ fn in_trash(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
         todo_id: todo.id.clone(),
         task_id: task.id.clone(),
         slack: Some(TodoUpdate { status: Some(TodoStatus::Completed), date_due: None }),
-        task: Some(TaskPatch {
-            fields: BTreeMap::from([(ctx.field_id.to_owned(), memory.text())]),
-            ..TaskPatch::default()
-        }),
+        task: None,
+        remember: Some(memory),
         task_if_refused: None,
+        remember_if_refused: None,
     });
 }
 
-/// One live pair: rules for the Inbox, a missing memory and a remembered state.
+/// One live pair: rules for a missing memory and a remembered state.
 fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
-    if task.project_id.is_none() {
-        out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::InboxTask));
-        return;
-    }
     let s_done = slack_done(todo);
     let s_due = slack_due(todo);
     // `None`: Slack's due is beyond what a task can hold, so the due is left as it is on both sides.
@@ -243,8 +286,7 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
     };
     let o_done = task.completed_at.is_some();
     let o_due = task_due(task, ctx);
-    let stored = task.fields.get(ctx.field_id);
-    let memory = stored.and_then(|text| Memory::parse(text));
+    let memory = ctx.memory.get(&todo.id).copied();
 
     let mut patch = TaskPatch::default();
     let mut update = TodoUpdate::default();
@@ -317,34 +359,26 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
         }
     };
 
-    let text = new_memory.text();
-    if stored != Some(&text) {
-        patch.fields.insert(ctx.field_id.to_owned(), text);
-    }
+    let remember = (memory != Some(new_memory)).then_some(new_memory);
     if read_only {
         out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReadOnlySource));
     }
     let slack = (update != TodoUpdate::default()).then_some(update);
-    let task_if_refused = match (&slack, from_slack) {
-        (Some(_), Some(kept)) => {
-            let mut fallback = patch.clone();
-            fallback.fields.clear();
-            let kept_text = kept.text();
-            if stored != Some(&kept_text) {
-                fallback.fields.insert(ctx.field_id.to_owned(), kept_text);
-            }
-            (fallback != TaskPatch::default()).then_some(fallback)
-        }
-        _ => None,
-    };
     let task_patch = (patch != TaskPatch::default()).then_some(patch);
-    if slack.is_some() || task_patch.is_some() {
+    // The task patch holds only what Slack changed, so it is also what the task needs when Slack refuses.
+    let (task_if_refused, remember_if_refused) = match (&slack, from_slack) {
+        (Some(_), Some(kept)) => (task_patch.clone(), (memory != Some(kept)).then_some(kept)),
+        _ => (None, None),
+    };
+    if slack.is_some() || task_patch.is_some() || remember.is_some() {
         out.pairs.push(PairChange {
             todo_id: todo.id.clone(),
             task_id: task.id.clone(),
             slack,
             task: task_patch,
+            remember,
             task_if_refused,
+            remember_if_refused,
         });
     }
 }
@@ -404,44 +438,5 @@ fn task_due(task: &Task, ctx: &Context<'_>) -> Result<Option<i64>, CannotTell> {
     match &task.due {
         None => Ok(None),
         Some(due) => to_slack(due, ctx).map(Some).ok_or(CannotTell),
-    }
-}
-
-/// What Slack said on the last pass, kept in the task's field as `<pending|completed> <-|unix seconds>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Memory {
-    done: bool,
-    due: Option<i64>,
-}
-
-impl Memory {
-    /// Any text other than the exact form [`Memory::text`] writes is no memory.
-    fn parse(text: &str) -> Option<Self> {
-        let (status, due) = text.split_once(' ')?;
-        let done = match status {
-            "pending" => false,
-            "completed" => true,
-            _ => return None,
-        };
-        let due = if due == "-" {
-            None
-        } else {
-            let secs: i64 = due.parse().ok()?;
-            // Only the form this service writes: `+5` or `05` read as numbers but are someone else's text.
-            let canonical = secs.to_string();
-            if canonical != due {
-                return None;
-            }
-            Some(secs)
-        };
-        Some(Self { done, due })
-    }
-
-    fn text(self) -> String {
-        let status = if self.done { "completed" } else { "pending" };
-        match self.due {
-            Some(secs) => format!("{status} {secs}"),
-            None => format!("{status} -"),
-        }
     }
 }
