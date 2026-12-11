@@ -800,3 +800,16 @@ fn an_unreadable_task_due_changes_nothing() -> erris::Result<()> {
     }
     Ok(())
 }
+
+/// A trashed task whose pair has no memory leaves a pending to-do alone: after a reconnect or an upgrade it cannot
+/// be told from a to-do its owner reopened after the Trash completed it. Mutation: the to-do completed (again).
+#[test]
+fn a_trashed_task_without_memory_leaves_its_todo_alone() -> erris::Result<()> {
+    let tz = zone()?;
+    let mut trashed = task("k1", "T1");
+    trashed.deleted_at = Some(10);
+    let nothing = BTreeMap::new();
+    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[trashed], &ctx(&tz, &nothing));
+    be::eq!(got, only_skips(vec![skip("T1", "k1", SkipReason::TrashedWithoutMemory)]))?;
+    Ok(())
+}

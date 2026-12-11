@@ -118,6 +118,9 @@ pub enum SkipReason {
     /// The task is in the Trash and its to-do was completed for that already; the to-do is pending again, which
     /// only its owner can have done.
     ReopenedAfterTrash,
+    /// The task is in the Trash, its to-do is pending and nothing is remembered of the pair: it cannot be told
+    /// whether the to-do was reopened on purpose.
+    TrashedWithoutMemory,
 }
 
 /// Plans one pass over the user's to-dos and every task of theirs, tombstones included. The result is
@@ -226,8 +229,8 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
 /// The Markdown link that opens a saved message in the Slack app, for a to-do that names its channel and message.
 /// The https permalink opens a browser first; this one goes straight to the app.
 fn app_link(todo: &SlackTodo, ctx: &Context<'_>) -> Option<String> {
-    let channel = todo.channel_id.as_deref()?;
-    let message = todo.message_ts.as_deref()?;
+    let channel = todo.channel_id.as_deref().filter(|id| !id.is_empty())?;
+    let message = todo.message_ts.as_deref().filter(|ts| !ts.is_empty())?;
     let (team, channel, message) = (encode(ctx.team_id), encode(channel), encode(message));
     Some(format!("[{OPEN_IN_SLACK}](slack://channel?team={team}&id={channel}&message={message})"))
 }
@@ -252,8 +255,13 @@ fn in_trash(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
     if slack_done(todo) {
         return;
     }
-    let remembered = ctx.memory.get(&todo.id).copied();
-    if remembered.is_some_and(|memory| memory.done) {
+    // Without memory nothing tells a to-do the Trash never completed from one its owner reopened afterwards: after
+    // a reconnect or an upgrade both look like this, and completing the second would undo what the person did.
+    let Some(remembered) = ctx.memory.get(&todo.id).copied() else {
+        out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::TrashedWithoutMemory));
+        return;
+    };
+    if remembered.done {
         out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReopenedAfterTrash));
         return;
     }
@@ -263,7 +271,7 @@ fn in_trash(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
     }
     // The due stays as remembered: a due either side moved and the other has not seen yet is then still told apart
     // when the task comes back out of the Trash.
-    let memory = Memory { done: true, due: remembered.map_or_else(|| slack_due(todo), |memory| memory.due) };
+    let memory = Memory { done: true, due: remembered.due };
     out.pairs.push(PairChange {
         todo_id: todo.id.clone(),
         task_id: task.id.clone(),

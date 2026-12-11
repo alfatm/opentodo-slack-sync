@@ -38,10 +38,18 @@ pub struct Remembered {
 }
 
 impl Sides {
-    /// One pass with `memory`, what Slack said on the last pass by to-do id. Gives back what was done and the
-    /// memory to store: only what the sends it belongs to made true, nothing for a send that failed and nothing in a
-    /// dry run. A to-do missing from what is given back keeps the memory it had.
-    pub async fn pass(&self, memory: &BTreeMap<String, Memory>) -> erris::Result<(Outcome, Vec<Remembered>)> {
+    /// One pass with `memory`, what Slack said on the last pass by to-do id. Gives back what was done, and adds to
+    /// `remembered` the memory to store: only what the sends it belongs to made true, nothing for a send that failed
+    /// and nothing in a dry run. A to-do missing from it keeps the memory it had.
+    ///
+    /// `remembered` is the caller's, filled send by send, so a pass that is cut short (a timeout drops this future)
+    /// has still handed over the memory of every send it made; lost, those pairs would take Slack as the truth on
+    /// the next pass and undo what the person did in OpenTodo in between.
+    pub async fn pass(
+        &self,
+        memory: &BTreeMap<String, Memory>,
+        remembered: &mut Vec<Remembered>,
+    ) -> erris::Result<Outcome> {
         // OpenTodo is read first, so a pass whose two tokens are both dead is told apart by OpenTodo's refusal.
         let tasks = self.opentodo.list_tasks().await.wrap_report("listing the OpenTodo tasks")?;
         let todos = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
@@ -60,9 +68,9 @@ impl Sides {
             tracing::debug!(todo = ?skip.todo_id, task = ?skip.task_id, reason = ?skip.reason, "left alone");
         }
         if self.dry_run {
-            return Ok((describe(&plan), Vec::new()));
+            return Ok(describe(&plan));
         }
-        Ok(self.send(&plan).await)
+        Ok(self.send(&plan, remembered).await)
     }
 
     /// The names of the users the to-dos mention. A lookup that fails leaves the id in the text: a task with an
@@ -91,9 +99,8 @@ impl Sides {
         known.iter().filter_map(|(id, name)| name.clone().map(|name| (id.clone(), name))).collect()
     }
 
-    async fn send(&self, plan: &Plan) -> (Outcome, Vec<Remembered>) {
+    async fn send(&self, plan: &Plan, remembered: &mut Vec<Remembered>) -> Outcome {
         let mut outcome = Outcome { skipped: plan.skipped.len(), ..Outcome::default() };
-        let mut remembered = Vec::new();
         for creation in &plan.create {
             let created = self.opentodo.create_task(&creation.task).await;
             match created {
@@ -118,7 +125,7 @@ impl Sides {
                 remembered.push(Remembered { todo_id: pair.todo_id.clone(), task_id: pair.task_id.clone(), memory });
             }
         }
-        (outcome, remembered)
+        outcome
     }
 
     /// Slack first, and the memory only once every send it belongs to went through: were the memory to hold a

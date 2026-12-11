@@ -137,22 +137,23 @@ impl Fleet {
                 return Verdict::Other;
             }
         };
-        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass(&memory)).await;
+        let mut remembered: Vec<Remembered> = Vec::new();
+        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass(&memory, &mut remembered)).await;
+        // Stored whatever became of the pass, a timeout included: each entry is a send that was made. One that
+        // cannot be stored is learnt again on the next pass, where the sides already agree.
+        for Remembered { todo_id, task_id, memory } in remembered {
+            let pair = PairMemory { done: memory.done, due: memory.due };
+            let stored = store.remember_pair(connection.id, &todo_id, &task_id, pair).await;
+            if let Err(report) = stored {
+                tracing::warn!(%slack_user, %opentodo_user, error = ?report, "a memory could not be stored");
+            }
+        }
         let Some(passed) = timed.ok() else {
             tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "pass given up, too slow");
             return Verdict::Other;
         };
         let report = match passed {
-            Ok((outcome, remembered)) => {
-                // A memory that could not be stored is learnt again on the next pass: the sides already agree, so
-                // that pass changes nothing but the memory.
-                for Remembered { todo_id, task_id, memory } in remembered {
-                    let pair = PairMemory { done: memory.done, due: memory.due };
-                    let stored = store.remember_pair(connection.id, &todo_id, &task_id, pair).await;
-                    if let Err(report) = stored {
-                        tracing::warn!(%slack_user, %opentodo_user, error = ?report, "a memory could not be stored");
-                    }
-                }
+            Ok(outcome) => {
                 if outcome == (Outcome { skipped: outcome.skipped, ..Outcome::default() }) {
                     tracing::debug!(%slack_user, %opentodo_user, ?outcome, "pass done, nothing to send");
                 } else {

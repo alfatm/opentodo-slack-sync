@@ -51,7 +51,7 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
 | Due moved or cleared on one side | the other follows; a date-only task due reaches Slack at `DEFAULT_DUE_TIME` |
 | Both sides changed the same thing | Slack wins |
 | The task is in the Trash | its to-do is completed, once; the task is never made again. Reopened in Slack afterwards, the to-do stays open; taken back out of the Trash, the task reopens it |
-| The pair has no memory (a new connection, a reconnect) | the task is made to match Slack |
+| The pair has no memory (a reconnect, the upgrade from 0.2) | the task is made to match Slack; a task in the Trash leaves its to-do as it is |
 | A Salesforce to-do changed in OpenTodo | left alone: Slack does not let it change |
 | The to-do is gone from Slack | the task is left alone |
 | Two tasks claim one to-do | the older one is the pair, the other is left alone |
@@ -62,7 +62,9 @@ Limits:
 - The link into the Slack app (`slack://…`) opens only for a person who allowed the scheme `slack` in OpenTodo:
   Settings → Integrations → Links to other apps. Until then it reads as text; the origin's web address works for
   everybody.
-- A reconnect starts without memory: on its first pass every task takes Slack's state.
+- A reconnect, and the upgrade from 0.2, start without memory: on the first pass every task takes Slack's
+  state, so a change made only in OpenTodo that never reached Slack is undone once. The project `Slack` and the
+  field `Slack sync` that 0.2 made stay in the account until the person removes them.
 - A mention reads as the person's name when the token has the user scope `users:read`, and as the user id
   (`@U036D7P16HE`) without it or when the lookup fails on the pass that makes the task.
 - A task purged from the Trash while its to-do is still pending is made again.
@@ -73,7 +75,7 @@ Limits:
 - When Slack refuses a change made in OpenTodo, the task keeps it, the log names the refusal on every pass, and
   what Slack itself changes still reaches the task.
 - A to-do in a status this build does not know is passed by, with a warning.
-- When the Trash completed a to-do but the task could not be told so, a later reopening in Slack is undone once.
+- When the Trash completed a to-do but that could not be remembered, the to-do is left alone from then on.
 - A token OpenTodo made for a connection that was later replaced stays in the person's API tokens until they
   delete it.
 
