@@ -1,0 +1,20 @@
+# The Slack app whose user token opentodo-slack-sync runs with. Create it at https://api.slack.com/apps:
+# Create New App -> From a manifest -> pick the workspace -> paste this file. Then Install App -> Install to
+# Workspace, and take the "User OAuth Token" (xoxp-...) as SLACK_TOKEN.
+#
+# No bot user, no events, no redirect URL: the service only calls todos.list, todos.create and todos.update
+# for the person who installed the app.
+display_information:
+  name: OpenTodo Sync
+  description: Keeps my Slack To-dos and my OpenTodo tasks in step
+oauth_config:
+  scopes:
+    user:
+      - todos:read
+      - todos:write
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  # The service holds one long-lived token and never refreshes it: with rotation on, the token would expire
+  # after 12 hours.
+  token_rotation_enabled: false

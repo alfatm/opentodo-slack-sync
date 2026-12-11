@@ -79,7 +79,8 @@ both sides for three periods and a minute.
 
 ## First start
 
-1. Create a Slack app with the user scopes `todos:read` and `todos:write`, install it and take the user token.
+1. Create a Slack app from [slack-app-manifest.yaml](slack-app-manifest.yaml) (the user scopes `todos:read` and
+   `todos:write`), install it to the workspace and take the User OAuth Token.
 2. `probe`, then `probe --write`.
 3. `once` with `DRY_RUN=true` and read what it would create.
 4. `run`.
