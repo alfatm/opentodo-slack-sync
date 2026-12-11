@@ -58,27 +58,38 @@ fn a_cookie_is_read_by_its_exact_name() -> erris::Result<()> {
     be::none!(cookie(&headers(&[(COOKIE, "session=abc")]), "sss_state"))?;
     be::none!(cookie(&HeaderMap::new(), "sss_state"))?;
     be::eq!(cookie(&headers(&[(COOKIE, "sss_state=")]), "sss_state"), Some(""))?;
+    let prefixed = headers(&[(COOKIE, "sss_pending=plain; __Host-sss_pending=host")]);
+    be::eq!(cookie(&prefixed, "__Host-sss_pending"), Some("host"))?;
+    be::eq!(cookie(&prefixed, "sss_pending"), Some("plain"))?;
+    be::none!(cookie(&headers(&[(COOKIE, "__Host-sss_pending=host")]), "sss_pending"))?;
     Ok(())
 }
 
-/// The cookie strings carry the path, the age, `HttpOnly` and `SameSite=Lax`, and `Secure` only for https.
-/// Mutations: `Secure` always or never, another path, `SameSite=None`, a clear without `Max-Age=0`.
+/// Under https the cookies are `__Host-` cookies with `Path=/` and `Secure`; under http they keep their plain names
+/// and the service's path. Both carry the age, `HttpOnly` and `SameSite=Lax`. Mutations: `Secure` always or never, a
+/// `__Host-` cookie with another path (the browser drops it), the prefix used under http or missing under https,
+/// `SameSite=None`, a clear without `Max-Age=0`.
 #[test]
 fn cookies_carry_their_attributes() -> erris::Result<()> {
+    let https = be::ok!(Public::parse("https://todo.example.com/"))?;
+    let http = be::ok!(Public::parse("http://todo.example.com"))?;
+    be::eq!(https.secure, true)?;
+    be::eq!(http.secure, false)?;
+    be::eq!((https.state_cookie(), https.pending_cookie()), ("__Host-sss_state", "__Host-sss_pending"))?;
+    be::eq!((http.state_cookie(), http.pending_cookie()), ("sss_state", "sss_pending"))?;
     be::eq!(
-        set_cookie("sss_state", "abc", 600, true),
-        "sss_state=abc; Path=/api/slack-sync; Max-Age=600; HttpOnly; SameSite=Lax; Secure"
+        set_cookie("__Host-sss_state", "abc", 600, true),
+        "__Host-sss_state=abc; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure"
     )?;
     be::eq!(
         set_cookie("sss_pending", "id", 900, false),
         "sss_pending=id; Path=/api/slack-sync; Max-Age=900; HttpOnly; SameSite=Lax"
     )?;
     be::eq!(
-        clear_cookie("sss_pending", true),
-        "sss_pending=; Path=/api/slack-sync; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
+        clear_cookie("__Host-sss_pending", true),
+        "__Host-sss_pending=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
     )?;
-    be::eq!(be::ok!(Public::parse("https://todo.example.com/"))?.secure, true)?;
-    be::eq!(be::ok!(Public::parse("http://todo.example.com"))?.secure, false)?;
+    be::eq!(clear_cookie("sss_state", false), "sss_state=; Path=/api/slack-sync; Max-Age=0; HttpOnly; SameSite=Lax")?;
     Ok(())
 }
 
@@ -178,9 +189,52 @@ fn the_script_writes_no_markup_logs_nothing_and_stores_nothing() -> erris::Resul
     Ok(())
 }
 
+/// Nothing connects without a click: `finishConnection`, the one function that mints a token and calls finish, is
+/// never called directly, only handed to `button(...)` as its click handler, and the minting and the finish call
+/// appear nowhere else; `slack=ok` triggers nothing; after minting, every failure revokes the token. Read on the
+/// script's text: every line naming `finishConnection` is its definition, a comment, or a `button(` call passing it.
+/// Mutations: an automatic call on page load or on `slack=ok`, a second place minting or finishing, a failure path
+/// that keeps the minted token.
+#[test]
+fn the_script_connects_only_on_a_click() -> erris::Result<()> {
+    const DEFINITION: &str = "async function finishConnection() {";
+    be::sure!(!SCRIPT.contains("autoFinish"), "connect.js finishes automatically")?;
+    be::sure!(!SCRIPT.contains("=== 'ok'") && !SCRIPT.contains("== 'ok'"), "connect.js acts on slack=ok")?;
+    be::eq!(SCRIPT.matches("finishConnection(").count(), 1, "finishConnection is called directly")?;
+    let mut handlers = 0;
+    for line in SCRIPT.lines().map(str::trim).filter(|line| line.contains("finishConnection")) {
+        if line == DEFINITION || line.starts_with("//") {
+            continue;
+        }
+        be::sure!(line.contains("button(") && line.contains(", finishConnection)"), "not a click handler: {line}")?;
+        handlers += 1;
+    }
+    be::eq!(handlers, 2)?;
+    let (_, after) = be::some!(SCRIPT.split_once(DEFINITION))?;
+    let (body, _) = be::some!(after.split_once("\n}\n"))?;
+    for call in ["fetch('/api/v1/tokens', {", "fetch(BASE + '/finish', {"] {
+        be::eq!(body.matches(call).count(), 1, "{call} in finishConnection")?;
+        be::eq!(SCRIPT.matches(call).count(), 1, "{call} outside finishConnection")?;
+    }
+    be::eq!(body.matches("await revokeToken(tokenId);").count(), 3, "a failure after minting keeps the token")?;
+    be::contains!(SCRIPT, "'/api/v1/tokens/' + encodeURIComponent(tokenId)")?;
+    be::contains!(SCRIPT, "method: 'DELETE'")?;
+    Ok(())
+}
+
 /// The stand-in for Slack: `oauth.v2.access` grants the code `full` both to-do scopes, the code `partial` only
-/// reading, and refuses any other code.
+/// reading, and refuses any other code; `users.info` names `U1` for the user token and refuses any other token for
+/// a missing scope.
 fn slack_script(seen: &Seen) -> (StatusCode, Value) {
+    if seen.path.ends_with("/users.info") {
+        let named = seen.authorization.as_deref() == Some(format!("Bearer {SLACK_USER_TOKEN}").as_str())
+            && seen.param("user").as_deref() == Some("U1");
+        if named {
+            let user = json!({ "id": "U1", "name": "anna", "profile": { "display_name": "Анна С." } });
+            return (StatusCode::OK, json!({ "ok": true, "user": user }));
+        }
+        return (StatusCode::OK, json!({ "ok": false, "error": "missing_scope" }));
+    }
     if !seen.path.ends_with("/oauth.v2.access") {
         return (StatusCode::NOT_FOUND, json!({ "ok": false, "error": "unknown_method" }));
     }
@@ -225,11 +279,17 @@ struct Rig {
 }
 
 async fn rig() -> erris::Result<Rig> {
+    rig_at(PUBLIC).await
+}
+
+/// [`rig`] with `public` as `PUBLIC_URL`.
+async fn rig_at(public: &str) -> erris::Result<Rig> {
     let (store, pool) = fresh_store().await?;
     let (slack_base, slack) = stand_in(slack_script).await?;
     let (opentodo_base, opentodo) = stand_in(opentodo_script).await?;
-    let app = slack::App::new(&format!("{slack_base}/api"), AUTHORIZE, "CID", "client-secret", None)?;
-    let web = Web::new(store.clone(), Arc::new(app), Public::parse(PUBLIC)?, opentodo_base);
+    let slack_api = format!("{slack_base}/api");
+    let app = slack::App::new(&slack_api, AUTHORIZE, "CID", "client-secret", None)?;
+    let web = Web::new(store.clone(), Arc::new(app), Public::parse(public)?, opentodo_base, slack_api);
     let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240 };
     let base = serve(router(web, health)).await?;
     Ok(Rig { base, store, pool, slack, opentodo, client: browser()? })
@@ -310,20 +370,20 @@ async fn start_callback_finish_make_one_connection() -> erris::Result<()> {
     be::eq!(state.len(), 64)?;
     be::eq!(
         header_values(started.headers(), "set-cookie"),
-        vec![format!("sss_state={state}; Path=/api/slack-sync; Max-Age=600; HttpOnly; SameSite=Lax; Secure")]
+        vec![format!("__Host-sss_state={state}; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure")]
     )?;
 
     let back = rig
-        .get(&format!("{BASE}/slack/callback?code=full&state={state}"), Some(&format!("a=1; sss_state={state}")))
+        .get(&format!("{BASE}/slack/callback?code=full&state={state}"), Some(&format!("a=1; __Host-sss_state={state}")))
         .await?;
     be::eq!(back.status(), reqwest::StatusCode::FOUND)?;
     be::eq!(location(&back)?, format!("{BASE}/connect?slack=ok"))?;
-    let pending_id = be::some!(cookie_value(&back, "sss_pending"))?;
+    let pending_id = be::some!(cookie_value(&back, "__Host-sss_pending"))?;
     be::eq!(
         header_values(back.headers(), "set-cookie"),
         vec![
-            format!("sss_pending={pending_id}; Path=/api/slack-sync; Max-Age=900; HttpOnly; SameSite=Lax; Secure"),
-            "sss_state=; Path=/api/slack-sync; Max-Age=0; HttpOnly; SameSite=Lax; Secure".to_owned(),
+            format!("__Host-sss_pending={pending_id}; Path=/; Max-Age=900; HttpOnly; SameSite=Lax; Secure"),
+            "__Host-sss_state=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure".to_owned(),
         ]
     )?;
     let exchanges = requests(&rig.slack);
@@ -332,11 +392,9 @@ async fn start_callback_finish_make_one_connection() -> erris::Result<()> {
     be::eq!(exchange.param("code"), Some("full".to_owned()))?;
     be::eq!(exchange.param("redirect_uri"), Some(format!("{PUBLIC}{BASE}/slack/callback")))?;
 
-    let cookies = format!("session=opentodo; sss_pending={pending_id}");
+    let cookies = format!("session=opentodo; __Host-sss_pending={pending_id}");
     let status: Value = rig.get(&format!("{BASE}/status"), Some(&cookies)).await?.json().await?;
-    be::eq!(status, json!({ "slack": true }))?;
-    let status: Value = rig.get(&format!("{BASE}/status"), Some("session=opentodo")).await?.json().await?;
-    be::eq!(status, json!({ "slack": false }))?;
+    be::eq!(status, json!({ "slack": true, "slack_user": "Анна С." }))?;
 
     let body = json!({ "token": GOOD_TOKEN }).to_string();
     let finished = rig.finish(Some(PUBLIC), "application/json", Some(&cookies), &body).await?;
@@ -344,7 +402,7 @@ async fn start_callback_finish_make_one_connection() -> erris::Result<()> {
     assert_hardened(finished.headers())?;
     be::eq!(
         header_values(finished.headers(), "set-cookie"),
-        vec!["sss_pending=; Path=/api/slack-sync; Max-Age=0; HttpOnly; SameSite=Lax; Secure"]
+        vec!["__Host-sss_pending=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"]
     )?;
     let answer: Value = finished.json().await?;
     be::eq!(answer, json!({ "ok": true, "name": "Анна" }))?;
@@ -368,17 +426,19 @@ async fn start_callback_finish_make_one_connection() -> erris::Result<()> {
 
 /// A callback whose state is not the cookie's is refused before Slack is asked or anything is kept; a denial and a
 /// grant without both to-do scopes, or a code Slack refuses, go back to the page with their outcome and keep
-/// nothing. Mutations: the state check after the exchange or skipped without a cookie, the scope check dropped or
-/// asking only one scope, a denial handled as a code.
+/// nothing. Under https only the `__Host-` state cookie counts. Mutations: the state check after the exchange or
+/// skipped without a cookie, the plain cookie name read under https, the scope check dropped or asking only one
+/// scope, a denial handled as a code.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_callback_keeps_nothing_unless_state_and_scopes_hold() -> erris::Result<()> {
     let rig = rig().await?;
     for (query, cookies) in [
-        ("code=full&state=bbbb", Some("sss_state=aaaa")),
+        ("code=full&state=bbbb", Some("__Host-sss_state=aaaa")),
         ("code=full&state=aaaa", None),
-        ("code=full&state=aaaa", Some("xsss_state=aaaa")),
-        ("code=full", Some("sss_state=aaaa")),
+        ("code=full&state=aaaa", Some("sss_state=aaaa")),
+        ("code=full&state=aaaa", Some("x__Host-sss_state=aaaa")),
+        ("code=full", Some("__Host-sss_state=aaaa")),
     ] {
         let answer = rig.get(&format!("{BASE}/slack/callback?{query}"), cookies).await?;
         be::eq!(answer.status(), reqwest::StatusCode::BAD_REQUEST)?;
@@ -387,21 +447,24 @@ async fn a_callback_keeps_nothing_unless_state_and_scopes_hold() -> erris::Resul
     }
     be::empty!(requests(&rig.slack))?;
 
-    let denied =
-        rig.get(&format!("{BASE}/slack/callback?error=access_denied&state=aaaa"), Some("sss_state=aaaa")).await?;
+    let denied = rig
+        .get(&format!("{BASE}/slack/callback?error=access_denied&state=aaaa"), Some("__Host-sss_state=aaaa"))
+        .await?;
     be::eq!(denied.status(), reqwest::StatusCode::FOUND)?;
     be::eq!(location(&denied)?, format!("{BASE}/connect?slack=denied"))?;
     be::empty!(requests(&rig.slack))?;
 
-    let partial = rig.get(&format!("{BASE}/slack/callback?code=partial&state=aaaa"), Some("sss_state=aaaa")).await?;
+    let partial =
+        rig.get(&format!("{BASE}/slack/callback?code=partial&state=aaaa"), Some("__Host-sss_state=aaaa")).await?;
     be::eq!(partial.status(), reqwest::StatusCode::FOUND)?;
     be::eq!(location(&partial)?, format!("{BASE}/connect?slack=scopes"))?;
-    be::none!(cookie_value(&partial, "sss_pending"))?;
+    be::none!(cookie_value(&partial, "__Host-sss_pending"))?;
 
-    let refused = rig.get(&format!("{BASE}/slack/callback?code=stale&state=aaaa"), Some("sss_state=aaaa")).await?;
+    let refused =
+        rig.get(&format!("{BASE}/slack/callback?code=stale&state=aaaa"), Some("__Host-sss_state=aaaa")).await?;
     be::eq!(refused.status(), reqwest::StatusCode::FOUND)?;
     be::eq!(location(&refused)?, format!("{BASE}/connect?slack=failed"))?;
-    be::none!(cookie_value(&refused, "sss_pending"))?;
+    be::none!(cookie_value(&refused, "__Host-sss_pending"))?;
 
     be::eq!(requests(&rig.slack).len(), 2)?;
     be::eq!(rig.pending_rows().await?, 0)?;
@@ -425,7 +488,7 @@ async fn finish_refuses_and_keeps_the_slack_half() -> erris::Result<()> {
             slack_token: SLACK_USER_TOKEN.to_owned(),
         })
         .await?;
-    let cookies = format!("sss_pending={id}");
+    let cookies = format!("__Host-sss_pending={id}");
     let good = json!({ "token": GOOD_TOKEN }).to_string();
     let json_type = "application/json";
     let refusals = [
@@ -435,7 +498,7 @@ async fn finish_refuses_and_keeps_the_slack_half() -> erris::Result<()> {
         (Some(PUBLIC), "text/plain", Some(cookies.clone()), good.clone(), 415, "not_json"),
         (Some(PUBLIC), json_type, Some(cookies.clone()), "{\"tok\":1}".to_owned(), 400, "bad_body"),
         (Some(PUBLIC), json_type, None, good.clone(), 409, "no_slack"),
-        (Some(PUBLIC), json_type, Some(format!("xsss_pending={id}")), good.clone(), 409, "no_slack"),
+        (Some(PUBLIC), json_type, Some(format!("sss_pending={id}")), good.clone(), 409, "no_slack"),
         (Some(PUBLIC), json_type, Some(cookies.clone()), json!({ "token": DEAD_TOKEN }).to_string(), 400, "bad_token"),
         (
             Some(PUBLIC),
@@ -458,8 +521,8 @@ async fn finish_refuses_and_keeps_the_slack_half() -> erris::Result<()> {
     // Only the dead and the flaky token reached OpenTodo: every other refusal comes before it is asked.
     be::eq!(requests(&rig.opentodo).len(), 2)?;
 
-    let cleared = vec!["sss_pending=; Path=/api/slack-sync; Max-Age=0; HttpOnly; SameSite=Lax; Secure".to_owned()];
-    let unknown = format!("sss_pending={}", "0".repeat(64));
+    let cleared = vec!["__Host-sss_pending=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure".to_owned()];
+    let unknown = format!("__Host-sss_pending={}", "0".repeat(64));
     let answer = rig.finish(Some(PUBLIC), json_type, Some(&unknown), &good).await?;
     be::eq!(answer.status(), reqwest::StatusCode::CONFLICT)?;
     be::eq!(header_values(answer.headers(), "set-cookie"), cleared.clone())?;
@@ -473,5 +536,109 @@ async fn finish_refuses_and_keeps_the_slack_half() -> erris::Result<()> {
     let answer: Value = answer.json().await?;
     be::eq!(body_error(&answer), Some("slack_expired"))?;
     be::empty!(rig.store.active_connections().await?)?;
+    Ok(())
+}
+
+/// The status answers from the store: no cookie is no Slack half; a live half names its Slack user as Slack shows
+/// them, or by id when Slack will not name them; an expired or unknown half is none and its cookie is cleared; a
+/// peek spends nothing. Mutations: the cookie alone trusted, the row taken by the status, the name lookup's failure
+/// failing the status, the stale cookie kept, the user id shown where Slack gave a name.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn the_status_names_the_slack_half_from_the_store() -> erris::Result<()> {
+    let rig = rig().await?;
+    let status = |answer: reqwest::Response| {
+        async move {
+            be::eq!(answer.status(), reqwest::StatusCode::OK)?;
+            assert_hardened(answer.headers())?;
+            let cookies = header_values(answer.headers(), "set-cookie");
+            let body: Value = answer.json().await?;
+            erris::Result::Ok((body, cookies))
+        }
+    };
+    let cleared = vec!["__Host-sss_pending=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure".to_owned()];
+
+    let (body, cookies) = status(rig.get(&format!("{BASE}/status"), Some("session=opentodo")).await?).await?;
+    be::eq!(body, json!({ "slack": false }))?;
+    be::empty!(cookies)?;
+
+    let named = rig
+        .store
+        .save_pending(&PendingSlack {
+            slack_user_id: "U1".to_owned(),
+            slack_team_id: "T1".to_owned(),
+            slack_token: SLACK_USER_TOKEN.to_owned(),
+        })
+        .await?;
+    let unnamed = rig
+        .store
+        .save_pending(&PendingSlack {
+            slack_user_id: "U2".to_owned(),
+            slack_team_id: "T1".to_owned(),
+            slack_token: "xoxp-2-without-users-read".to_owned(),
+        })
+        .await?;
+    for _ in 0..2 {
+        let (body, cookies) =
+            status(rig.get(&format!("{BASE}/status"), Some(&format!("__Host-sss_pending={named}"))).await?).await?;
+        be::eq!(body, json!({ "slack": true, "slack_user": "Анна С." }))?;
+        be::empty!(cookies)?;
+    }
+    let (body, cookies) =
+        status(rig.get(&format!("{BASE}/status"), Some(&format!("__Host-sss_pending={unnamed}"))).await?).await?;
+    be::eq!(body, json!({ "slack": true, "slack_user": "U2" }))?;
+    be::empty!(cookies)?;
+    be::eq!(rig.pending_rows().await?, 2)?;
+    let lookups: Vec<Option<String>> = requests(&rig.slack)
+        .iter()
+        .filter(|seen| seen.path.ends_with("/users.info"))
+        .map(|s| s.param("user"))
+        .collect();
+    be::eq!(lookups, vec![Some("U1".to_owned()), Some("U1".to_owned()), Some("U2".to_owned())])?;
+
+    sqlx::query("UPDATE pending_slack SET created_at = now() - interval '16 minutes' WHERE id = $1")
+        .bind(&named)
+        .execute(&rig.pool)
+        .await?;
+    for id in [named, "0".repeat(64)] {
+        let (body, cookies) =
+            status(rig.get(&format!("{BASE}/status"), Some(&format!("__Host-sss_pending={id}"))).await?).await?;
+        be::eq!(body, json!({ "slack": false }))?;
+        be::eq!(cookies, cleared.clone())?;
+    }
+    Ok(())
+}
+
+/// With an http `PUBLIC_URL` (a local run) the flow keeps the plain cookie names on the service's path and reads only
+/// those. Mutations: the `__Host-` names or `Path=/` used under http, the https name read under http.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_local_run_keeps_the_plain_cookies() -> erris::Result<()> {
+    let rig = rig_at("http://127.0.0.1:8080").await?;
+    let started = rig.get(&format!("{BASE}/slack/start"), None).await?;
+    let state = be::some!(cookie_value(&started, "sss_state"))?;
+    be::eq!(
+        header_values(started.headers(), "set-cookie"),
+        vec![format!("sss_state={state}; Path=/api/slack-sync; Max-Age=600; HttpOnly; SameSite=Lax")]
+    )?;
+    let callback = format!("{BASE}/slack/callback?code=full&state={state}");
+    let foreign = rig.get(&callback, Some(&format!("__Host-sss_state={state}"))).await?;
+    be::eq!(foreign.status(), reqwest::StatusCode::BAD_REQUEST)?;
+    let back = rig.get(&callback, Some(&format!("sss_state={state}"))).await?;
+    be::eq!(location(&back)?, format!("{BASE}/connect?slack=ok"))?;
+    let pending_id = be::some!(cookie_value(&back, "sss_pending"))?;
+    be::eq!(
+        header_values(back.headers(), "set-cookie"),
+        vec![
+            format!("sss_pending={pending_id}; Path=/api/slack-sync; Max-Age=900; HttpOnly; SameSite=Lax"),
+            "sss_state=; Path=/api/slack-sync; Max-Age=0; HttpOnly; SameSite=Lax".to_owned(),
+        ]
+    )?;
+    let status: Value =
+        rig.get(&format!("{BASE}/status"), Some(&format!("sss_pending={pending_id}"))).await?.json().await?;
+    be::eq!(status, json!({ "slack": true, "slack_user": "Анна С." }))?;
+    let status: Value =
+        rig.get(&format!("{BASE}/status"), Some(&format!("__Host-sss_pending={pending_id}"))).await?.json().await?;
+    be::eq!(status, json!({ "slack": false }))?;
     Ok(())
 }

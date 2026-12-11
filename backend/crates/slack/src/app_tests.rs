@@ -392,3 +392,58 @@ async fn a_dead_token_is_told_from_a_passing_failure() -> erris::Result<()> {
     }
     Ok(())
 }
+
+/// Slack's `ok: false` to the bot's calls reads as a refusal with its code, also under context a caller added; a 500,
+/// a 429 and a refused connection are failures that may pass. Mutations: `refused` matching any error, the code lost,
+/// a 429 or a 500 read as a refusal, context hiding the code, the typed answer no longer read by `dead_token`.
+#[tokio::test]
+async fn a_refusal_is_told_from_a_failure_that_may_pass() -> erris::Result<()> {
+    let (base, _) = stand_in(|seen| {
+        match (seen.path(), seen.body.get("channel").and_then(Value::as_str)) {
+            ("/api/chat.postMessage", Some("U404")) => refused("channel_not_found"),
+            ("/api/chat.postMessage", Some("U500")) => {
+                Answer { status: StatusCode::INTERNAL_SERVER_ERROR, retry_after: None, body: json!({}) }
+            }
+            ("/api/chat.postMessage", _) => {
+                Answer { status: StatusCode::TOO_MANY_REQUESTS, retry_after: Some("30"), body: json!({}) }
+            }
+            ("/api/users.lookupByEmail", _) => refused("token_revoked"),
+            _ => refused("unknown_method"),
+        }
+    })
+    .await?;
+    let app = new_app(&base, Some(BOT_TOKEN))?;
+    let channel = be::err!(app.send_invite("U404", "hi", "Connect", "https://x.example").await)?;
+    be::eq!(crate::refused(&channel), Some("channel_not_found".to_owned()))?;
+    be::contains!(channel.to_string(), "chat.postMessage answered channel_not_found")?;
+    let wrapped =
+        be::err!(app.send_invite("U404", "hi", "Connect", "https://x.example").await.wrap_report("inviting Ann"))?;
+    be::eq!(crate::refused(&wrapped), Some("channel_not_found".to_owned()))?;
+    let revoked = be::err!(app.user_by_email("a@x.io").await)?;
+    be::eq!(crate::refused(&revoked), Some("token_revoked".to_owned()))?;
+    be::sure!(dead_token(&revoked), "a typed refusal with token_revoked is no dead token: {revoked:?}")?;
+
+    let outage = be::err!(app.send_invite("U500", "hi", "Connect", "https://x.example").await)?;
+    let limited = be::err!(app.send_invite("U429", "hi", "Connect", "https://x.example").await)?;
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let unreachable_base = format!("http://{}/api", closed.local_addr()?);
+    drop(closed);
+    let unreachable = be::err!(new_app(&unreachable_base, Some(BOT_TOKEN))?.user_by_email("a@x.io").await)?;
+    for failed in [&outage, &limited, &unreachable] {
+        be::none!(crate::refused(failed), "{failed:?} read as Slack's refusal")?;
+    }
+    Ok(())
+}
+
+/// A lookup that cannot reach Slack fails without the request's address, which holds the email. Mutation: the
+/// reqwest error wrapped with its URL.
+#[tokio::test]
+async fn a_failed_lookup_does_not_name_the_email() -> erris::Result<()> {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let unreachable_base = format!("http://{}/api", closed.local_addr()?);
+    drop(closed);
+    let failed = be::err!(new_app(&unreachable_base, Some(BOT_TOKEN))?.user_by_email("private.person@x.io").await)?;
+    be::contains!(failed.to_string(), "users.lookupByEmail")?;
+    keeps_out(&failed, &["private.person", "x.io", BOT_TOKEN])?;
+    Ok(())
+}

@@ -2,40 +2,60 @@
 
 use crate::config::Zone;
 use crate::fleet::{Fleet, Settings};
-use crate::test_support::{Seen, fresh_store, requests, stand_in};
+use crate::test_support::{Log, Seen, fresh_store, requests, stand_in};
 use axum::http::StatusCode;
 use erris::be;
 use erris::prelude::*;
 use jiff::civil;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
-use store::NewConnection;
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use store::{NewConnection, Store};
 
 const REVOKED: &str = "xoxp-revoked-secret";
 const LIVE: &str = "xoxp-live-secret";
-const FLAKY: &str = "xoxp-flaky-secret";
+const CHANGING: &str = "xoxp-changing-secret";
+
+/// What Slack answers the `CHANGING` token, set by the test between rounds.
+const ANSWER_REVOKED: u8 = 0;
+const ANSWER_LISTING: u8 = 1;
+const ANSWER_OUTAGE: u8 = 2;
 
 fn bearer(seen: &Seen, token: &str) -> bool {
     seen.authorization.as_deref() == Some(format!("Bearer {token}").as_str())
 }
 
-/// Slack: `todos.list` refuses the revoked token as Slack does, fails with HTTP 500 for the flaky one and lists nothing
-/// for the live one.
-fn slack_script(seen: &Seen) -> (StatusCode, Value) {
-    if !seen.path.ends_with("/todos.list") {
-        return (StatusCode::NOT_FOUND, json!({ "ok": false, "error": "unknown_method" }));
+/// Slack: `todos.list` refuses the revoked token as Slack does and lists nothing for any other; the `CHANGING` token
+/// gets what `changing` says: refused as revoked, listed, or HTTP 500.
+fn slack_script(changing: Arc<AtomicU8>) -> impl Fn(&Seen) -> (StatusCode, Value) + Send + Sync + 'static {
+    move |seen: &Seen| {
+        if !seen.path.ends_with("/todos.list") {
+            return (StatusCode::NOT_FOUND, json!({ "ok": false, "error": "unknown_method" }));
+        }
+        let revoked = (StatusCode::OK, json!({ "ok": false, "error": "token_revoked" }));
+        let listing = (StatusCode::OK, json!({ "ok": true, "todos": [], "response_metadata": { "next_cursor": "" } }));
+        if bearer(seen, REVOKED) {
+            return revoked;
+        }
+        if bearer(seen, CHANGING) {
+            return match changing.load(Ordering::SeqCst) {
+                ANSWER_REVOKED => revoked,
+                ANSWER_LISTING => listing,
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false })),
+            };
+        }
+        listing
     }
-    if bearer(seen, REVOKED) {
-        return (StatusCode::OK, json!({ "ok": false, "error": "token_revoked" }));
-    }
-    if bearer(seen, FLAKY) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false }));
-    }
-    (StatusCode::OK, json!({ "ok": true, "todos": [], "response_metadata": { "next_cursor": "" } }))
 }
 
-/// OpenTodo: the project and the field exist, and there are no tasks.
+/// OpenTodo: a token of an account named `O_DEAD…` is refused with 401; for the others the project and the field
+/// exist, and there are no tasks.
 fn opentodo_script(seen: &Seen) -> (StatusCode, Value) {
+    if seen.authorization.as_deref().is_some_and(|value| value.contains("O_DEAD")) {
+        return (StatusCode::UNAUTHORIZED, json!({ "error": { "code": "unauthorized", "message": "bad token" } }));
+    }
     match seen.path.as_str() {
         "/api/v1/projects" => {
             (
@@ -67,43 +87,140 @@ fn connection(slack_user: &str, opentodo_user: &str, slack_token: &str) -> NewCo
     }
 }
 
-/// Of three connections, the first one's Slack token is revoked: the round disables it with the reason and still
-/// syncs the second; the third, whose Slack fails with HTTP 500, stays active; the next round passes the second
-/// and the third only. Mutations: a pass error stopping the round, the dead token only warned about, every failure
-/// read as a dead token, the wrong reason, a disabled connection passed again.
+/// A fresh store, a fleet against the stand-ins, the stand-ins' logs, what Slack answers the `CHANGING` token, and
+/// the fleet's readiness stamp.
+struct Rig {
+    store: Store,
+    pool: PgPool,
+    fleet: Fleet,
+    slack: Log,
+    opentodo: Log,
+    changing: Arc<AtomicU8>,
+    progress: Arc<AtomicI64>,
+}
+
+async fn rig() -> erris::Result<Rig> {
+    let (store, pool) = fresh_store().await?;
+    let changing = Arc::new(AtomicU8::new(ANSWER_REVOKED));
+    let (slack_base, slack) = stand_in(slack_script(Arc::clone(&changing))).await?;
+    let (opentodo_base, opentodo) = stand_in(opentodo_script).await?;
+    let progress = Arc::new(AtomicI64::new(0));
+    let fleet = Fleet::new(
+        Settings {
+            slack_api_url: format!("{slack_base}/api"),
+            opentodo_url: opentodo_base,
+            project: "Slack".to_owned(),
+            field: "Slack sync".to_owned(),
+            zone: Zone { tz: TimeZone::UTC, name: "UTC".to_owned(), default_time: civil::time(9, 0, 0, 0) },
+            dry_run: false,
+        },
+        Arc::clone(&progress),
+    );
+    Ok(Rig { store, pool, fleet, slack, opentodo, changing, progress })
+}
+
+impl Rig {
+    async fn rounds(&mut self, count: usize) {
+        for _ in 0..count {
+            self.fleet.round(&self.store).await;
+        }
+    }
+
+    async fn active(&self) -> erris::Result<Vec<i64>> {
+        Ok(self.store.active_connections().await?.into_iter().map(|c| c.id).collect())
+    }
+
+    async fn reason(&self, id: i64) -> erris::Result<Option<String>> {
+        let (reason,): (Option<String>,) = sqlx::query_as("SELECT disabled_reason FROM connection WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(reason)
+    }
+
+    fn listings(&self, token: &str) -> usize {
+        requests(&self.slack).iter().filter(|seen| bearer(seen, token)).count()
+    }
+}
+
+/// A revoked Slack token keeps its connection through two rounds and disables it with the reason in the third, after
+/// which it is not tried again; each round stamps the readiness time. Mutations: a single refusal disabling, the
+/// count never reaching the limit, the wrong reason, a disabled connection passed again, no readiness stamp.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
-async fn a_dead_slack_token_disables_its_connection_only() -> erris::Result<()> {
-    let (store, pool) = fresh_store().await?;
-    let (slack_base, slack) = stand_in(slack_script).await?;
-    let (opentodo_base, opentodo) = stand_in(opentodo_script).await?;
-    let first = store.upsert_connection(&connection("U1", "O1", REVOKED)).await?;
-    let second = store.upsert_connection(&connection("U2", "O2", LIVE)).await?;
-    let third = store.upsert_connection(&connection("U3", "O3", FLAKY)).await?;
-    let mut fleet = Fleet::new(Settings {
-        slack_api_url: format!("{slack_base}/api"),
-        opentodo_url: opentodo_base,
-        project: "Slack".to_owned(),
-        field: "Slack sync".to_owned(),
-        zone: Zone { tz: TimeZone::UTC, name: "UTC".to_owned(), default_time: civil::time(9, 0, 0, 0) },
-        dry_run: false,
-    });
+async fn a_dead_slack_token_disables_its_connection_in_the_third_round() -> erris::Result<()> {
+    let mut rig = rig().await?;
+    let only = rig.store.upsert_connection(&connection("U1", "O1", REVOKED)).await?;
+    rig.rounds(2).await;
+    be::sure!(rig.progress.load(Ordering::Relaxed) > 0, "a round stamped no readiness time")?;
+    be::eq!(rig.active().await?, vec![only.id])?;
+    be::eq!(rig.reason(only.id).await?, None)?;
+    rig.rounds(1).await;
+    be::empty!(rig.active().await?)?;
+    be::eq!(rig.reason(only.id).await?.as_deref(), Some("Slack token no longer works"))?;
+    be::eq!(rig.listings(REVOKED), 3)?;
+    rig.rounds(1).await;
+    be::eq!(rig.listings(REVOKED), 3)?;
+    Ok(())
+}
 
-    be::sure!(fleet.round(&store).await, "the first round did not complete")?;
-    let listings = |token: &str| requests(&slack).iter().filter(|seen| bearer(seen, token)).count();
-    be::eq!(listings(REVOKED), 1)?;
-    be::eq!(listings(LIVE), 1)?;
-    let tasks_listed = requests(&opentodo).iter().filter(|seen| seen.path == "/api/v1/tasks").count();
-    be::eq!(tasks_listed, 1)?;
-    let active: Vec<i64> = store.active_connections().await?.into_iter().map(|c| c.id).collect();
-    be::eq!(active, vec![second.id, third.id])?;
-    let (reason,): (Option<String>,) =
-        sqlx::query_as("SELECT disabled_reason FROM connection WHERE id = $1").bind(first.id).fetch_one(&pool).await?;
-    be::eq!(reason.as_deref(), Some("Slack token no longer works"))?;
+/// A listing, and a failure that may pass, between refusals start the count over: two refusals, a success, two
+/// refusals, an HTTP 500, two refusals leave the connection active; the next refusal, the third in a row, disables
+/// it. Mutations: the count kept across a success or a passing failure, the count reset by a refusal.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn any_other_outcome_starts_the_count_over() -> erris::Result<()> {
+    let mut rig = rig().await?;
+    let only = rig.store.upsert_connection(&connection("U1", "O1", CHANGING)).await?;
+    for answer in [ANSWER_REVOKED, ANSWER_REVOKED, ANSWER_LISTING, ANSWER_REVOKED, ANSWER_REVOKED, ANSWER_OUTAGE] {
+        rig.changing.store(answer, Ordering::SeqCst);
+        rig.rounds(1).await;
+    }
+    rig.changing.store(ANSWER_REVOKED, Ordering::SeqCst);
+    rig.rounds(2).await;
+    be::eq!(rig.active().await?, vec![only.id])?;
+    rig.rounds(1).await;
+    be::empty!(rig.active().await?)?;
+    be::eq!(rig.listings(CHANGING), 9)?;
+    Ok(())
+}
 
-    be::sure!(fleet.round(&store).await, "the second round did not complete")?;
-    be::eq!(listings(REVOKED), 1)?;
-    be::eq!(listings(LIVE), 2)?;
-    be::eq!(listings(FLAKY), 2)?;
+/// Every connection refused by OpenTodo with 401, round after round, is an outage: after five rounds both are still
+/// active and still tried. Mutations: the outage rule dropped, the count advanced in an outage round, the rule asking
+/// fewer than every connection.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn everyone_refused_at_once_is_an_outage() -> erris::Result<()> {
+    let mut rig = rig().await?;
+    let first = rig.store.upsert_connection(&connection("U1", "O_DEAD1", LIVE)).await?;
+    let second = rig.store.upsert_connection(&connection("U2", "O_DEAD2", REVOKED)).await?;
+    rig.rounds(5).await;
+    be::eq!(rig.active().await?, vec![first.id, second.id])?;
+    let projects_asked = requests(&rig.opentodo).iter().filter(|seen| seen.path == "/api/v1/projects").count();
+    be::eq!(projects_asked, 10)?;
+    Ok(())
+}
+
+/// Of two connections, only the one OpenTodo refuses is disabled, in its third round, with OpenTodo's reason; the
+/// other syncs in every round, before and after. Mutations: one dead connection read as an outage, the live one
+/// counted or disabled, the OpenTodo verdict not counted, the wrong reason.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn only_the_dead_connection_is_disabled() -> erris::Result<()> {
+    let mut rig = rig().await?;
+    let dead = rig.store.upsert_connection(&connection("U1", "O_DEAD1", REVOKED)).await?;
+    let live = rig.store.upsert_connection(&connection("U2", "O2", LIVE)).await?;
+    rig.rounds(2).await;
+    be::eq!(rig.active().await?, vec![dead.id, live.id])?;
+    rig.rounds(1).await;
+    be::eq!(rig.active().await?, vec![live.id])?;
+    be::eq!(rig.reason(dead.id).await?.as_deref(), Some("OpenTodo token no longer works"))?;
+    rig.rounds(1).await;
+    be::eq!(rig.listings(LIVE), 4)?;
+    let dead_asked = requests(&rig.opentodo)
+        .iter()
+        .filter(|seen| seen.authorization.as_deref().is_some_and(|value| value.contains("O_DEAD1")))
+        .count();
+    be::eq!(dead_asked, 3)?;
     Ok(())
 }

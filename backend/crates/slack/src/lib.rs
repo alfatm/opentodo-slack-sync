@@ -18,5 +18,5 @@ mod client;
 #[cfg(test)]
 mod client_tests;
 
-pub use app::{App, OAuthGrant};
+pub use app::{App, OAuthGrant, refused};
 pub use client::{Client, dead_token};

@@ -250,26 +250,74 @@ async fn the_tables_hold_no_plaintext_token() -> erris::Result<()> {
     Ok(())
 }
 
-/// A sealed token copied into another row does not open there: listing fails, naming the table and the row, and
-/// shows no token. Mutations: the associated data not bound to the row's owner, the error formatted with the
-/// token or without the row id.
+/// A sealed token copied into another row does not open there, nor does one altered in place: each such row is left
+/// out of the active connections, the others are still listed, and the broken rows stay in the table. Mutations: the
+/// associated data not bound to the row's owner, one broken row failing the whole listing, a broken row deleted.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
-async fn a_token_moved_to_another_row_does_not_open() -> erris::Result<()> {
+async fn a_connection_whose_token_does_not_open_is_left_out() -> erris::Result<()> {
     let store = fresh_store().await?;
-    store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    let victim = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    let kept = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    store.upsert_connection(&new_connection("U3", "O3", "c")).await?;
     sqlx::query(
         "UPDATE connection SET slack_token = (SELECT slack_token FROM connection WHERE slack_user_id = 'U1') \
          WHERE slack_user_id = 'U2'",
     )
     .execute(&store.pool)
     .await?;
-    let failed = be::err!(store.active_connections().await)?;
-    let names_the_row = format!("connection {}: slack_token", victim.id);
-    for text in [failed.to_string(), format!("{failed:?}")] {
-        be::contains!(text, names_the_row.as_str())?;
-        be::sure!(!text.contains(SLACK_TOKEN), "the error shows a token: {text}")?;
+    sqlx::query("UPDATE connection SET opentodo_token = '\\x00'::bytea || opentodo_token WHERE slack_user_id = 'U3'")
+        .execute(&store.pool)
+        .await?;
+    be::eq!(active_ids(&store).await?, vec![(kept.id, "U1".to_owned(), "O1".to_owned())])?;
+    be::eq!(count(&store, "SELECT count(*) FROM connection").await?, 3)?;
+    Ok(())
+}
+
+/// A pending sign-in whose token does not open is an error naming the table, neither its id, which alone completes
+/// the sign-in, nor a token; peeking fails alike. Mutations: the id formatted into the error, the token shown.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_pending_token_that_does_not_open_does_not_name_the_id() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let id = store.save_pending(&pending("U1")).await?;
+    sqlx::query("UPDATE pending_slack SET slack_token = '\\x00'::bytea || slack_token").execute(&store.pool).await?;
+    let peeked = be::err!(store.peek_pending(&id).await)?;
+    let taken = be::err!(store.take_pending(&id).await)?;
+    for failed in [&peeked, &taken] {
+        for text in [failed.to_string(), format!("{failed:?}"), format!("{failed:#?}")] {
+            be::contains!(text, "pending_slack")?;
+            be::sure!(!text.contains(id.as_str()), "the error names the pending id: {text}")?;
+            be::sure!(!text.contains(SLACK_TOKEN), "the error shows a token: {text}")?;
+        }
     }
+    Ok(())
+}
+
+/// Peeking reads a pending sign-in without spending it: twice, then a take still succeeds; an unknown, malformed or
+/// expired id peeks as `None`. Mutations: peek deleting the row, the expiry not checked, the token not opened.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_pending_sign_in_can_be_peeked_without_taking_it() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let id = store.save_pending(&pending("U1")).await?;
+    for _ in 0..2 {
+        let peeked = be::some!(store.peek_pending(&id).await?)?;
+        be::eq!(peeked.slack_user_id, "U1")?;
+        be::eq!(peeked.slack_team_id, "T1")?;
+        be::eq!(peeked.slack_token, SLACK_TOKEN)?;
+    }
+    let taken = be::some!(store.take_pending(&id).await?)?;
+    be::eq!(taken.slack_user_id, "U1")?;
+    be::none!(store.peek_pending(&id).await?)?;
+    be::none!(store.peek_pending(&"0".repeat(64)).await?)?;
+    be::none!(store.peek_pending("x'; DROP TABLE pending_slack; --").await?)?;
+
+    let expired = store.save_pending(&pending("U2")).await?;
+    sqlx::query("UPDATE pending_slack SET created_at = now() - interval '16 minutes' WHERE id = $1")
+        .bind(&expired)
+        .execute(&store.pool)
+        .await?;
+    be::none!(store.peek_pending(&expired).await?)?;
     Ok(())
 }

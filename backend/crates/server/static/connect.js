@@ -1,6 +1,9 @@
 // The connect page: the person allows Slack, then this script asks OpenTodo, with the person's own session, for an
-// API token and hands it to the sync service. The token's secret lives only in a local variable of finish(): it is
-// never written to the page, to storage or to the log.
+// API token and hands it to the sync service. The token's secret lives only in a local variable of
+// finishConnection: it is never written to the page, to storage or to the log.
+//
+// finishConnection is passed only to button() as a click handler and called nowhere else, so nothing connects
+// without the person's click; web_tests checks this on the text of this file.
 'use strict';
 
 const BASE = '/api/slack-sync';
@@ -73,7 +76,23 @@ async function serviceCode(response) {
   return 'HTTP ' + response.status;
 }
 
-async function finish() {
+// Deletes a token this page minted and could not hand over, so no unused token is left in the person's account.
+// Best effort: a failure here changes nothing the person can act on.
+async function revokeToken(tokenId) {
+  try {
+    await fetch('/api/v1/tokens/' + encodeURIComponent(tokenId), {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+  } catch (_) {
+    // the token stays; the person can delete it in OpenTodo
+  }
+}
+
+// Step 4: mint an OpenTodo token and hand it to the service. Runs only from a click on a button: nothing calls it
+// when the page loads, so a page opened by someone else's link connects nothing.
+async function finishConnection() {
   show(paragraph('Подключаем…'));
   let created;
   try {
@@ -93,20 +112,25 @@ async function finish() {
       show(
         paragraph('OpenTodo просит подтвердить вход'),
         link('/api/v1/auth/oidc/start', 'Подтвердить вход', true),
-        button('Повторить', finish),
+        button('Повторить', finishConnection),
       );
       return;
     }
     show(paragraph('Не удалось создать токен OpenTodo: ' + code));
     return;
   }
-  let secret;
+  let minted;
   try {
-    secret = (await created.json()).secret;
+    minted = await created.json();
   } catch (_) {
-    secret = undefined;
+    minted = undefined;
   }
+  const tokenId = minted && minted.token && typeof minted.token.id === 'string' ? minted.token.id : undefined;
+  const secret = minted ? minted.secret : undefined;
   if (typeof secret !== 'string' || secret === '') {
+    if (tokenId !== undefined) {
+      await revokeToken(tokenId);
+    }
     show(paragraph('Не удалось создать токен OpenTodo: no_secret'));
     return;
   }
@@ -119,6 +143,9 @@ async function finish() {
       body: JSON.stringify({ token: secret }),
     });
   } catch (_) {
+    if (tokenId !== undefined) {
+      await revokeToken(tokenId);
+    }
     show(paragraph('Не удалось сохранить подключение: network'));
     return;
   }
@@ -127,6 +154,9 @@ async function finish() {
     return;
   }
   const code = await serviceCode(saved);
+  if (tokenId !== undefined) {
+    await revokeToken(tokenId);
+  }
   if (code === 'no_slack' || code === 'slack_expired') {
     show(paragraph('Вход в Slack устарел'), slackButton());
     return;
@@ -156,8 +186,10 @@ async function main() {
     show(paragraph('OpenTodo недоступен, попробуйте позже'));
     return;
   }
-  document.getElementById('greeting').textContent = 'Здравствуйте, ' + (user.name || user.email || '') + '!';
+  const who = user.name || user.email || '';
+  document.getElementById('greeting').textContent = 'Здравствуйте, ' + who + '!';
 
+  // `slack=ok` after Slack's redirect asks for nothing by itself: the status below decides what the page offers.
   const outcome = new URLSearchParams(location.search).get('slack');
   if (outcome !== null && Object.hasOwn(SLACK_OUTCOMES, outcome)) {
     show(paragraph(SLACK_OUTCOMES[outcome]), slackButton());
@@ -179,11 +211,11 @@ async function main() {
     show(slackButton());
     return;
   }
-  if (outcome === 'ok') {
-    finish();
-    return;
-  }
-  show(button('Завершить подключение', finish));
+  const slackUser = typeof status.slack_user === 'string' ? status.slack_user : '';
+  show(
+    paragraph('Slack: ' + slackUser + ' → OpenTodo: ' + who),
+    button('Завершить подключение', finishConnection),
+  );
 }
 
 main();

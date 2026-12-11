@@ -5,12 +5,24 @@
 //! every request here carries the person's OpenTodo cookies: only this service's two cookies are ever read, and no
 //! `Cookie` header, token, code, state or pending id reaches a log line.
 //!
+//! Nothing finishes a connection on its own: the page shows which Slack account is about to be joined to which
+//! OpenTodo account, and only the person's click mints the OpenTodo token and finishes.
+//!
+//! | `PUBLIC_URL` | Cookies | Attributes |
+//! |---|---|---|
+//! | `https://…` | `__Host-sss_state`, `__Host-sss_pending` | `Path=/`, `Secure`, no `Domain` |
+//! | `http://…` (local runs) | `sss_state`, `sss_pending` | `Path=/api/slack-sync` |
+//!
+//! The `__Host-` prefix makes the browser refuse the cookie unless it was set over https for this very host with
+//! `Path=/`, so a sibling subdomain cannot plant a sign-in of its own; the price is that the cookies travel with every
+//! request to OpenTodo's host.
+//!
 //! | Route | Answer |
 //! |---|---|
 //! | `GET /healthz` | 200 while the process runs |
-//! | `GET /readyz` | 200 while the sync loop completed a round within three periods and a minute, else 503 |
+//! | `GET /readyz` | 200 while the sync loop finished a pass or a round within three periods and a minute, else 503 |
 //! | `GET {BASE}/connect`, `connect.js`, `connect.css` | the page, its script and its style |
-//! | `GET {BASE}/status` | `{"slack": bool}`: whether the browser holds a Slack sign-in waiting for its OpenTodo half |
+//! | `GET {BASE}/status` | `{"slack": true, "slack_user": name}` for a live Slack half, else `{"slack": false}` |
 //! | `GET {BASE}/slack/start` | a redirect to Slack's authorization, with a fresh state in a cookie |
 //! | `GET {BASE}/slack/callback` | keeps the Slack half, then a redirect back to the page |
 //! | `POST {BASE}/finish` | `{"token": …}`: joins the OpenTodo token to the Slack half into a connection |
@@ -44,9 +56,11 @@ use store::{NewConnection, PendingSlack, Store};
 /// all live under it.
 pub const BASE: &str = "/api/slack-sync";
 
-/// The cookie that ties Slack's redirect back to the browser that started the sign-in.
+/// The cookie that ties Slack's redirect back to the browser that started the sign-in, under https and under http.
+const SECURE_STATE_COOKIE: &str = "__Host-sss_state";
 const STATE_COOKIE: &str = "sss_state";
-/// The cookie that holds the id of the Slack half until the OpenTodo half arrives.
+/// The cookie that holds the id of the Slack half until the OpenTodo half arrives, under https and under http.
+const SECURE_PENDING_COOKIE: &str = "__Host-sss_pending";
 const PENDING_COOKIE: &str = "sss_pending";
 /// Seconds a browser keeps each cookie: a sign-in at Slack takes minutes, the store keeps the Slack half for 15.
 const STATE_MAX_AGE: u32 = 600;
@@ -90,6 +104,16 @@ impl Public {
         }
         Ok(Self { origin: origin.to_owned(), secure: origin.starts_with("https://") })
     }
+
+    /// The name of the sign-in's state cookie; only this name is read.
+    pub fn state_cookie(&self) -> &'static str {
+        if self.secure { SECURE_STATE_COOKIE } else { STATE_COOKIE }
+    }
+
+    /// The name of the pending Slack half's cookie; only this name is read.
+    pub fn pending_cookie(&self) -> &'static str {
+        if self.secure { SECURE_PENDING_COOKIE } else { PENDING_COOKIE }
+    }
 }
 
 /// What the connect flow needs. Cheap to clone.
@@ -104,11 +128,19 @@ struct Inner {
     public: Public,
     /// The address this service reaches OpenTodo at, to ask whose a token is.
     opentodo_url: String,
+    /// Slack's Web API, to name the person a pending sign-in belongs to.
+    slack_api_url: String,
 }
 
 impl Web {
-    pub fn new(store: Store, app: Arc<slack::App>, public: Public, opentodo_url: String) -> Self {
-        Self { inner: Arc::new(Inner { store, app, public, opentodo_url }) }
+    pub fn new(
+        store: Store,
+        app: Arc<slack::App>,
+        public: Public,
+        opentodo_url: String,
+        slack_api_url: String,
+    ) -> Self {
+        Self { inner: Arc::new(Inner { store, app, public, opentodo_url, slack_api_url }) }
     }
 
     /// Where Slack sends the browser back; the exchange must name the same address.
@@ -117,7 +149,8 @@ impl Web {
     }
 }
 
-/// What `/readyz` reads: Unix seconds of the last completed sync round (`0` before the first), and how old it may be.
+/// What `/readyz` reads: Unix seconds of the last finished sync pass or round (`0` before the first), and how old it
+/// may be.
 #[derive(Clone)]
 pub struct Health {
     pub last_round: Arc<AtomicI64>,
@@ -164,7 +197,7 @@ async fn secure_headers(mut response: Response) -> Response {
     response
 }
 
-/// 200 while sync rounds keep completing; 503 before the first one and once none has for three periods and a minute.
+/// 200 while sync passes keep finishing; 503 before the first one and once none has for three periods and a minute.
 async fn ready(State(health): State<Health>) -> StatusCode {
     let age = Timestamp::now().as_second().saturating_sub(health.last_round.load(Ordering::Relaxed));
     if age <= health.stale_after { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
@@ -185,11 +218,46 @@ async fn style() -> Response {
 #[derive(Serialize)]
 struct Status {
     slack: bool,
+    /// Whom the Slack half belongs to: the name Slack shows, else the Slack user id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slack_user: Option<String>,
 }
 
-/// Whether the browser holds a Slack half; the store is not asked, so an expired half shows only at finish.
-async fn status(headers: HeaderMap) -> Json<Status> {
-    Json(Status { slack: cookie(&headers, PENDING_COOKIE).is_some_and(|value| !value.is_empty()) })
+/// Whether the browser holds a live Slack half, and whose, so the person sees which Slack account they are about
+/// to connect before they confirm. An unknown or expired half clears its cookie.
+async fn status(State(web): State<Web>, headers: HeaderMap) -> Response {
+    let public = &web.inner.public;
+    let Some(pending_id) = cookie(&headers, public.pending_cookie()).filter(|value| !value.is_empty()) else {
+        return Json(Status { slack: false, slack_user: None }).into_response();
+    };
+    let peeked = web.inner.store.peek_pending(pending_id).await;
+    let pending = match peeked {
+        Ok(Some(pending)) => pending,
+        Ok(None) => {
+            let cleared = [(SET_COOKIE, clear_cookie(public.pending_cookie(), public.secure))];
+            return (cleared, Json(Status { slack: false, slack_user: None })).into_response();
+        }
+        Err(report) => {
+            tracing::warn!(error = ?report, "reading a Slack sign-in failed");
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    let named = slack_name(&web.inner.slack_api_url, &pending).await;
+    let name = match named {
+        Ok(Some(name)) => name,
+        Ok(None) => pending.slack_user_id,
+        Err(report) => {
+            tracing::debug!(slack_user = %pending.slack_user_id, error = ?report, "a Slack sign-in could not be named");
+            pending.slack_user_id
+        }
+    };
+    Json(Status { slack: true, slack_user: Some(name) }).into_response()
+}
+
+/// The name Slack shows for the person of a pending sign-in, asked with their own token; `None` when Slack knows
+/// no such user.
+async fn slack_name(slack_api_url: &str, pending: &PendingSlack) -> erris::Result<Option<String>> {
+    slack::Client::new(slack_api_url, &pending.slack_token)?.user_name(&pending.slack_user_id).await
 }
 
 async fn start(State(web): State<Web>) -> Response {
@@ -202,7 +270,8 @@ async fn start(State(web): State<Web>) -> Response {
         }
     };
     let location = web.inner.app.authorize_url(&web.redirect_uri(), &state);
-    found(location, vec![set_cookie(STATE_COOKIE, &state, STATE_MAX_AGE, web.inner.public.secure)])
+    let public = &web.inner.public;
+    found(location, vec![set_cookie(public.state_cookie(), &state, STATE_MAX_AGE, public.secure)])
 }
 
 #[derive(Deserialize)]
@@ -217,7 +286,8 @@ async fn callback(State(web): State<Web>, headers: HeaderMap, Query(query): Quer
         return back_to_page("denied", Vec::new());
     }
     // Before anything else: a redirect this browser did not start is someone else's sign-in being planted here.
-    if !states_match(cookie(&headers, STATE_COOKIE), query.state.as_deref()) {
+    let public = &web.inner.public;
+    if !states_match(cookie(&headers, public.state_cookie()), query.state.as_deref()) {
         return (StatusCode::BAD_REQUEST, "This Slack sign-in did not start in this browser, or it has expired.")
             .into_response();
     }
@@ -244,10 +314,12 @@ async fn callback(State(web): State<Web>, headers: HeaderMap, Query(query): Quer
     match saved {
         Ok(id) => {
             tracing::info!(slack_user = %pending.slack_user_id, "the Slack half of a connection waits for OpenTodo");
-            let secure = web.inner.public.secure;
             back_to_page(
                 "ok",
-                vec![set_cookie(PENDING_COOKIE, &id, PENDING_MAX_AGE, secure), clear_cookie(STATE_COOKIE, secure)],
+                vec![
+                    set_cookie(public.pending_cookie(), &id, PENDING_MAX_AGE, public.secure),
+                    clear_cookie(public.state_cookie(), public.secure),
+                ],
             )
         }
         Err(report) => {
@@ -285,10 +357,10 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
     let Some(Json(FinishBody { token })) = Json::<FinishBody>::from_bytes(&body).ok() else {
         return refuse(StatusCode::BAD_REQUEST, "bad_body");
     };
-    let Some(pending_id) = cookie(&headers, PENDING_COOKIE).filter(|value| !value.is_empty()) else {
+    let public = &web.inner.public;
+    let Some(pending_id) = cookie(&headers, public.pending_cookie()).filter(|value| !value.is_empty()) else {
         return refuse(StatusCode::CONFLICT, "no_slack");
     };
-    let secure = web.inner.public.secure;
     // Asked before the Slack half is taken: a wrong token must not spend it.
     let asked = whose_token(&web.inner.opentodo_url, &token).await;
     let account = match asked {
@@ -305,7 +377,7 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
     let taken = web.inner.store.take_pending(pending_id).await;
     let pending = match taken {
         Ok(Some(pending)) => pending,
-        Ok(None) => return refuse_clearing(StatusCode::CONFLICT, "slack_expired", secure),
+        Ok(None) => return refuse_clearing(StatusCode::CONFLICT, "slack_expired", public),
         Err(report) => {
             tracing::warn!(opentodo_user = %account.id, error = ?report, "taking a Slack sign-in failed");
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal");
@@ -327,8 +399,8 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
                 "connected",
             );
             let name = if account.name.trim().is_empty() { account.email } else { account.name };
-            (StatusCode::OK, [(SET_COOKIE, clear_cookie(PENDING_COOKIE, secure))], Json(Finished { ok: true, name }))
-                .into_response()
+            let cleared = [(SET_COOKIE, clear_cookie(public.pending_cookie(), public.secure))];
+            (StatusCode::OK, cleared, Json(Finished { ok: true, name })).into_response()
         }
         Err(report) => {
             tracing::warn!(
@@ -338,7 +410,7 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
                 "keeping a connection failed",
             );
             // The Slack half is spent: the person starts again from Slack.
-            refuse_clearing(StatusCode::INTERNAL_SERVER_ERROR, "internal", secure)
+            refuse_clearing(StatusCode::INTERNAL_SERVER_ERROR, "internal", public)
         }
     }
 }
@@ -363,8 +435,9 @@ fn refuse(status: StatusCode, error: &'static str) -> Response {
 }
 
 /// [`refuse`], and the browser forgets the Slack half, which is gone or unusable.
-fn refuse_clearing(status: StatusCode, error: &'static str, secure: bool) -> Response {
-    (status, [(SET_COOKIE, clear_cookie(PENDING_COOKIE, secure))], Json(Refusal { error })).into_response()
+fn refuse_clearing(status: StatusCode, error: &'static str, public: &Public) -> Response {
+    let cleared = [(SET_COOKIE, clear_cookie(public.pending_cookie(), public.secure))];
+    (status, cleared, Json(Refusal { error })).into_response()
 }
 
 /// 32 random bytes in lowercase hex.
@@ -384,11 +457,15 @@ pub fn cookie<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
     )
 }
 
-/// A cookie of this service: scoped to its routes, out of the page script's reach, and sent along when Slack
-/// redirects the browser back (`Lax`), never with a request another site makes in the background.
+/// A cookie of this service: out of the page script's reach, and sent along when Slack redirects the browser back
+/// (`Lax`), never with a request another site makes in the background. Under https it is a `__Host-` cookie, whose
+/// prefix demands `Path=/` and `Secure`; under http it is scoped to this service's routes.
 pub fn set_cookie(name: &str, value: &str, max_age: u32, secure: bool) -> String {
-    let secure = if secure { "; Secure" } else { "" };
-    format!("{name}={value}; Path={BASE}; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
+    if secure {
+        format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax; Secure")
+    } else {
+        format!("{name}={value}; Path={BASE}; Max-Age={max_age}; HttpOnly; SameSite=Lax")
+    }
 }
 
 /// The same cookie, expired at once.

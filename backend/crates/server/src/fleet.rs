@@ -1,8 +1,13 @@
 //! The sync loop: every round, one pass for each active connection, one after another.
 //!
-//! - One person's failure never stops the others: a failed pass is a warning, and the next connection runs.
-//! - A token that will never work again (revoked, expired, its account gone) disables its connection with the reason,
-//!   so it is not retried every round; the person connects again to resume.
+//! - One person's failure never stops the others: a failed pass is a warning, and the next connection runs. A pass
+//!   that takes longer than 3 minutes is given up the same way.
+//! - A token that will never work again (revoked, expired, its account gone) disables its connection with the reason
+//!   once three rounds in a row ended its pass so, and it is no longer retried; the person connects again to resume.
+//!   Any other outcome of a pass starts the count over. The counts live in memory: a restart starts them over too.
+//! - A round in which every connection tried, at least two, had its token refused is an outage of Slack or
+//!   OpenTodo, not everyone revoking at once: nobody's count moves, and one warning says so.
+//! - The readiness time is stamped after each pass, so a long round of many people does not read as a stalled loop.
 //! - Each connection keeps its own clients and name cache across rounds, rebuilt when either token changes.
 
 use crate::config::Zone;
@@ -21,6 +26,11 @@ use tokio::time::MissedTickBehavior;
 /// The reasons a connection is disabled with; the person reads them nowhere but ops do, in the database.
 const SLACK_DEAD: &str = "Slack token no longer works";
 const OPENTODO_DEAD: &str = "OpenTodo token no longer works";
+/// Rounds in a row a connection's token must be refused before the connection is disabled: one bad answer of a
+/// server is no revoked token.
+const STRIKES_TO_DISABLE: u32 = 3;
+/// The longest one pass may take; a hung server must not stall everyone after it.
+const PASS_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// What every connection's pass shares.
 pub struct Settings {
@@ -36,6 +46,10 @@ pub struct Settings {
 pub struct Fleet {
     settings: Settings,
     held: BTreeMap<i64, Held>,
+    /// Rounds in a row each connection's token was refused; a connection with none is absent.
+    strikes: BTreeMap<i64, u32>,
+    /// Unix seconds of the last finished pass or round, which `/readyz` reads.
+    progress: Arc<AtomicI64>,
 }
 
 /// A connection's clients and the tokens they were built with. No `Debug`: it holds both tokens.
@@ -45,40 +59,78 @@ struct Held {
     sides: Sides,
 }
 
+/// How a pass ended, as far as disabling goes.
+enum Verdict {
+    /// Done, failed for a reason that may pass, timed out, or its clients could not start.
+    Other,
+    /// Slack or OpenTodo refused the token as dead, with the reason a disable keeps.
+    Dead { reason: &'static str, report: erris::Report },
+}
+
 impl Fleet {
-    pub fn new(settings: Settings) -> Self {
-        Self { settings, held: BTreeMap::new() }
+    /// `progress` gets the Unix seconds of each finished pass and round.
+    pub fn new(settings: Settings, progress: Arc<AtomicI64>) -> Self {
+        Self { settings, held: BTreeMap::new(), strikes: BTreeMap::new(), progress }
     }
 
-    /// One round: a pass for each active connection, oldest first. Answers whether the round ran, which a round
-    /// with no connection does too; `false` only when the connections could not be listed.
-    pub async fn round(&mut self, store: &Store) -> bool {
+    /// One round: a pass for each active connection, oldest first, then the dead-token verdicts are counted. When the
+    /// connections cannot be listed, the round is a warning and stamps nothing.
+    pub async fn round(&mut self, store: &Store) {
         let listed = store.active_connections().await;
         let connections = match listed {
             Ok(connections) => connections,
             Err(report) => {
                 tracing::warn!(error = ?report, "listing the connections failed; trying again next round");
-                return false;
+                return;
             }
         };
         self.held.retain(|id, _| connections.iter().any(|connection| connection.id == *id));
+        self.strikes.retain(|id, _| connections.iter().any(|connection| connection.id == *id));
+        let mut dead = Vec::new();
         for connection in &connections {
-            self.pass_one(store, connection).await;
+            let verdict = self.pass_one(connection).await;
+            self.stamp();
+            match verdict {
+                Verdict::Other => {
+                    self.strikes.remove(&connection.id);
+                }
+                Verdict::Dead { reason, report } => dead.push((connection, reason, report)),
+            }
         }
-        true
+        if dead.len() >= 2 && dead.len() == connections.len() {
+            let first = dead.first().map(|(_, _, report)| report);
+            tracing::warn!(
+                connections = dead.len(),
+                first_error = ?first,
+                "every connection's token was refused this round: an outage, nobody is closer to being disabled",
+            );
+        } else {
+            for (connection, reason, report) in dead {
+                self.strike(store, connection, reason, &report).await;
+            }
+        }
+        self.stamp();
     }
 
-    async fn pass_one(&mut self, store: &Store, connection: &Connection) {
+    fn stamp(&self) {
+        self.progress.store(Timestamp::now().as_second(), Ordering::Relaxed);
+    }
+
+    async fn pass_one(&mut self, connection: &Connection) -> Verdict {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let built = self.sides_for(connection);
         let sides = match built {
             Ok(sides) => sides,
             Err(report) => {
                 tracing::warn!(%slack_user, %opentodo_user, error = ?report, "the clients could not start");
-                return;
+                return Verdict::Other;
             }
         };
-        let passed = sides.pass().await;
+        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass()).await;
+        let Some(passed) = timed.ok() else {
+            tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "pass given up, too slow");
+            return Verdict::Other;
+        };
         let report = match passed {
             Ok(outcome) => {
                 if outcome == (Outcome { skipped: outcome.skipped, ..Outcome::default() }) {
@@ -86,22 +138,42 @@ impl Fleet {
                 } else {
                     tracing::info!(%slack_user, %opentodo_user, ?outcome, "pass done");
                 }
-                return;
+                return Verdict::Other;
             }
             Err(report) => report,
         };
-        let reason = if slack::dead_token(&report) {
-            SLACK_DEAD
-        } else if opentodo::dead_token(&report) {
-            OPENTODO_DEAD
-        } else {
-            tracing::warn!(%slack_user, %opentodo_user, error = ?report, "pass failed, nothing was sent");
+        if slack::dead_token(&report) {
+            return Verdict::Dead { reason: SLACK_DEAD, report };
+        }
+        if opentodo::dead_token(&report) {
+            return Verdict::Dead { reason: OPENTODO_DEAD, report };
+        }
+        tracing::warn!(%slack_user, %opentodo_user, error = ?report, "pass failed, nothing was sent");
+        Verdict::Other
+    }
+
+    /// Counts one more round of a refused token, and disables the connection at the third in a row.
+    async fn strike(&mut self, store: &Store, connection: &Connection, reason: &str, report: &erris::Report) {
+        let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+        let count = self.strikes.entry(connection.id).or_default();
+        *count = count.saturating_add(1);
+        let strikes = *count;
+        if strikes < STRIKES_TO_DISABLE {
+            tracing::warn!(
+                %slack_user,
+                %opentodo_user,
+                reason,
+                strikes,
+                error = ?report,
+                "the token was refused; the connection is disabled once three rounds in a row say so",
+            );
             return;
-        };
+        }
         let disabled = store.disable(connection.id, reason).await;
         match disabled {
             Ok(()) => {
                 self.held.remove(&connection.id);
+                self.strikes.remove(&connection.id);
                 tracing::warn!(%slack_user, %opentodo_user, reason, error = ?report, "connection disabled");
             }
             Err(failure) => {
@@ -148,25 +220,14 @@ fn build(settings: &Settings, connection: &Connection) -> erris::Result<Held> {
 }
 
 /// Rounds every `period` until `stop` turns; a round longer than the period is followed by a full period, never by
-/// a burst of late ticks. `last_round` gets the Unix seconds of each completed round.
-pub async fn run(
-    mut fleet: Fleet,
-    store: Store,
-    period: Duration,
-    last_round: Arc<AtomicI64>,
-    mut stop: watch::Receiver<bool>,
-) {
+/// a burst of late ticks.
+pub async fn run(mut fleet: Fleet, store: Store, period: Duration, mut stop: watch::Receiver<bool>) {
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut running = true;
     while running {
         tokio::select! {
-            _ = ticker.tick() => {
-                let completed = fleet.round(&store).await;
-                if completed {
-                    last_round.store(Timestamp::now().as_second(), Ordering::Relaxed);
-                }
-            },
+            _ = ticker.tick() => fleet.round(&store).await,
             _ = stop.changed() => running = false,
         }
     }

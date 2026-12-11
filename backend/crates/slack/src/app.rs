@@ -5,7 +5,6 @@ use crate::client::{CALL_TIMEOUT, JSON_UTF8, RateLimited, read_answer};
 use erris::prelude::*;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 
 /// The user scopes the app asks a person for: their to-dos, and names of the people a to-do mentions.
 const USER_SCOPES: &str = "todos:read,todos:write,users:read";
@@ -164,7 +163,7 @@ impl App {
             if code == "users_not_found" {
                 return Ok(None);
             }
-            return Err(erris::report!("{METHOD} answered {code}"));
+            return Err(erris::Report::from_error(Answered { method: METHOD, code }));
         }
         let Some(user) = answer.user else {
             return Err(erris::report!("{METHOD} answered ok without a user"));
@@ -204,7 +203,12 @@ impl App {
             .header(CONTENT_TYPE, JSON_UTF8)
             .body(body);
         let body = send(METHOD, request).await?;
-        let _: IgnoredAny = read_answer(METHOD, &body)?;
+        let verdict: Verdict =
+            serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {METHOD} answer"))?;
+        if !verdict.ok {
+            let code = verdict.error.unwrap_or_else(|| "no error code".to_owned());
+            return Err(erris::Report::from_error(Answered { method: METHOD, code }));
+        }
         Ok(())
     }
 
@@ -224,7 +228,7 @@ impl App {
 /// `Retry-After`, any other status an error naming itself; nothing is retried.
 async fn send(method: &str, request: reqwest::RequestBuilder) -> erris::Result<Vec<u8>> {
     let sent = request.send().await;
-    let response = sent.wrap_report(format_args!("calling Slack's {method}"))?;
+    let response = without_url(sent).wrap_report(format_args!("calling Slack's {method}"))?;
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after =
@@ -234,8 +238,43 @@ async fn send(method: &str, request: reqwest::RequestBuilder) -> erris::Result<V
     if !status.is_success() {
         return Err(erris::report!("Slack answered {method} with HTTP {status}"));
     }
-    let body = response.bytes().await.wrap_report(format_args!("reading Slack's {method} answer"))?;
+    let read = response.bytes().await;
+    let body = without_url(read).wrap_report(format_args!("reading Slack's {method} answer"))?;
     Ok(body.to_vec())
+}
+
+/// The result with its error's request address dropped: the lookup's address holds a person's email, which must not
+/// reach a log line.
+fn without_url<T>(result: std::result::Result<T, reqwest::Error>) -> std::result::Result<T, reqwest::Error> {
+    match result {
+        std::result::Result::Ok(value) => std::result::Result::Ok(value),
+        std::result::Result::Err(error) => std::result::Result::Err(error.without_url()),
+    }
+}
+
+/// Slack's `ok: false` answer to one of the app's calls. It reads `<method> answered <code>`, the text
+/// [`crate::dead_token`] looks for; [`refused`] reads the code from the value.
+#[derive(Debug)]
+struct Answered {
+    method: &'static str,
+    code: String,
+}
+
+impl std::fmt::Display for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} answered {}", self.method, self.code)
+    }
+}
+
+impl std::error::Error for Answered {}
+
+/// Slack's code when `error`, from [`App::user_by_email`] or [`App::send_invite`], is Slack refusing the call with
+/// `ok: false`: Slack read the request and said no, so asking again the same way gets the same answer. `None` for a
+/// failure that may pass: a lost connection, a timeout, a rate limit, an HTTP error status, an unreadable answer.
+/// Context added around the error does not hide the code.
+#[must_use]
+pub fn refused(error: &erris::Report) -> Option<String> {
+    error.unwrap_recursive::<Answered>().map(|answered| answered.code.clone())
 }
 
 /// `name=value` pairs joined by `&`, each value percent-encoded: a query string, or a form body.
@@ -289,6 +328,14 @@ struct AuthedUser {
 struct Team {
     #[serde(default)]
     id: Option<String>,
+}
+
+/// What every answer of the bot's calls carries: whether it is a success, and Slack's code when it is not.
+#[derive(Deserialize)]
+struct Verdict {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 /// The answer of `users.lookupByEmail`.

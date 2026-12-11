@@ -67,13 +67,21 @@ async fn run(env: &Env) -> erris::Result<()> {
         invitations.map(|(bot, _)| bot),
     )?);
 
-    // Three missed rounds is a stall worth a restart; a single failed one is the database being away.
+    // No pass finished for three periods is a stall worth a restart; one failed round is the database being away.
     let poll_seconds = env.poll_seconds.max(5);
     let stale_after = i64::try_from(poll_seconds.saturating_mul(3).saturating_add(60)).unwrap_or(i64::MAX);
     let last_round = Arc::new(AtomicI64::new(0));
     let health = web::Health { last_round: Arc::clone(&last_round), stale_after };
-    let routes =
-        web::router(web::Web::new(store.clone(), Arc::clone(&app), public.clone(), env.opentodo.url.clone()), health);
+    let routes = web::router(
+        web::Web::new(
+            store.clone(),
+            Arc::clone(&app),
+            public.clone(),
+            env.opentodo.url.clone(),
+            env.slack.api_url.clone(),
+        ),
+        health,
+    );
     let listener = TcpListener::bind(&env.listen).await.wrap_report(format_args!("binding {}", env.listen))?;
     let server = tokio::spawn(async move { axum::serve(listener, routes).await });
 
@@ -81,16 +89,18 @@ async fn run(env: &Env) -> erris::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt()).wrap_report("listening for SIGINT")?;
     let (stop, stopped) = watch::channel(false);
 
-    let fleet = Fleet::new(fleet::Settings {
-        slack_api_url: env.slack.api_url.clone(),
-        opentodo_url: env.opentodo.url.clone(),
-        project: env.opentodo.project.clone(),
-        field: env.opentodo.field.clone(),
-        zone,
-        dry_run: env.dry_run,
-    });
-    let syncing =
-        tokio::spawn(fleet::run(fleet, store.clone(), Duration::from_secs(poll_seconds), last_round, stopped.clone()));
+    let fleet = Fleet::new(
+        fleet::Settings {
+            slack_api_url: env.slack.api_url.clone(),
+            opentodo_url: env.opentodo.url.clone(),
+            project: env.opentodo.project.clone(),
+            field: env.opentodo.field.clone(),
+            zone,
+            dry_run: env.dry_run,
+        },
+        last_round,
+    );
+    let syncing = tokio::spawn(fleet::run(fleet, store.clone(), Duration::from_secs(poll_seconds), stopped.clone()));
     let invite_seconds = env.invite_seconds.max(60);
     let inviting = match invitations {
         Some((_, admin_token)) => {

@@ -1,8 +1,9 @@
 //! What the service keeps: who connected which Slack user to which OpenTodo account, with both tokens sealed.
 //!
 //! - Tokens are sealed with AES-256-GCM under the service's key (`ENCRYPTION_KEY`) before they reach PostgreSQL, each
-//!   bound to its column and its row's owner: a ciphertext copied to another row or column does not open. A value
-//!   that does not open is an error naming the table and the row, never a token.
+//!   bound to its column and its row's owner: a ciphertext copied to another row or column does not open. A
+//!   connection whose token does not open is left out of the active ones with a warning naming its row and users; a
+//!   pending sign-in's is an error naming the table only, since its id alone completes the sign-in. Never a token.
 //! - No token, sealed or opened, appears in an error, a log line or a `Debug` output.
 //! - A Slack sign-in waits at most 15 minutes for its OpenTodo half, by the database's clock, and is read once.
 //! - One connection per Slack user and one per OpenTodo account: a new connection replaces every row holding either.
@@ -154,12 +155,31 @@ impl Store {
         Ok(id)
     }
 
+    /// Reads the Slack half and leaves it in place, to show whom a sign-in belongs to before it is finished. `None`
+    /// when the id is unknown, malformed or older than 15 minutes.
+    pub async fn peek_pending(&self, id: &str) -> erris::Result<Option<PendingSlack>> {
+        if !pending_id_well_formed(id) {
+            return Ok(None);
+        }
+        let row: Option<(String, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT slack_user_id, slack_team_id, slack_token FROM pending_slack \
+             WHERE id = $1 AND created_at > now() - make_interval(mins => $2)",
+        )
+        .bind(id)
+        .bind(PENDING_MINUTES)
+        .fetch_optional(&self.pool)
+        .await
+        .wrap_report("reading a Slack sign-in")?;
+        let Some((slack_user_id, slack_team_id, token)) = row else {
+            return Ok(None);
+        };
+        self.open_pending(id, slack_user_id, slack_team_id, &token).map(Some)
+    }
+
     /// Takes the Slack half out: it is gone afterwards, so an id completes one sign-in only. `None` when the id is
     /// unknown, malformed or older than 15 minutes.
     pub async fn take_pending(&self, id: &str) -> erris::Result<Option<PendingSlack>> {
-        let well_formed =
-            id.len() == PENDING_ID_BYTES * 2 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        if !well_formed {
+        if !pending_id_well_formed(id) {
             return Ok(None);
         }
         let row: Option<(String, String, Vec<u8>, bool)> = sqlx::query_as(
@@ -177,11 +197,20 @@ impl Store {
         if !fresh {
             return Ok(None);
         }
-        let slack_token = self
-            .sealer
-            .open(&aad(PENDING_SLACK_TOKEN, id), &token)
-            .wrap_report(format_args!("pending_slack {id}: slack_token"))?;
-        Ok(Some(PendingSlack { slack_user_id, slack_team_id, slack_token }))
+        self.open_pending(id, slack_user_id, slack_team_id, &token).map(Some)
+    }
+
+    /// The Slack half with its token opened. The error names the table only: the id alone completes the sign-in.
+    fn open_pending(
+        &self,
+        id: &str,
+        slack_user_id: String,
+        slack_team_id: String,
+        token: &[u8],
+    ) -> erris::Result<PendingSlack> {
+        let slack_token =
+            self.sealer.open(&aad(PENDING_SLACK_TOKEN, id), token).wrap_report("pending_slack: slack_token")?;
+        Ok(PendingSlack { slack_user_id, slack_team_id, slack_token })
     }
 
     /// Keeps `new` as the one connection of its Slack user and of its OpenTodo account: every row holding either
@@ -221,8 +250,9 @@ impl Store {
         })
     }
 
-    /// Connections that are not disabled, oldest first, tokens opened. A token that does not open fails the whole
-    /// listing, naming the connection.
+    /// Connections that are not disabled, oldest first, tokens opened. A row whose token does not open is left out
+    /// with a warning naming the row and both user ids, so one broken row does not stop everyone else's sync; it
+    /// stays in the table, untouched, for ops to repair.
     pub async fn active_connections(&self) -> erris::Result<Vec<Connection>> {
         let rows: Vec<ConnectionRow> = sqlx::query_as(
             "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token \
@@ -232,25 +262,37 @@ impl Store {
         .await
         .wrap_report("listing active connections")?;
         let mut connections = Vec::with_capacity(rows.len());
-        for (id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token) in rows {
-            let slack_token = self
-                .sealer
-                .open(&aad(CONNECTION_SLACK_TOKEN, &slack_user_id), &slack_token)
-                .wrap_report(format_args!("connection {id}: slack_token"))?;
-            let opentodo_token = self
-                .sealer
-                .open(&aad(CONNECTION_OPENTODO_TOKEN, &opentodo_user_id), &opentodo_token)
-                .wrap_report(format_args!("connection {id}: opentodo_token"))?;
-            connections.push(Connection {
-                id,
-                slack_user_id,
-                slack_team_id,
-                slack_token,
-                opentodo_user_id,
-                opentodo_token,
-            });
+        for row in rows {
+            let (id, slack_user_id, opentodo_user_id) = (row.0, row.1.clone(), row.4.clone());
+            let opened = self.open_connection(row);
+            match opened {
+                Ok(connection) => connections.push(connection),
+                Err(report) => {
+                    tracing::warn!(
+                        connection = id,
+                        %slack_user_id,
+                        %opentodo_user_id,
+                        error = ?report,
+                        "a connection's token does not open; it is left out of the sync",
+                    );
+                }
+            }
         }
         Ok(connections)
+    }
+
+    /// A `connection` row with both tokens opened; the error names the row and the column, never a token.
+    fn open_connection(&self, row: ConnectionRow) -> erris::Result<Connection> {
+        let (id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token) = row;
+        let slack_token = self
+            .sealer
+            .open(&aad(CONNECTION_SLACK_TOKEN, &slack_user_id), &slack_token)
+            .wrap_report(format_args!("connection {id}: slack_token"))?;
+        let opentodo_token = self
+            .sealer
+            .open(&aad(CONNECTION_OPENTODO_TOKEN, &opentodo_user_id), &opentodo_token)
+            .wrap_report(format_args!("connection {id}: opentodo_token"))?;
+        Ok(Connection { id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token })
     }
 
     /// Stops syncing a connection and keeps why (e.g. a revoked token), cut to 500 characters. The first reason
@@ -301,4 +343,9 @@ impl Store {
         .wrap_report(format_args!("recording the invitation of OpenTodo user {opentodo_user_id}"))?;
         Ok(())
     }
+}
+
+/// Whether `id` has the shape [`Store::save_pending`] hands out: 64 lowercase hex characters.
+fn pending_id_well_formed(id: &str) -> bool {
+    id.len() == PENDING_ID_BYTES * 2 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }

@@ -3,7 +3,10 @@
 //!
 //! - A person is handled once: invited, or remembered as unknown to Slack. A connected person, a disabled
 //!   connection included, is never invited.
-//! - A failure for one person records nothing, so they are tried again next round, and the others still run.
+//! - Slack refusing the lookup or the message (`ok: false`, any code) handles the person too, with a warning naming
+//!   the code: asked the same way, Slack answers the same, and 20 such people would otherwise hold the round's every
+//!   place forever. Only a failure that may pass (no answer, an HTTP 5xx, a rate limit) records nothing, so they are
+//!   tried again next round; the others still run.
 //! - At most 20 people a round, oldest account first, so a first start does not flood Slack's rate limits.
 
 use crate::web::BASE;
@@ -76,7 +79,17 @@ impl Inviter {
         let slack_user = match looked_up {
             Ok(slack_user) => slack_user,
             Err(report) => {
-                tracing::warn!(%opentodo_user, error = ?report, "finding an account in Slack failed; trying again");
+                let refused = slack::refused(&report);
+                match refused {
+                    Some(code) => self.record_refused(store, opentodo_user, None, &code, &report).await,
+                    None => {
+                        tracing::warn!(
+                            %opentodo_user,
+                            error = ?report,
+                            "finding an account in Slack failed; trying again",
+                        );
+                    }
+                }
                 return;
             }
         };
@@ -99,7 +112,18 @@ impl Inviter {
         };
         let sent = self.app.send_invite(&slack_user, MESSAGE, BUTTON, &self.connect_url).await;
         if let Err(report) = sent {
-            tracing::warn!(%opentodo_user, %slack_user, error = ?report, "sending an invitation failed; trying again");
+            let refused = slack::refused(&report);
+            match refused {
+                Some(code) => self.record_refused(store, opentodo_user, Some(&slack_user), &code, &report).await,
+                None => {
+                    tracing::warn!(
+                        %opentodo_user,
+                        %slack_user,
+                        error = ?report,
+                        "sending an invitation failed; trying again",
+                    );
+                }
+            }
             return;
         }
         let recorded = store.record_invite(opentodo_user, Some(&slack_user)).await;
@@ -111,6 +135,44 @@ impl Inviter {
                     %slack_user,
                     error = ?report,
                     "invited, but the invitation could not be recorded: it may be sent again",
+                );
+            }
+        }
+    }
+
+    /// Slack refused the lookup or the message with `code`: the person is handled, so the round's places go to
+    /// others. A dry run records nothing.
+    async fn record_refused(
+        &self,
+        store: &Store,
+        opentodo_user: &str,
+        slack_user: Option<&str>,
+        code: &str,
+        report: &erris::Report,
+    ) {
+        if self.dry_run {
+            tracing::info!(%opentodo_user, ?slack_user, code, "dry run: Slack refused; would not ask again");
+            return;
+        }
+        let recorded = store.record_invite(opentodo_user, slack_user).await;
+        match recorded {
+            Ok(()) => {
+                tracing::warn!(
+                    %opentodo_user,
+                    ?slack_user,
+                    code,
+                    error = ?report,
+                    "Slack refused the invitation; not asked again",
+                );
+            }
+            Err(failure) => {
+                tracing::warn!(
+                    %opentodo_user,
+                    ?slack_user,
+                    code,
+                    error = ?report,
+                    recording = ?failure,
+                    "Slack refused the invitation, and that could not be recorded; trying again",
                 );
             }
         }
