@@ -9,6 +9,7 @@ name = "opentodo-slack-sync"
 path = "src/main.rs"
 
 [dependencies]
+aws-lc-rs = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 envstruct = { workspace = true }
@@ -16,11 +17,18 @@ erris = { workspace = true }
 jiff = { workspace = true }
 model = { workspace = true }
 opentodo = { workspace = true }
+serde = { workspace = true }
 slack = { workspace = true }
+store = { workspace = true }
 sync = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
 
 [lints]
 workspace = true

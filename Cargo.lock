@@ -1774,6 +1774,7 @@ dependencies = [
 name = "server"
 version = "0.1.2"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "clap",
  "envstruct",
@@ -1781,7 +1782,12 @@ dependencies = [
  "jiff",
  "model",
  "opentodo",
+ "reqwest",
+ "serde",
+ "serde_json",
  "slack",
+ "sqlx",
+ "store",
  "sync",
  "tokio",
  "tracing",

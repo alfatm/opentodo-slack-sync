@@ -1,0 +1,426 @@
+//! The HTTP side: health, and the connect flow a person walks through in the browser.
+//!
+//! The flow is served on OpenTodo's own origin (an ingress sends `/api/slack-sync/*` of OpenTodo's host here), so the
+//! page's script can ask OpenTodo for an API token with the person's session and hand it over. The price is that
+//! every request here carries the person's OpenTodo cookies: only this service's two cookies are ever read, and no
+//! `Cookie` header, token, code, state or pending id reaches a log line.
+//!
+//! | Route | Answer |
+//! |---|---|
+//! | `GET /healthz` | 200 while the process runs |
+//! | `GET /readyz` | 200 while the sync loop completed a round within three periods and a minute, else 503 |
+//! | `GET {BASE}/connect`, `connect.js`, `connect.css` | the page, its script and its style |
+//! | `GET {BASE}/status` | `{"slack": bool}`: whether the browser holds a Slack sign-in waiting for its OpenTodo half |
+//! | `GET {BASE}/slack/start` | a redirect to Slack's authorization, with a fresh state in a cookie |
+//! | `GET {BASE}/slack/callback` | keeps the Slack half, then a redirect back to the page |
+//! | `POST {BASE}/finish` | `{"token": …}`: joins the OpenTodo token to the Slack half into a connection |
+
+use aws_lc_rs::{constant_time, rand};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::header::{
+    CACHE_CONTROL,
+    CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE,
+    COOKIE,
+    LOCATION,
+    ORIGIN,
+    REFERRER_POLICY,
+    SET_COOKIE,
+    X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{AppendHeaders, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use erris::prelude::*;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use store::{NewConnection, PendingSlack, Store};
+
+/// Where the ingress sends this service's part of OpenTodo's origin; the page, its cookies and Slack's redirect
+/// all live under it.
+pub const BASE: &str = "/api/slack-sync";
+
+/// The cookie that ties Slack's redirect back to the browser that started the sign-in.
+const STATE_COOKIE: &str = "sss_state";
+/// The cookie that holds the id of the Slack half until the OpenTodo half arrives.
+const PENDING_COOKIE: &str = "sss_pending";
+/// Seconds a browser keeps each cookie: a sign-in at Slack takes minutes, the store keeps the Slack half for 15.
+const STATE_MAX_AGE: u32 = 600;
+const PENDING_MAX_AGE: u32 = 900;
+/// Random bytes of a sign-in's state.
+const STATE_BYTES: usize = 32;
+/// The largest body `POST {BASE}/finish` reads: an API token and its JSON wrapping.
+const MAX_FINISH_BODY: usize = 4096;
+/// The Slack scopes a connection cannot work without; `users:read` only names mentions and may be refused.
+const REQUIRED_SCOPES: [&str; 2] = ["todos:read", "todos:write"];
+
+/// The page loads only its own script and style and talks only to its own origin; nothing frames it.
+pub const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+                            base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+const PAGE: &str = include_str!("../static/connect.html");
+pub const SCRIPT: &str = include_str!("../static/connect.js");
+const STYLE: &str = include_str!("../static/connect.css");
+
+/// The origin people open, read from `PUBLIC_URL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Public {
+    /// `scheme://host[:port]`, without a trailing slash: what a browser sends as `Origin`.
+    pub origin: String,
+    /// `https`: the cookies then carry `Secure`.
+    pub secure: bool,
+}
+
+impl Public {
+    /// `url` is an `http` or `https` origin without a path, query or user; one trailing slash is tolerated.
+    pub fn parse(url: &str) -> erris::Result<Self> {
+        let origin = url.strip_suffix('/').unwrap_or(url);
+        let host = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
+        let Some(host) = host else {
+            return Err(erris::report!("PUBLIC_URL {url:?} is not an http or https address"));
+        };
+        if host.is_empty() || host.contains(['/', '?', '#', '@']) {
+            return Err(erris::report!(
+                "PUBLIC_URL {url:?} is not an origin: no path, query or user may follow the host"
+            ));
+        }
+        Ok(Self { origin: origin.to_owned(), secure: origin.starts_with("https://") })
+    }
+}
+
+/// What the connect flow needs. Cheap to clone.
+#[derive(Clone)]
+pub struct Web {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    store: Store,
+    app: Arc<slack::App>,
+    public: Public,
+    /// The address this service reaches OpenTodo at, to ask whose a token is.
+    opentodo_url: String,
+}
+
+impl Web {
+    pub fn new(store: Store, app: Arc<slack::App>, public: Public, opentodo_url: String) -> Self {
+        Self { inner: Arc::new(Inner { store, app, public, opentodo_url }) }
+    }
+
+    /// Where Slack sends the browser back; the exchange must name the same address.
+    fn redirect_uri(&self) -> String {
+        format!("{}{BASE}/slack/callback", self.inner.public.origin)
+    }
+}
+
+/// What `/readyz` reads: Unix seconds of the last completed sync round (`0` before the first), and how old it may be.
+#[derive(Clone)]
+pub struct Health {
+    pub last_round: Arc<AtomicI64>,
+    pub stale_after: i64,
+}
+
+/// Every route of the service, each answer hardened.
+pub fn router(web: Web, health: Health) -> Router {
+    harden(pages().merge(flow(web)).merge(health_routes(health)))
+}
+
+/// The page, its script and its style: fixed text, no state.
+pub fn pages() -> Router {
+    Router::new()
+        .route(&format!("{BASE}/connect"), get(page))
+        .route(&format!("{BASE}/connect.js"), get(script))
+        .route(&format!("{BASE}/connect.css"), get(style))
+}
+
+fn flow(web: Web) -> Router {
+    Router::new()
+        .route(&format!("{BASE}/status"), get(status))
+        .route(&format!("{BASE}/slack/start"), get(start))
+        .route(&format!("{BASE}/slack/callback"), get(callback))
+        .route(&format!("{BASE}/finish"), post(finish).layer(DefaultBodyLimit::max(MAX_FINISH_BODY)))
+        .with_state(web)
+}
+
+fn health_routes(health: Health) -> Router {
+    Router::new().route("/healthz", get(|| async { StatusCode::OK })).route("/readyz", get(ready)).with_state(health)
+}
+
+/// Every answer, errors and 404s included, is never cached, never sniffed and sends no referrer: the flow's answers
+/// are one person's, and the page's address must not leak to the links it holds.
+pub fn harden(router: Router) -> Router {
+    router.layer(axum::middleware::map_response(secure_headers))
+}
+
+async fn secure_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
+}
+
+/// 200 while sync rounds keep completing; 503 before the first one and once none has for three periods and a minute.
+async fn ready(State(health): State<Health>) -> StatusCode {
+    let age = Timestamp::now().as_second().saturating_sub(health.last_round.load(Ordering::Relaxed));
+    if age <= health.stale_after { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
+}
+
+async fn page() -> Response {
+    ([(CONTENT_TYPE, "text/html; charset=utf-8"), (CONTENT_SECURITY_POLICY, PAGE_CSP)], PAGE).into_response()
+}
+
+async fn script() -> Response {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], SCRIPT).into_response()
+}
+
+async fn style() -> Response {
+    ([(CONTENT_TYPE, "text/css; charset=utf-8")], STYLE).into_response()
+}
+
+#[derive(Serialize)]
+struct Status {
+    slack: bool,
+}
+
+/// Whether the browser holds a Slack half; the store is not asked, so an expired half shows only at finish.
+async fn status(headers: HeaderMap) -> Json<Status> {
+    Json(Status { slack: cookie(&headers, PENDING_COOKIE).is_some_and(|value| !value.is_empty()) })
+}
+
+async fn start(State(web): State<Web>) -> Response {
+    let drawn = new_state();
+    let state = match drawn {
+        Ok(state) => state,
+        Err(report) => {
+            tracing::warn!(error = ?report, "drawing the state of a Slack sign-in failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "The sign-in could not start; try again.").into_response();
+        }
+    };
+    let location = web.inner.app.authorize_url(&web.redirect_uri(), &state);
+    found(location, vec![set_cookie(STATE_COOKIE, &state, STATE_MAX_AGE, web.inner.public.secure)])
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn callback(State(web): State<Web>, headers: HeaderMap, Query(query): Query<CallbackQuery>) -> Response {
+    if query.error.is_some() {
+        return back_to_page("denied", Vec::new());
+    }
+    // Before anything else: a redirect this browser did not start is someone else's sign-in being planted here.
+    if !states_match(cookie(&headers, STATE_COOKIE), query.state.as_deref()) {
+        return (StatusCode::BAD_REQUEST, "This Slack sign-in did not start in this browser, or it has expired.")
+            .into_response();
+    }
+    let Some(code) = query.code.as_deref().filter(|code| !code.is_empty()) else {
+        tracing::warn!("Slack sent the browser back with neither a code nor an error");
+        return back_to_page("failed", Vec::new());
+    };
+    let exchanged = web.inner.app.exchange(code, &web.redirect_uri()).await;
+    let grant = match exchanged {
+        Ok(grant) => grant,
+        Err(report) => {
+            tracing::warn!(error = ?report, "a Slack sign-in could not be exchanged for a token");
+            return back_to_page("failed", Vec::new());
+        }
+    };
+    let granted = REQUIRED_SCOPES.iter().all(|scope| grant.scopes.iter().any(|given| given == scope));
+    if !granted {
+        tracing::info!(slack_user = %grant.user_id, scopes = ?grant.scopes, "a Slack sign-in lacks the to-do scopes");
+        return back_to_page("scopes", Vec::new());
+    }
+    let pending =
+        PendingSlack { slack_user_id: grant.user_id, slack_team_id: grant.team_id, slack_token: grant.user_token };
+    let saved = web.inner.store.save_pending(&pending).await;
+    match saved {
+        Ok(id) => {
+            tracing::info!(slack_user = %pending.slack_user_id, "the Slack half of a connection waits for OpenTodo");
+            let secure = web.inner.public.secure;
+            back_to_page(
+                "ok",
+                vec![set_cookie(PENDING_COOKIE, &id, PENDING_MAX_AGE, secure), clear_cookie(STATE_COOKIE, secure)],
+            )
+        }
+        Err(report) => {
+            tracing::warn!(slack_user = %pending.slack_user_id, error = ?report, "keeping a Slack sign-in failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "The Slack sign-in could not be kept; try again.").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FinishBody {
+    token: String,
+}
+
+#[derive(Serialize)]
+struct Finished {
+    ok: bool,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct Refusal {
+    error: &'static str,
+}
+
+async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Response {
+    // The page's script sends from OpenTodo's origin; any other origin is a page making the browser connect someone
+    // else's token.
+    if !origin_allowed(&headers, &web.inner.public) {
+        return refuse(StatusCode::FORBIDDEN, "bad_origin");
+    }
+    if !is_json(&headers) {
+        return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "not_json");
+    }
+    let Some(Json(FinishBody { token })) = Json::<FinishBody>::from_bytes(&body).ok() else {
+        return refuse(StatusCode::BAD_REQUEST, "bad_body");
+    };
+    let Some(pending_id) = cookie(&headers, PENDING_COOKIE).filter(|value| !value.is_empty()) else {
+        return refuse(StatusCode::CONFLICT, "no_slack");
+    };
+    let secure = web.inner.public.secure;
+    // Asked before the Slack half is taken: a wrong token must not spend it.
+    let asked = whose_token(&web.inner.opentodo_url, &token).await;
+    let account = match asked {
+        Ok(account) => account,
+        Err(report) => {
+            if opentodo::dead_token(&report) {
+                tracing::info!("OpenTodo refused a token handed over to finish a connection");
+                return refuse(StatusCode::BAD_REQUEST, "bad_token");
+            }
+            tracing::warn!(error = ?report, "OpenTodo could not be asked whose token was handed over");
+            return refuse(StatusCode::BAD_GATEWAY, "opentodo_unavailable");
+        }
+    };
+    let taken = web.inner.store.take_pending(pending_id).await;
+    let pending = match taken {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return refuse_clearing(StatusCode::CONFLICT, "slack_expired", secure),
+        Err(report) => {
+            tracing::warn!(opentodo_user = %account.id, error = ?report, "taking a Slack sign-in failed");
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    let new = NewConnection {
+        slack_user_id: pending.slack_user_id,
+        slack_team_id: pending.slack_team_id,
+        slack_token: pending.slack_token,
+        opentodo_user_id: account.id.clone(),
+        opentodo_token: token,
+    };
+    let kept = web.inner.store.upsert_connection(&new).await;
+    match kept {
+        Ok(connection) => {
+            tracing::info!(
+                slack_user = %connection.slack_user_id,
+                opentodo_user = %connection.opentodo_user_id,
+                "connected",
+            );
+            let name = if account.name.trim().is_empty() { account.email } else { account.name };
+            (StatusCode::OK, [(SET_COOKIE, clear_cookie(PENDING_COOKIE, secure))], Json(Finished { ok: true, name }))
+                .into_response()
+        }
+        Err(report) => {
+            tracing::warn!(
+                slack_user = %new.slack_user_id,
+                opentodo_user = %new.opentodo_user_id,
+                error = ?report,
+                "keeping a connection failed",
+            );
+            // The Slack half is spent: the person starts again from Slack.
+            refuse_clearing(StatusCode::INTERNAL_SERVER_ERROR, "internal", secure)
+        }
+    }
+}
+
+async fn whose_token(opentodo_url: &str, token: &str) -> erris::Result<opentodo::Account> {
+    opentodo::Client::new(opentodo_url, token)?.me().await
+}
+
+/// A redirect to the page with `?slack=<outcome>`, setting `cookies`.
+fn back_to_page(outcome: &str, cookies: Vec<String>) -> Response {
+    found(format!("{BASE}/connect?slack={outcome}"), cookies)
+}
+
+/// A 302 to `location`, setting each of `cookies`.
+fn found(location: String, cookies: Vec<String>) -> Response {
+    let headers = std::iter::once((LOCATION, location)).chain(cookies.into_iter().map(|cookie| (SET_COOKIE, cookie)));
+    (StatusCode::FOUND, AppendHeaders(headers)).into_response()
+}
+
+fn refuse(status: StatusCode, error: &'static str) -> Response {
+    (status, Json(Refusal { error })).into_response()
+}
+
+/// [`refuse`], and the browser forgets the Slack half, which is gone or unusable.
+fn refuse_clearing(status: StatusCode, error: &'static str, secure: bool) -> Response {
+    (status, [(SET_COOKIE, clear_cookie(PENDING_COOKIE, secure))], Json(Refusal { error })).into_response()
+}
+
+/// 32 random bytes in lowercase hex.
+fn new_state() -> erris::Result<String> {
+    let mut bytes = [0_u8; STATE_BYTES];
+    rand::fill(&mut bytes).wrap_report("drawing random bytes")?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The value of the cookie named exactly `name`, from every `Cookie` header; every other cookie is passed by.
+pub fn cookie<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
+    headers.get_all(COOKIE).iter().filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(';')).find_map(
+        |pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key.trim() == name).then_some(value.trim())
+        },
+    )
+}
+
+/// A cookie of this service: scoped to its routes, out of the page script's reach, and sent along when Slack
+/// redirects the browser back (`Lax`), never with a request another site makes in the background.
+pub fn set_cookie(name: &str, value: &str, max_age: u32, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{name}={value}; Path={BASE}; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
+}
+
+/// The same cookie, expired at once.
+pub fn clear_cookie(name: &str, secure: bool) -> String {
+    set_cookie(name, "", 0, secure)
+}
+
+/// Whether the one `Origin` header is exactly the public origin. A missing or repeated header is not.
+pub fn origin_allowed(headers: &HeaderMap, public: &Public) -> bool {
+    let sent: Vec<&HeaderValue> = headers.get_all(ORIGIN).iter().collect();
+    match sent.as_slice() {
+        [one] => one.as_bytes() == public.origin.as_bytes(),
+        _ => false,
+    }
+}
+
+/// Whether the body is declared JSON; a cross-site form cannot declare it without the browser asking first.
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+/// Whether Slack's `state` is the one the browser's cookie holds, compared in constant time. A missing or empty
+/// value on either side is no match.
+pub fn states_match(cookie: Option<&str>, query: Option<&str>) -> bool {
+    match (cookie, query) {
+        (Some(kept), Some(sent)) if !kept.is_empty() => {
+            constant_time::verify_slices_are_equal(kept.as_bytes(), sent.as_bytes()).is_ok()
+        }
+        _ => false,
+    }
+}

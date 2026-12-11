@@ -23,7 +23,7 @@ lint:
 test *args:
     cargo nextest run --workspace --no-tests=pass "$@"
 
-# The store's database tests, against a throwaway PostgreSQL 17 on 127.0.0.1:55432, removed afterwards.
+# The database tests of the store and the server, against a throwaway PostgreSQL 17 on 127.0.0.1:55432, removed afterwards.
 test-db:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -41,7 +41,7 @@ test-db:
         echo "PostgreSQL did not become ready within 30 s" >&2
         exit 1
     fi
-    TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres cargo nextest run -p store --run-ignored only
+    TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres cargo nextest run -p store -p server --run-ignored only
 
 build:
     cargo build --release -p server
