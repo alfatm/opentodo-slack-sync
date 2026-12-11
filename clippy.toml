@@ -1,0 +1,27 @@
+# Workspace-wide bans. A mistyped path disarms its rule without failing lint.
+
+disallowed-methods = [
+    # Environment reads. Configuration comes through envstruct in `server::config`.
+    { path = "std::env::var", reason = "the environment is read once, by the server's config; pass the value in" },
+    { path = "std::env::var_os", reason = "the environment is read once, by the server's config; pass the value in" },
+    { path = "std::env::vars", reason = "the environment is read once, by the server's config; pass the value in" },
+    { path = "std::env::set_var", reason = "the process environment is shared, unsynchronised state; pass the value in" },
+
+    # `erris::Result` is `TrackedResult`, a type of its own: `unwrap_used` and `expect_used` see only std's `Result`.
+    { path = "erris::tracked::TrackedResult::unwrap", reason = "a panic is no error value: hand the result on with `?`, or in a test use `erris::be::ok!`" },
+    { path = "erris::tracked::TrackedResult::expect", reason = "a panic is no error value: hand the result on with `?`, or in a test use `erris::be::ok!`" },
+    { path = "erris::tracked::TrackedResult::unwrap_err", reason = "a panic is no error value: in a test take the error with `erris::be::err!`" },
+    { path = "erris::tracked::TrackedResult::expect_err", reason = "a panic is no error value: in a test take the error with `erris::be::err!`" },
+
+    # A cause travels as a link of the report, never as text: formatting it into a message drops its chain.
+    { path = "std::result::Result::map_err", reason = "add context with `wrap_report` / `wrap_report_with`, or `?` alone; the cause stays a link, never text in a message" },
+    { path = "erris::tracked::TrackedResult::map_err", reason = "add context with `wrap_report` / `wrap_report_with`, or `?` alone; the cause stays a link, never text in a message" },
+
+    # Calls that panic where a builder beside them answers the same failure as an error.
+    { path = "reqwest::Client::new", reason = "panics when the TLS backend cannot start; build with `reqwest::Client::builder()` and answer its error" },
+]
+
+disallowed-macros = [
+    { path = "std::println", reason = "server output is a log line: use tracing; only a CLI's result goes to stdout" },
+    { path = "std::eprintln", reason = "server output is a log line: use tracing" },
+]

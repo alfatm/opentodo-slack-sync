@@ -1,0 +1,37 @@
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "0BSD"]
+
+[licenses.private]
+ignore = true
+
+[[licenses.exceptions]]
+name = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
+
+[[licenses.exceptions]]
+name = "envstruct"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+name = "envstruct_derive"
+allow = ["MPL-2.0"]
+
+[advisories]
+unused-ignored-advisory = "deny"
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+highlight = "all"
+deny = [
+    { crate = "openssl", use-instead = "rustls" },
+    { crate = "openssl-sys", use-instead = "rustls" },
+    { crate = "native-tls", use-instead = "rustls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

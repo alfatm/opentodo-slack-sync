@@ -1,0 +1,10 @@
+# The tools the justfile calls, at the versions this checkout is checked with; `mise install` installs them.
+# The Rust toolchain is rust-toolchain.toml's.
+
+[tools]
+cargo-deny = "0.20.2"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
+"github:DevinR528/cargo-sort" = "2.1.5"
+"github:bnjbvr/cargo-machete" = "0.10.1"
+"cargo:cargo-workspace-lints" = "0.1.5"
+hadolint = "2.15.1"

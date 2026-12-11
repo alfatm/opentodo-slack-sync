@@ -1,0 +1,10 @@
+[package]
+name = "opentodo"
+edition.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
