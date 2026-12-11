@@ -40,7 +40,10 @@ use tokio::sync::{mpsc, watch};
 const DRAIN_DEADLINE: Duration = Duration::from_secs(25);
 
 #[derive(Parser)]
-#[command(version, about = "Keeps each connected person's Slack To-dos and their OpenTodo tasks in step")]
+#[command(
+    version,
+    about = "Turns Slack messages into OpenTodo tasks and keeps a person's To-dos and tasks in step on request"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

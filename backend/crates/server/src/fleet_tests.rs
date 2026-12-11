@@ -176,10 +176,10 @@ async fn the_watch_passes_a_busy_person_by() -> erris::Result<()> {
     Ok(())
 }
 
-/// An HTTP 500 is a failure that may pass: nothing is remembered, the person's other change waits for the next round
-/// instead of being sent into the same outage, and the next round sends the first again; once Slack takes them both
-/// are sent and remembered. Mutations: the failure remembered as sent, the round going on after a failure that may
-/// pass, a failed change never sent again.
+/// An HTTP 500 is a failure that may pass and may be one to-do's alone: nothing is remembered, the person's other
+/// change is still tried in the same round (a to-do that keeps failing must not hold the others behind it), and
+/// the next round sends both again; once Slack takes them both are remembered. Mutations: the failure remembered
+/// as sent, the round stopping at the first failure, a failed change never sent again.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn an_update_that_failed_on_the_way_is_sent_again_next_round() -> erris::Result<()> {
@@ -191,14 +191,15 @@ async fn an_update_that_failed_on_the_way_is_sent_again_next_round() -> erris::R
     rig.store.remember_pair(paired.id, "T2", "k2", PENDING).await?;
 
     rig.watch_rounds(1).await;
-    be::eq!(rig.updates(), vec![update("T1", "completed")])?;
+    be::eq!(rig.updates(), vec![update("T1", "completed"), update("T2", "completed")])?;
     be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
+    be::eq!(rig.memory(paired.id, "T2").await?, Some(PENDING))?;
     rig.watch_rounds(1).await;
-    be::eq!(rig.updates().len(), 2)?;
+    be::eq!(rig.updates().len(), 4)?;
 
     rig.world().update = UpdateAnswer::Took;
     rig.watch_rounds(1).await;
-    be::eq!(rig.updates().len(), 4)?;
+    be::eq!(rig.updates().len(), 6)?;
     be::eq!(rig.memory(paired.id, "T1").await?, Some(DONE))?;
     be::eq!(rig.memory(paired.id, "T2").await?, Some(DONE))?;
     Ok(())

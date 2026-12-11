@@ -12,7 +12,7 @@
 //!   read Slack's unchanged to-do as Slack changing it back and undo the person's task. An update Slack refused for
 //!   good (any `ok: false` but a dead token and the codes that may pass) is not sent again while the task asks for
 //!   the same; the task changing again, a full pass of the person or a restart lets it go once more. Any other
-//!   failure leaves the person's remaining changes to the next round.
+//!   failure leaves that to-do to the next round, a rate limit the rest of the person's changes too.
 //! - A token that will never work again (revoked, expired, its account gone) disables its connection with the reason
 //!   once three full passes or watch rounds of that person in a row ended so; any other outcome starts the count
 //!   over. The counts live in memory: a restart starts them over too.
@@ -245,7 +245,7 @@ impl Fleet {
                 return (Verdict::Other, PassEnd::Failed);
             }
         };
-        // Without the memory every pair would take Slack as the truth and undo what was done in OpenTodo since the
+        // Without the memory every pair would be merged as if never seen, completing again what was reopened since the
         // last pass: a pass that cannot read it is not run.
         let loaded = store.pair_memories(connection.id).await;
         let memory: BTreeMap<String, Memory> = match loaded {
@@ -354,7 +354,7 @@ impl Fleet {
 
     /// Sends Slack what the person changed on remembered tasks, and remembers each change Slack took. An update Slack
     /// refused for good goes into `refused` and is not sent again while the task asks for the same; a failure that
-    /// may pass leaves this person's remaining changes to the next round.
+    /// may pass leaves that to-do to the next round, and a rate limit the rest of this person's changes with it.
     async fn push(
         &self,
         store: &Store,
@@ -439,9 +439,14 @@ impl Fleet {
                         %todo,
                         %task,
                         error = ?report,
-                        "to-do update failed; this person's changes wait for the next round",
+                        "to-do update failed; it waits for the next round",
                     );
-                    return Verdict::Other;
+                    // A rate limit holds for every to-do, so the rest waits too. Any other failure may be this
+                    // to-do's alone: stopping there would hold the person's other changes behind it for good.
+                    if rate_limited(&report) {
+                        return Verdict::Other;
+                    }
+                    continue;
                 };
                 // Remembered, the refused change would read on the next full pass as Slack changing the to-do back,
                 // and undo the task; asked again every round, Slack would answer the same and spend the app's quota.

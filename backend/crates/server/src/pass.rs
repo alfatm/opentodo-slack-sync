@@ -77,7 +77,7 @@ impl Sides {
     /// and nothing in a dry run. A to-do missing from it keeps the memory it had.
     ///
     /// `remembered` is the caller's, filled send by send, so a pass that is cut short (a timeout drops this future)
-    /// has still handed over the memory of every send it made; lost, those pairs would take Slack as the truth on
+    /// has still handed over the memory of every send it made; lost, those pairs would be merged as if never seen on
     /// the next pass and undo what the person did in OpenTodo in between.
     pub async fn pass(
         &self,

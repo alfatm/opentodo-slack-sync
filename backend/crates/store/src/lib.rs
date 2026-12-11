@@ -8,7 +8,7 @@
 //! - A Slack sign-in waits at most 15 minutes for its OpenTodo half, by the database's clock, and is read once.
 //! - One connection per Slack user and one per OpenTodo account: a new connection replaces every row holding either.
 //! - What Slack said about each to-do on the last pass belongs to its connection: a replaced connection takes its
-//!   pairs with it, so a reconnect starts with no memory and the sync takes Slack as the truth.
+//!   pairs with it, so a reconnect starts with no memory and the sync merges each pair as if it had never seen it.
 
 mod seal;
 #[cfg(test)]

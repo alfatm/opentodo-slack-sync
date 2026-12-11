@@ -80,8 +80,8 @@ Limits:
 - The link into the Slack app (`slack://…`) opens only for a person who allowed the scheme `slack` in OpenTodo:
   Settings → Integrations → Links to other apps. Until then it reads as text; the origin's web address works for
   everybody.
-- A reconnect starts without memory; its pairs are merged as above, so a to-do reopened in Slack on purpose while
-  its task stayed done is completed again.
+- A reconnect starts without memory; its pairs are merged as above, so whatever was reopened on one side on
+  purpose while the other stayed done is completed again, a to-do and a task alike.
 - Between two syncs a due changed on both sides ends as OpenTodo's: the watch sends the task's due without
   seeing Slack's.
 - When Slack refuses a change the watch sent (a Salesforce to-do, a to-do deleted in Slack), the task keeps it and

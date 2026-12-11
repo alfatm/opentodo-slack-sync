@@ -10,6 +10,8 @@ use erris::prelude::*;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// The breath between a connection Slack closed and the next one.
+const CLOSED_PAUSE: Duration = Duration::from_millis(250);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
@@ -46,7 +48,14 @@ pub async fn run(commands: Commands, api_url: String, app_token: String, mut sto
         };
         match ended {
             Ended::Stopped => running = false,
-            Ended::Closed => {}
+            // Slack closes a connection to hand over a fresh one, so the next is opened at once; the short breath
+            // only keeps a server that closes every connection from being dialled in a tight circle.
+            Ended::Closed => {
+                tokio::select! {
+                    () = tokio::time::sleep(CLOSED_PAUSE) => {},
+                    _ = stop.changed() => running = false,
+                }
+            }
             Ended::Failed => {
                 tokio::select! {
                     () = tokio::time::sleep(pause) => {},
