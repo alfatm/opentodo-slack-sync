@@ -1,15 +1,20 @@
 //! The Slack app's own calls, apart from any person's to-dos: the OAuth exchange that hands over a person's user
-//! token, and the bot's lookup by email and invitation message.
+//! token, the bot's lookup by email and its messages, and the private replies to what a person did.
 
+use crate::Reply;
 use crate::client::{CALL_TIMEOUT, JSON_UTF8, RateLimited, read_answer};
 use erris::prelude::*;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use serde::Deserialize;
+use std::result::Result as StdResult;
 
-/// The user scopes the app asks a person for: their to-dos, and names of the people a to-do mentions.
-const USER_SCOPES: &str = "todos:read,todos:write,users:read";
-/// The body type of `oauth.v2.access`, which takes no JSON.
-const FORM: &str = "application/x-www-form-urlencoded";
+/// The user scopes the app asks a person for: their to-dos, names of the people a to-do mentions, and the messages
+/// they save.
+const USER_SCOPES: &str = "todos:read,todos:write,users:read,stars:read";
+/// The body type of the methods that take no JSON.
+pub(crate) const FORM: &str = "application/x-www-form-urlencoded";
+/// The one host a `response_url` from Slack lives on.
+const HOOKS_HOST: &str = "hooks.slack.com";
 
 /// What Slack hands over when a person allows the app. `Debug` leaves the token out.
 #[derive(Clone, PartialEq, Eq)]
@@ -195,7 +200,58 @@ impl App {
                 }
             ]
         });
-        let body = serde_json::to_vec(&message).wrap_report(format_args!("writing the arguments of {METHOD}"))?;
+        self.post_message(authorization, &message).await
+    }
+
+    /// POSTs `reply` to a `response_url` from Slack as a message only the person sees, or, with `replace_original`,
+    /// in place of the message whose button they pressed. No token travels with it.
+    ///
+    /// The address must be `https` on `hooks.slack.com`, or on the scheme, host and port of this app's `api_base` (so
+    /// a stand-in can receive it in tests): anything else is an error and no request is made, since the address came
+    /// over the network and a reply must not go wherever it points. A non-2xx answer, or a JSON answer with
+    /// `ok: false`, is an error. No error names the address.
+    pub async fn respond(&self, response_url: &str, reply: &Reply) -> erris::Result<()> {
+        const METHOD: &str = "response_url";
+        let allowed = self.reply_address_allowed(response_url);
+        if !allowed {
+            return Err(erris::report!("a reply was not sent: its {METHOD} is not an https address on {HOOKS_HOST}"));
+        }
+        let message = serde_json::json!({
+            "response_type": "ephemeral",
+            "replace_original": reply.replace_original,
+            "text": reply.text,
+            "blocks": reply.blocks(),
+        });
+        let body = serde_json::to_vec(&message).wrap_report("writing a reply")?;
+        let request = self.http.post(response_url).header(CONTENT_TYPE, JSON_UTF8).body(body);
+        let body = send(METHOD, request).await?;
+        // Slack answers a response_url with `{"ok":true}` or a bare `ok`; only a JSON refusal is one.
+        let verdict: StdResult<Verdict, _> = serde_json::from_slice(&body);
+        if let StdResult::Ok(Verdict { ok: false, error }) = verdict {
+            let code = error.unwrap_or_else(|| "no error code".to_owned());
+            return Err(erris::Report::from_error(Answered { method: METHOD, code }));
+        }
+        Ok(())
+    }
+
+    /// Writes `reply` as the bot into the person's direct messages with the app (`chat.postMessage`), with the blocks
+    /// of [`App::respond`]; `replace_original` has no meaning here. Without a bot token this is an error and no
+    /// request is made.
+    pub async fn dm(&self, slack_user_id: &str, reply: &Reply) -> erris::Result<()> {
+        const METHOD: &str = "chat.postMessage";
+        let authorization = self.bot(METHOD)?;
+        let message = serde_json::json!({
+            "channel": slack_user_id,
+            "text": reply.text,
+            "blocks": reply.blocks(),
+        });
+        self.post_message(authorization, &message).await
+    }
+
+    /// Sends `chat.postMessage` with `message` as its JSON arguments; Slack's refusal is an [`Answered`].
+    async fn post_message(&self, authorization: &HeaderValue, message: &serde_json::Value) -> erris::Result<()> {
+        const METHOD: &str = "chat.postMessage";
+        let body = serde_json::to_vec(message).wrap_report(format_args!("writing the arguments of {METHOD}"))?;
         let request = self
             .http
             .post(self.url(METHOD))
@@ -212,6 +268,21 @@ impl App {
         Ok(())
     }
 
+    /// Whether a reply may go to `address`: `https` on [`HOOKS_HOST`] at its default port, or the origin of
+    /// `api_base`.
+    fn reply_address_allowed(&self, address: &str) -> bool {
+        let StdResult::Ok(address) = reqwest::Url::parse(address) else {
+            return false;
+        };
+        let hooks = address.scheme() == "https" && address.host_str() == Some(HOOKS_HOST) && address.port().is_none();
+        let api_base = reqwest::Url::parse(&self.api_base);
+        let own = match api_base {
+            StdResult::Ok(base) => base.origin().is_tuple() && base.origin() == address.origin(),
+            StdResult::Err(_) => false,
+        };
+        hooks || own
+    }
+
     fn url(&self, method: &str) -> String {
         format!("{}/{method}", self.api_base)
     }
@@ -225,8 +296,8 @@ impl App {
 }
 
 /// Sends one request for `method` and hands back the body of a 2xx answer. A 429 is an error naming Slack's
-/// `Retry-After`, any other status an error naming itself; nothing is retried.
-async fn send(method: &str, request: reqwest::RequestBuilder) -> erris::Result<Vec<u8>> {
+/// `Retry-After`, any other status an error naming itself; nothing is retried. No error names the request's address.
+pub(crate) async fn send(method: &str, request: reqwest::RequestBuilder) -> erris::Result<Vec<u8>> {
     let sent = request.send().await;
     let response = without_url(sent).wrap_report(format_args!("calling Slack's {method}"))?;
     let status = response.status();
@@ -243,8 +314,8 @@ async fn send(method: &str, request: reqwest::RequestBuilder) -> erris::Result<V
     Ok(body.to_vec())
 }
 
-/// The result with its error's request address dropped: the lookup's address holds a person's email, which must not
-/// reach a log line.
+/// The result with its error's request address dropped: the lookup's address holds a person's email, and a
+/// `response_url` is itself a credential; neither may reach a log line.
 fn without_url<T>(result: std::result::Result<T, reqwest::Error>) -> std::result::Result<T, reqwest::Error> {
     match result {
         std::result::Result::Ok(value) => std::result::Result::Ok(value),
@@ -268,17 +339,17 @@ impl std::fmt::Display for Answered {
 
 impl std::error::Error for Answered {}
 
-/// Slack's code when `error`, from [`App::user_by_email`] or [`App::send_invite`], is Slack refusing the call with
-/// `ok: false`: Slack read the request and said no, so asking again the same way gets the same answer. `None` for a
-/// failure that may pass: a lost connection, a timeout, a rate limit, an HTTP error status, an unreadable answer.
-/// Context added around the error does not hide the code.
+/// Slack's code when `error`, from [`App::user_by_email`], [`App::send_invite`], [`App::respond`] or [`App::dm`], is
+/// Slack refusing the call with `ok: false`: Slack read the request and said no, so asking again the same way gets
+/// the same answer. `None` for a failure that may pass: a lost connection, a timeout, a rate limit, an HTTP error
+/// status, an unreadable answer. Context added around the error does not hide the code.
 #[must_use]
 pub fn refused(error: &erris::Report) -> Option<String> {
     error.unwrap_recursive::<Answered>().map(|answered| answered.code.clone())
 }
 
 /// `name=value` pairs joined by `&`, each value percent-encoded: a query string, or a form body.
-fn encode_pairs(pairs: &[(&str, &str)]) -> String {
+pub(crate) fn encode_pairs(pairs: &[(&str, &str)]) -> String {
     let encoded: Vec<String> = pairs.iter().map(|(name, value)| format!("{name}={}", percent_encode(value))).collect();
     encoded.join("&")
 }

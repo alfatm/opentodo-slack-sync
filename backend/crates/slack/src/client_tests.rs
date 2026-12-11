@@ -5,7 +5,7 @@ use crate::Client;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use erris::be;
 use erris::prelude::*;
@@ -18,6 +18,7 @@ const TOKEN: &str = "xoxp-1-secret-test-token";
 /// One request the stand-in received.
 #[derive(Debug, Clone)]
 struct Seen {
+    method: Method,
     /// Path and query.
     uri: String,
     authorization: Option<String>,
@@ -57,10 +58,11 @@ struct Stand {
     log: Log,
 }
 
-async fn handle(State(stand): State<Stand>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+async fn handle(State(stand): State<Stand>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
     let raw = String::from_utf8_lossy(&body).into_owned();
     let seen = Seen {
+        method,
         uri: uri.to_string(),
         authorization: header("authorization"),
         content_type: header("content-type"),
@@ -446,5 +448,46 @@ async fn a_user_name_prefers_what_slack_shows() -> erris::Result<()> {
     let seen = requests(&log);
     be::len!(seen, 4)?;
     be::sure!(seen.iter().all(|request| request.authorization.as_deref() == Some(&format!("Bearer {TOKEN}"))))?;
+    Ok(())
+}
+
+/// A permalink is a GET with the channel and the timestamp percent-encoded in the query, as the person; a message or
+/// channel Slack cannot find is `None`; any other refusal is an error naming the method and the code, without the
+/// token. Mutations: a POST, a value left unencoded (`&` splits the query), `message_ts` under another name, the
+/// token missing, `message_not_found` or `channel_not_found` an error, `missing_scope` read as `None`.
+#[tokio::test]
+async fn a_permalink_is_looked_up_as_the_person() -> erris::Result<()> {
+    let link = "https://acme.slack.com/archives/C1/p1700000000000100";
+    let (base, log) = stand_in(move |seen| {
+        match seen.uri.as_str() {
+            "/api/chat.getPermalink?channel=C%201%26x%3D1&message_ts=1700000000.000100" => {
+                ok(json!({ "ok": true, "channel": "C1", "permalink": link }))
+            }
+            "/api/chat.getPermalink?channel=CGONE&message_ts=1" => {
+                ok(json!({ "ok": false, "error": "message_not_found" }))
+            }
+            "/api/chat.getPermalink?channel=CHIDDEN&message_ts=1" => {
+                ok(json!({ "ok": false, "error": "channel_not_found" }))
+            }
+            _ => ok(json!({ "ok": false, "error": "missing_scope" })),
+        }
+    })
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    be::eq!(client.permalink("C 1&x=1", "1700000000.000100").await?, Some(link.to_owned()))?;
+    be::eq!(client.permalink("CGONE", "1").await?, None)?;
+    be::eq!(client.permalink("CHIDDEN", "1").await?, None)?;
+    let refused = be::err!(client.permalink("CSCOPE", "1").await)?;
+    be::contains!(refused.to_string(), "chat.getPermalink answered missing_scope")?;
+    for text in [refused.to_string(), format!("{refused:?}")] {
+        be::sure!(!text.contains(TOKEN), "an error carries the token: {text}")?;
+    }
+    let seen = requests(&log);
+    be::len!(seen, 4)?;
+    for request in &seen {
+        be::eq!(request.method.clone(), Method::GET)?;
+        be::eq!(request.path(), "/api/chat.getPermalink")?;
+        be::eq!(request.authorization.clone(), Some(format!("Bearer {TOKEN}")))?;
+    }
     Ok(())
 }

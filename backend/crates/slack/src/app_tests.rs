@@ -2,7 +2,7 @@
 //! request and answers as the test scripts it.
 
 use crate::app::percent_encode;
-use crate::{App, Client, OAuthGrant, dead_token};
+use crate::{App, Client, OAuthGrant, Reply, ReplyButton, dead_token};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -158,7 +158,7 @@ async fn the_authorize_url_encodes_every_value() -> erris::Result<()> {
     let app = new_app("https://slack.example/api", None)?;
     let url = app.authorize_url(REDIRECT, "é ü&/ z");
     let want = "https://slack.example/oauth/v2/authorize?client_id=123.456\
-        &user_scope=todos%3Aread%2Ctodos%3Awrite%2Cusers%3Aread\
+        &user_scope=todos%3Aread%2Ctodos%3Awrite%2Cusers%3Aread%2Cstars%3Aread\
         &redirect_uri=https%3A%2F%2Fsync.example%2Fslack%2Fcallback%3Ffrom%3Da%20b%26x%3D%2Fy\
         &state=%C3%A9%20%C3%BC%26%2F%20z";
     be::eq!(url.as_str(), want)?;
@@ -432,6 +432,148 @@ async fn a_refusal_is_told_from_a_failure_that_may_pass() -> erris::Result<()> {
     for failed in [&outage, &limited, &unreachable] {
         be::none!(crate::refused(failed), "{failed:?} read as Slack's refusal")?;
     }
+    Ok(())
+}
+
+fn reply_with_buttons() -> Reply {
+    Reply {
+        text: "Task *Ship it* created & due today".into(),
+        buttons: vec![
+            ReplyButton { text: "Done".into(), action_id: "complete".into(), value: "task-7".into(), url: None },
+            ReplyButton {
+                text: "Open".into(),
+                action_id: "open".into(),
+                value: "ignored".into(),
+                url: Some("https://todo.example/t/7?x=1&y=2".into()),
+            },
+        ],
+        replace_original: false,
+    }
+}
+
+fn reply_blocks_with_buttons() -> Value {
+    json!([
+        { "type": "section", "text": { "type": "mrkdwn", "text": "Task *Ship it* created & due today" } },
+        {
+            "type": "actions",
+            "elements": [
+                {
+                    "type": "button", "text": { "type": "plain_text", "text": "Done" }, "action_id": "complete",
+                    "value": "task-7"
+                },
+                {
+                    "type": "button", "text": { "type": "plain_text", "text": "Open" }, "action_id": "open",
+                    "url": "https://todo.example/t/7?x=1&y=2"
+                }
+            ]
+        }
+    ])
+}
+
+/// A reply goes to the `response_url` as an ephemeral message with exactly the text, a section and, only with
+/// buttons, one actions block (a link button with its `url` and no `value`), `replace_original` as asked, and no
+/// token; an address off `hooks.slack.com` and off the API's own origin is refused without a request, as is `http`
+/// to Slack's host; Slack's `ok: false` and a 500 are errors; a bare `ok` answer is a success; no error names the
+/// address. Mutations: `response_type` missing or `in_channel`, an empty actions block without buttons, a link button
+/// sending its `value`, `replace_original` fixed, the bot token sent along, the host check dropped or matched by
+/// prefix, suffix or substring, `http` let through to Slack's host, a port or another host on the API's address let
+/// through, `ok: false` read as sent, the address in an error.
+#[tokio::test]
+async fn a_reply_goes_only_to_slacks_response_url() -> erris::Result<()> {
+    let (base, log) = stand_in(|seen| {
+        match seen.path() {
+            "/api/hooks/T1/plain-secret-hook" => ok(json!("ok")),
+            "/api/hooks/T1/expired-secret-hook" => refused("expired_url"),
+            "/api/hooks/T1/broken-secret-hook" => {
+                Answer { status: StatusCode::INTERNAL_SERVER_ERROR, retry_after: None, body: json!({}) }
+            }
+            _ => ok(json!({ "ok": true })),
+        }
+    })
+    .await?;
+    let app = new_app(&base, Some(BOT_TOKEN))?;
+    let hook = format!("{base}hooks/T1/good-secret-hook");
+    app.respond(&hook, &reply_with_buttons()).await?;
+    let plain = Reply { text: "Saved.".into(), buttons: Vec::new(), replace_original: true };
+    app.respond(&format!("{base}hooks/T1/plain-secret-hook"), &plain).await?;
+
+    let expired = be::err!(app.respond(&format!("{base}hooks/T1/expired-secret-hook"), &plain).await)?;
+    be::eq!(crate::refused(&expired), Some("expired_url".to_owned()))?;
+    let broken = be::err!(app.respond(&format!("{base}hooks/T1/broken-secret-hook"), &plain).await)?;
+    be::contains!(broken.to_string(), "500")?;
+
+    let seen = requests(&log);
+    be::len!(seen, 4)?;
+    let first = be::some!(seen.first())?;
+    be::eq!(first.method.clone(), Method::POST)?;
+    be::eq!(first.uri.as_str(), "/api/hooks/T1/good-secret-hook")?;
+    be::eq!(first.content_type.as_deref(), Some("application/json; charset=utf-8"))?;
+    let want = json!({
+        "response_type": "ephemeral",
+        "replace_original": false,
+        "text": "Task *Ship it* created & due today",
+        "blocks": reply_blocks_with_buttons()
+    });
+    be::eq!(first.body.clone(), want)?;
+    let second = be::some!(seen.get(1))?;
+    let want = json!({
+        "response_type": "ephemeral",
+        "replace_original": true,
+        "text": "Saved.",
+        "blocks": [{ "type": "section", "text": { "type": "mrkdwn", "text": "Saved." } }]
+    });
+    be::eq!(second.body.clone(), want)?;
+    for request in &seen {
+        be::eq!(request.authorization.clone(), None)?;
+    }
+
+    let same_server_by_name = format!("{}hooks/T1/name-secret-hook", base.replace("127.0.0.1", "localhost"));
+    let elsewhere = [
+        "https://evil.example/hooks/elsewhere-secret-hook",
+        "http://hooks.slack.com/actions/T1/http-secret-hook",
+        "https://hooks.slack.com.evil.example/actions/suffix-secret-hook",
+        "https://evil.example/?next=https://hooks.slack.com/actions/query-secret-hook",
+        "https://hooks.slack.com@evil.example/actions/userinfo-secret-hook",
+        "https://hooks.slack.com:8443/actions/port-secret-hook",
+        "not an address secret-hook",
+        same_server_by_name.as_str(),
+    ];
+    let mut failures = vec![expired, broken];
+    for address in elsewhere {
+        let refused = be::err!(app.respond(address, &plain).await, "a reply went to {address}")?;
+        failures.push(refused);
+    }
+    be::len!(requests(&log), 4, "a reply was sent to an address off Slack's host")?;
+    for failed in &failures {
+        keeps_out(failed, &["secret-hook", "evil", BOT_TOKEN])?;
+    }
+    Ok(())
+}
+
+/// A direct message goes as the bot to the person's id with the reply's text and blocks and no `response_type`;
+/// without a bot token nothing is sent. Mutations: `response_type` or `replace_original` sent along, the blocks
+/// differing from a reply's, the channel not the person's id, the request made without a bot token.
+#[tokio::test]
+async fn a_direct_message_carries_the_replys_blocks() -> erris::Result<()> {
+    let (base, log) = stand_in(|_| ok(json!({ "ok": true, "channel": "D1", "ts": "1700000000.000100" }))).await?;
+    let app = new_app(&base, Some(BOT_TOKEN))?;
+    app.dm("U1", &reply_with_buttons()).await?;
+    let seen = requests(&log);
+    be::len!(seen, 1)?;
+    let first = be::some!(seen.first())?;
+    be::eq!(first.uri.as_str(), "/api/chat.postMessage")?;
+    be::eq!(first.authorization.clone(), Some(format!("Bearer {BOT_TOKEN}")))?;
+    let want = json!({
+        "channel": "U1",
+        "text": "Task *Ship it* created & due today",
+        "blocks": reply_blocks_with_buttons()
+    });
+    be::eq!(first.body.clone(), want)?;
+
+    let (base, log) = stand_in(|_| ok(json!({ "ok": true }))).await?;
+    let without_bot = be::err!(new_app(&base, None)?.dm("U1", &reply_with_buttons()).await)?;
+    be::contains!(without_bot.to_string(), "chat.postMessage")?;
+    be::len!(requests(&log), 0)?;
     Ok(())
 }
 

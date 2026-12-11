@@ -1,5 +1,6 @@
-//! The client and Slack's JSON shapes for the three methods it calls.
+//! The client and Slack's JSON shapes for the methods it calls with a person's token.
 
+use crate::app::{encode_pairs, send};
 use erris::prelude::*;
 use model::{SlackTodo, TodoSource, TodoStatus, TodoUpdate};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
@@ -128,6 +129,29 @@ impl Client {
             .map(|name| name.trim().to_owned())
             .find(|name| !name.is_empty());
         Ok(name)
+    }
+
+    /// The web address of a message (`chat.getPermalink`), or `None` when Slack answers `message_not_found` or
+    /// `channel_not_found`: the message was deleted, or the person cannot see its channel.
+    pub async fn permalink(&self, channel_id: &str, message_ts: &str) -> erris::Result<Option<String>> {
+        const METHOD: &str = "chat.getPermalink";
+        let query = encode_pairs(&[("channel", channel_id), ("message_ts", message_ts)]);
+        let url = format!("{}/{METHOD}?{query}", self.base);
+        let request = self.http.get(url).header(AUTHORIZATION, self.authorization.clone());
+        let body = send(METHOD, request).await?;
+        let answer: PermalinkAnswer =
+            serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {METHOD} answer"))?;
+        if !answer.ok {
+            let code = answer.error.unwrap_or_else(|| "no error code".to_owned());
+            if code == "message_not_found" || code == "channel_not_found" {
+                return Ok(None);
+            }
+            return Err(erris::report!("{METHOD} answered {code}"));
+        }
+        let Some(permalink) = answer.permalink.filter(|link| !link.is_empty()) else {
+            return Err(erris::report!("{METHOD} answered ok without a permalink"));
+        };
+        Ok(Some(permalink))
     }
 
     /// A new manual to-do titled `title` (Slack takes 1 to 500 characters), due at `date_due` (unix seconds) or
@@ -328,6 +352,16 @@ struct ProfileWire {
     display_name: Option<String>,
     #[serde(default)]
     real_name: Option<String>,
+}
+
+/// The answer of `chat.getPermalink`.
+#[derive(Deserialize)]
+struct PermalinkAnswer {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    permalink: Option<String>,
 }
 
 /// The fields every answer carries: whether it is a success, and Slack's code when it is not.
