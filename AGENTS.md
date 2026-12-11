@@ -1,7 +1,8 @@
 # opentodo-slack-sync
 
-Keeps one person's Slack To-dos tab and their OpenTodo tasks in step. It holds no database: the pair of a
-to-do and a task is the task's `origin`, and the state last seen in Slack is a custom field of the task.
+Keeps each connected person's Slack To-dos tab and their OpenTodo tasks in step. The pair of a to-do and a task
+is the task's `origin`, and the state last seen in Slack is a custom field of the task; the database holds only
+who connected which Slack user to which OpenTodo account, with both tokens sealed.
 
 ## Layout
 
@@ -11,7 +12,8 @@ A Rust workspace, crates flat under `backend/crates`, each depending only on the
 |---|---|---|
 | `server` | the binary `opentodo-slack-sync`: configuration, the polling loop, the health endpoint | all |
 | `sync` | the reconciliation of one pass: pure, no network, no clock of its own | `model` |
-| `slack` | the Slack `todos.*` Web API client | `model` |
+| `store` | PostgreSQL: connections, pending sign-ins, invitations; tokens sealed with the service's key | nothing |
+| `slack` | the Slack Web API: a person's `todos.*`, the app's OAuth exchange and the bot's invitation | `model` |
 | `opentodo` | the OpenTodo REST client | `model` |
 | `model` | the types the others share | nothing |
 
