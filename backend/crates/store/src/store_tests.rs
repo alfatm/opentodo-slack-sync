@@ -1,7 +1,7 @@
 //! Tests of [`crate::Store`]. The `Debug` ones are pure; the rest need PostgreSQL (`just test-db`), each in a
 //! schema of its own so they run in parallel.
 
-use crate::{Connection, NewConnection, PendingSlack, Store};
+use crate::{Connection, NewConnection, PairMemory, PendingSlack, Store};
 use aws_lc_rs::rand;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -319,5 +319,88 @@ async fn a_pending_sign_in_can_be_peeked_without_taking_it() -> erris::Result<()
         .execute(&store.pool)
         .await?;
     be::none!(store.peek_pending(&expired).await?)?;
+    Ok(())
+}
+
+/// A pair reads back as remembered; remembering the same to-do again replaces done, due and the task and keeps one
+/// row; no due reads back as `None`; each connection sees its own pairs only. Mutations: a plain insert (a conflict
+/// error or a second row), a column left out of the update on conflict, the read not filtered by connection, the due
+/// time stored or read as zero.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_remembered_pair_reads_back_and_is_replaced() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(1_700_000_040) }).await?;
+    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }).await?;
+    store.remember_pair(theirs.id, "Td1", "task-9", PairMemory { done: true, due: None }).await?;
+    let first = store.pair_memories(mine.id).await?;
+    be::eq!(
+        first.into_iter().collect::<Vec<_>>(),
+        vec![
+            ("Td1".to_owned(), PairMemory { done: false, due: Some(1_700_000_040) }),
+            ("Td2".to_owned(), PairMemory { done: true, due: None }),
+        ]
+    )?;
+
+    store.remember_pair(mine.id, "Td1", "task-3", PairMemory { done: true, due: Some(1_800_000_000) }).await?;
+    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: false, due: Some(60) }).await?;
+    let second = store.pair_memories(mine.id).await?;
+    be::eq!(
+        second.into_iter().collect::<Vec<_>>(),
+        vec![
+            ("Td1".to_owned(), PairMemory { done: true, due: Some(1_800_000_000) }),
+            ("Td2".to_owned(), PairMemory { done: false, due: Some(60) }),
+        ]
+    )?;
+    let (task,): (String,) = sqlx::query_as("SELECT task_id FROM pair WHERE connection_id = $1 AND todo_id = 'Td1'")
+        .bind(mine.id)
+        .fetch_one(&store.pool)
+        .await?;
+    be::eq!(task, "task-3")?;
+    be::eq!(count(&store, "SELECT count(*) FROM pair").await?, 3)?;
+    be::eq!(
+        store.pair_memories(theirs.id).await?.into_iter().collect::<Vec<_>>(),
+        vec![("Td1".to_owned(), PairMemory { done: true, due: None })]
+    )?;
+    Ok(())
+}
+
+/// A connection replaced by a reconnect of the same Slack user takes its pairs with it: the new one has none and the
+/// table holds no row of the old one. Mutations: no cascade on the foreign key, the old row kept by the upsert.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_replaced_connection_takes_its_pairs_with_it() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let old = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    store.remember_pair(old.id, "Td1", "task-1", PairMemory { done: true, due: Some(60) }).await?;
+    let new = store.upsert_connection(&new_connection("U1", "O1", "b")).await?;
+    be::ne!(new.id, old.id)?;
+    be::empty!(store.pair_memories(new.id).await?)?;
+    be::empty!(store.pair_memories(old.id).await?)?;
+    be::eq!(count(&store, "SELECT count(*) FROM pair").await?, 0)?;
+    Ok(())
+}
+
+/// Remembering a to-do of a connection that does not exist is an error naming that connection as missing, and
+/// writes nothing. Mutations: no foreign key, a connection created on the way, the error not saying what is wrong.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn remembering_a_pair_of_an_unknown_connection_is_an_error() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let failed = be::err!(store.remember_pair(4242, "Td1", "task-1", PairMemory { done: false, due: None }).await)?;
+    be::contains!(format!("{failed:?}"), "connection 4242 does not exist")?;
+    be::eq!(count(&store, "SELECT count(*) FROM pair").await?, 0)?;
+    be::eq!(count(&store, "SELECT count(*) FROM connection").await?, 0)?;
+    Ok(())
+}
+
+/// The pairs of a connection that does not exist are empty, not an error. Mutation: an unknown connection refused.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn the_pairs_of_an_unknown_connection_are_empty() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    be::empty!(store.pair_memories(4242).await?)?;
     Ok(())
 }

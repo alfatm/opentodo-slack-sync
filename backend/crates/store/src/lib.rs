@@ -7,6 +7,8 @@
 //! - No token, sealed or opened, appears in an error, a log line or a `Debug` output.
 //! - A Slack sign-in waits at most 15 minutes for its OpenTodo half, by the database's clock, and is read once.
 //! - One connection per Slack user and one per OpenTodo account: a new connection replaces every row holding either.
+//! - What Slack said about each to-do on the last pass belongs to its connection: a replaced connection takes its
+//!   pairs with it, so a reconnect starts with no memory and the sync takes Slack as the truth.
 
 mod seal;
 #[cfg(test)]
@@ -19,7 +21,7 @@ use aws_lc_rs::rand;
 use erris::prelude::*;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -98,6 +100,15 @@ impl std::fmt::Debug for PendingSlack {
             .field("slack_team_id", &self.slack_team_id)
             .finish_non_exhaustive()
     }
+}
+
+/// What Slack said about one to-do on the last pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairMemory {
+    /// The to-do was completed.
+    pub done: bool,
+    /// Its due time in unix seconds, to the minute; `None` when it had none.
+    pub due: Option<i64>,
 }
 
 /// The service's database and the key its tokens are sealed with. Cheap to clone: clones share the pool.
@@ -341,6 +352,54 @@ impl Store {
         .execute(&self.pool)
         .await
         .wrap_report(format_args!("recording the invitation of OpenTodo user {opentodo_user_id}"))?;
+        Ok(())
+    }
+
+    /// The memory of every to-do of a connection, by Slack to-do id. Empty for a connection that has none or does not
+    /// exist.
+    pub async fn pair_memories(&self, connection_id: i64) -> erris::Result<BTreeMap<String, PairMemory>> {
+        let rows: Vec<(String, bool, Option<i64>)> =
+            sqlx::query_as("SELECT todo_id, slack_done, slack_due FROM pair WHERE connection_id = $1")
+                .bind(connection_id)
+                .fetch_all(&self.pool)
+                .await
+                .wrap_report(format_args!("reading the to-dos of connection {connection_id}"))?;
+        Ok(rows.into_iter().map(|(todo_id, done, due)| (todo_id, PairMemory { done, due })).collect())
+    }
+
+    /// Remembers what Slack said about a to-do and which task it is paired with; a second call for the same to-do of
+    /// the same connection replaces the first (the task id too). A connection id that does not exist is an error
+    /// saying so, and nothing is written: a pair never outlives or precedes its connection.
+    pub async fn remember_pair(
+        &self,
+        connection_id: i64,
+        todo_id: &str,
+        task_id: &str,
+        memory: PairMemory,
+    ) -> erris::Result<()> {
+        let written = sqlx::query(
+            "INSERT INTO pair (connection_id, todo_id, task_id, slack_done, slack_due) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (connection_id, todo_id) DO UPDATE SET task_id = EXCLUDED.task_id, \
+             slack_done = EXCLUDED.slack_done, slack_due = EXCLUDED.slack_due, updated_at = now()",
+        )
+        .bind(connection_id)
+        .bind(todo_id)
+        .bind(task_id)
+        .bind(memory.done)
+        .bind(memory.due)
+        .execute(&self.pool)
+        .await;
+        let unknown_connection = written
+            .as_ref()
+            .err()
+            .and_then(sqlx::Error::as_database_error)
+            .is_some_and(|error| error.is_foreign_key_violation());
+        let context = if unknown_connection {
+            format!("remembering to-do {todo_id}: connection {connection_id} does not exist")
+        } else {
+            format!("remembering to-do {todo_id} of connection {connection_id}")
+        };
+        written.wrap_report(context)?;
         Ok(())
     }
 }
