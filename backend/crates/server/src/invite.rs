@@ -79,7 +79,7 @@ impl Inviter {
         let slack_user = match looked_up {
             Ok(slack_user) => slack_user,
             Err(report) => {
-                let refused = slack::refused(&report);
+                let refused = slack::refused(&report).filter(|code| about_the_person(code));
                 match refused {
                     Some(code) => self.record_refused(store, opentodo_user, None, &code, &report).await,
                     None => {
@@ -112,7 +112,7 @@ impl Inviter {
         };
         let sent = self.app.send_invite(&slack_user, MESSAGE, BUTTON, &self.connect_url).await;
         if let Err(report) = sent {
-            let refused = slack::refused(&report);
+            let refused = slack::refused(&report).filter(|code| about_the_person(code));
             match refused {
                 Some(code) => self.record_refused(store, opentodo_user, Some(&slack_user), &code, &report).await,
                 None => {
@@ -190,4 +190,13 @@ pub async fn run(inviter: Inviter, store: Store, period: Duration, mut stop: wat
             _ = stop.changed() => running = false,
         }
     }
+}
+
+/// Whether Slack's refusal is about this one person. A refusal of the bot itself (its token revoked, a scope
+/// missing) would otherwise mark everybody as handled, twenty a round, and nobody would ever be invited.
+fn about_the_person(code: &str) -> bool {
+    !matches!(
+        code,
+        "invalid_auth" | "not_authed" | "token_revoked" | "token_expired" | "account_inactive" | "missing_scope"
+    )
 }

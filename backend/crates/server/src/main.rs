@@ -69,7 +69,9 @@ async fn run(env: &Env) -> erris::Result<()> {
 
     // No pass finished for three periods is a stall worth a restart; one failed round is the database being away.
     let poll_seconds = env.poll_seconds.max(5);
-    let stale_after = i64::try_from(poll_seconds.saturating_mul(3).saturating_add(60)).unwrap_or(i64::MAX);
+    // The longest one pass may take (fleet's timeout) is inside the window, or a single slow person would read as a
+    // stall.
+    let stale_after = i64::try_from(poll_seconds.saturating_mul(3).saturating_add(240)).unwrap_or(i64::MAX);
     let last_round = Arc::new(AtomicI64::new(0));
     let health = web::Health { last_round: Arc::clone(&last_round), stale_after };
     let routes = web::router(

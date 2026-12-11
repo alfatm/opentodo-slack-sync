@@ -1,23 +1,34 @@
-# The Slack app whose user token opentodo-slack-sync runs with. Create it at https://api.slack.com/apps:
-# Create New App -> From a manifest -> pick the workspace -> paste this file. Then Install App -> Install to
-# Workspace, and take the "User OAuth Token" (xoxp-...) as SLACK_TOKEN.
+# The Slack app of opentodo-slack-sync. Create it at https://api.slack.com/apps: Create New App -> From a
+# manifest -> pick the workspace -> paste this file with your host in the redirect URL. Then:
+#   Basic Information -> App Credentials: Client ID and Client Secret  -> SLACK_CLIENT_ID, SLACK_CLIENT_SECRET
+#   Install App -> Install to Workspace: Bot User OAuth Token (xoxb-…) -> SLACK_BOT_TOKEN
+# Nobody copies a user token: each person allows the app on the connect page, and the service keeps their token.
 #
-# No bot user, no events, no redirect URL: the service only calls todos.list, todos.create, todos.update and
-# users.info for the person who installed the app. After a change of scopes: Install App -> Reinstall to
-# Workspace, or the token keeps its old scopes.
+# After a change of scopes: Install App -> Reinstall to Workspace, and people connect again for new user scopes.
 display_information:
   name: OpenTodo Sync
-  description: Keeps my Slack To-dos and my OpenTodo tasks in step
+  description: Keeps Slack To-dos and OpenTodo tasks in step
+features:
+  bot_user:
+    display_name: OpenTodo Sync
+    always_online: false
 oauth_config:
+  redirect_urls:
+    - https://todo.example.com/api/slack-sync/slack/callback
   scopes:
+    # What a person allows: their own to-dos, and names for the mentions in them.
     user:
       - todos:read
       - todos:write
-      # Optional: with it a mention in a task's title reads as the person's name, without it as the user id.
       - users:read
+    # What the bot does: finds a person by the email of their OpenTodo account and writes them the invitation.
+    bot:
+      - chat:write
+      - users:read
+      - users:read.email
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false
-  # The service holds one long-lived token and never refreshes it: with rotation on, the token would expire
-  # after 12 hours.
+  # The service keeps long-lived tokens and never refreshes them: with rotation on, they would expire after
+  # 12 hours.
   token_rotation_enabled: false

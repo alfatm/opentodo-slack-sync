@@ -20,7 +20,7 @@
 //! | Route | Answer |
 //! |---|---|
 //! | `GET /healthz` | 200 while the process runs |
-//! | `GET /readyz` | 200 while the sync loop finished a pass or a round within three periods and a minute, else 503 |
+//! | `GET /readyz` | 200 while the sync loop finished a pass or a round within three periods and four minutes, else 503 |
 //! | `GET {BASE}/connect`, `connect.js`, `connect.css` | the page, its script and its style |
 //! | `GET {BASE}/status` | `{"slack": true, "slack_user": name}` for a live Slack half, else `{"slack": false}` |
 //! | `GET {BASE}/slack/start` | a redirect to Slack's authorization, with a fresh state in a cookie |
@@ -197,7 +197,7 @@ async fn secure_headers(mut response: Response) -> Response {
     response
 }
 
-/// 200 while sync passes keep finishing; 503 before the first one and once none has for three periods and a minute.
+/// 200 while sync passes keep finishing; 503 before the first one and once none has for three periods and four minutes.
 async fn ready(State(health): State<Health>) -> StatusCode {
     let age = Timestamp::now().as_second().saturating_sub(health.last_round.load(Ordering::Relaxed));
     if age <= health.stale_after { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }

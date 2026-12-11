@@ -1,27 +1,44 @@
 # opentodo-slack-sync
 
-Keeps one person's Slack **To-dos** tab and their [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) tasks in
+Keeps each person's Slack **To-dos** tab and their [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) tasks in
 step: a to-do saved in Slack becomes a task, and completing or rescheduling either one moves the other.
+
+## How a person gets it
+
+1. They sign in to OpenTodo for the first time.
+2. The Slack bot writes to them: a message with the button **Подключить**.
+3. The button opens the connect page: **Allow** in Slack, then **Завершить подключение**.
+4. From then on their to-dos and tasks follow each other.
 
 ## Why it looks like this
 
 - **Slack's to-dos API works for one user at a time.** `todos.list`, `todos.create` and `todos.update` take a
-  user token and act on the person who authorised it, so one instance serves one person.
-- **No database.** The pair of a to-do and a task is the task's `origin` (`import` / `slack` / the to-do's id). What
-  Slack said on the last pass is kept in one global custom text field of the task, because Slack keeps no
-  modification time: without that memory "completed in OpenTodo" and "reopened in Slack" look the same. The price
-  is one visible field on every task.
+  user token and act on the person who authorised it. No bot or admin token reads another person's to-dos, so
+  each person allows the app once; that click cannot be removed.
+- **The connect page lives on OpenTodo's own origin**, under `/api/slack-sync/`. OpenTodo hands an API token
+  only to its signed-in user; a page of the same origin can ask for one in the person's browser, so nobody copies
+  a token by hand. The price: this service receives OpenTodo's cookies on its requests and must be trusted like
+  OpenTodo itself. It reads only its own two cookies. The path is under `/api/` because OpenTodo's service worker
+  answers every other navigation itself.
+- **OpenTodo's OAuth was not usable**: its tokens work on the MCP endpoint only, and each person would have to
+  switch on "Let AI apps and agents change my tasks" by hand.
+- **The database holds connections, not tasks.** Who connected which Slack user to which OpenTodo account, both
+  tokens sealed with the service's key (AES-256-GCM), and who was invited. The pair of a to-do and a task is
+  still the task's `origin`, and what Slack said on the last pass is one global custom text field of the task,
+  because Slack keeps no modification time. The price is one visible field on every task.
 - **Polling, both sides.** Slack has no event for a to-do; reading both lists on every pass is simpler than a
   stream on one of them and loses nothing.
-- **One instance per person.** Two at once can each make a task for the same new to-do, so a deployment runs one
-  replica and stops the old one before it starts the new.
-- **On doubt, nothing.** The service never deletes a task and never completes a to-do it is unsure about.
+- **One replica.** Two at once can each make a task for the same new to-do and each send the same invitation, so
+  a deployment stops the old pod before it starts the new.
+- **On doubt, nothing.** The service never deletes a task and never completes a to-do it is unsure about. A
+  connection is switched off only after its token was refused in three rounds in a row, and never in a round
+  where everybody's was: that is an outage, not a revoked token.
 
 ## What a pass does
 
 | Situation | Result |
 |---|---|
-| A pending or snoozed to-do without a task | a task in the project, with the due time and a link to the message. Its title is the first line of the message, at most 200 characters, with Slack's link and mention markup read as text; a longer message is the task's description in full |
+| A pending or snoozed to-do without a task | a task in the person's project, with the due time and a link to the message. Its title is the first line of the message, at most 200 characters, with Slack's link and mention markup read as text; a longer message is the task's description in full |
 | A completed to-do without a task | nothing |
 | Completed or reopened in Slack | the task follows |
 | Completed or reopened in OpenTodo | the to-do follows |
@@ -42,51 +59,63 @@ Limits:
 - A task purged from the Trash while its to-do is still pending is made again.
 - A snooze is not carried over: a snoozed to-do counts as pending.
 - A Slack due time inside the repeated hour of a clock change moves one hour earlier once.
-- Every pass lists all of the person's to-dos, completed ones included, 50 to a request, and waits out Slack's
+- Every pass lists all of a person's to-dos, completed ones included, 50 to a request, and waits out Slack's
   rate limit; with thousands of them a pass takes minutes.
 - When Slack refuses a change made in OpenTodo, the task keeps it, the log names the refusal on every pass, and
   what Slack itself changes still reaches the task.
 - A to-do in a status this build does not know is passed by, with a warning.
 - A task trashed while in the Inbox leaves its to-do as it is.
 - When the Trash completed a to-do but the task could not be told so, a later reopening in Slack is undone once.
+- A token OpenTodo made for a connection that was later replaced stays in the person's API tokens until they
+  delete it.
 
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SLACK_TOKEN` | required | a user token (`xoxp-…`) with the scopes `todos:read` and `todos:write`, and `users:read` for names in mentions |
+| `DATABASE_URL` | required | PostgreSQL; a database of its own |
+| `ENCRYPTION_KEY` | required | 32 random bytes in base64 (`openssl rand -base64 32`); losing it loses every connection |
+| `PUBLIC_URL` | required | the origin people open OpenTodo at, e.g. `https://todo.example.com` |
+| `OPENTODO_URL` | required | the address this service reaches OpenTodo at; may be an internal one |
+| `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` | required | the Slack app, see [slack-app-manifest.yaml](slack-app-manifest.yaml) |
+| `SLACK_BOT_TOKEN` | unset | the bot token (`xoxb-…`); with `OPENTODO_ADMIN_TOKEN` it turns invitations on |
+| `OPENTODO_ADMIN_TOKEN` | unset | an API token of the owner or an admin with the scope `admin`: lists the accounts to invite |
+| `INVITE_SECONDS` | `300` | seconds between invitation rounds, at least 60; a round invites at most 20 people |
 | `SLACK_API_URL` | `https://slack.com/api` | |
-| `OPENTODO_URL` | required | the server's address, e.g. `https://todo.example.com` |
-| `OPENTODO_TOKEN` | required | an API token of the account (Settings → Integrations → API tokens, full access) |
-| `OPENTODO_PROJECT` | `Slack` | the project new tasks are made in; made when missing |
+| `SLACK_AUTHORIZE_URL` | `https://slack.com/oauth/v2/authorize` | |
+| `OPENTODO_PROJECT` | `Slack` | the project new tasks are made in, in each person's account; made when missing |
 | `OPENTODO_FIELD` | `Slack sync` | the global text field of the memory; made when missing |
 | `TIMEZONE` | `UTC` | the IANA zone a Slack due time is written in on a task |
 | `DEFAULT_DUE_TIME` | `09:00` | the wall time a date-only task due stands for in Slack |
-| `POLL_SECONDS` | `60` | seconds between passes; fewer than 5 counts as 5 |
-| `DRY_RUN` | `false` | log what a pass would send and send nothing |
-| `LISTEN` | `0.0.0.0:8080` | the health endpoint |
+| `POLL_SECONDS` | `60` | seconds between rounds; fewer than 5 counts as 5 |
+| `DRY_RUN` | `false` | log what every pass and invitation round would send, and send nothing |
+| `LISTEN` | `0.0.0.0:8080` | |
 | `LOG` | `info` | a `tracing` filter directive; `debug` also shows what was left alone and why |
 
-## Commands
+## What it serves
 
-| Command | Does |
+| Address | What |
 |---|---|
-| `opentodo-slack-sync run` | passes on a timer until stopped |
-| `opentodo-slack-sync once` | one pass; with `DRY_RUN=true` a preview |
-| `opentodo-slack-sync probe` | lists the to-dos through the live API: checks the token and `todos:read` |
-| `opentodo-slack-sync probe --write` | also makes a to-do and completes it: checks `todos:write` |
+| `/api/slack-sync/connect` | the connect page |
+| `/api/slack-sync/slack/callback` | the redirect URL of the Slack app |
+| `/healthz` | 200 while the process runs |
+| `/readyz` | 503 before the first pass and once none has finished for three periods and four minutes |
 
-`/healthz` answers 200 while the process runs; `/readyz` answers 503 before the first pass and once none has read
-both sides for three periods and a minute.
+The reverse proxy in front of OpenTodo sends `/api/slack-sync/` to this service and everything else to OpenTodo.
 
 ## First start
 
-1. Create a Slack app from [slack-app-manifest.yaml](slack-app-manifest.yaml) (the user scopes `todos:read` and
-   `todos:write`), install it to the workspace and take the User OAuth Token.
-2. `probe`, then `probe --write`.
-3. `once` with `DRY_RUN=true` and read what it would create.
-4. `run`.
+1. Create the Slack app from [slack-app-manifest.yaml](slack-app-manifest.yaml) with your host in its redirect
+   URL, and install it to the workspace: that gives the client id and secret and the bot token.
+2. Start the service without `SLACK_BOT_TOKEN`: nobody is invited yet. Open `/api/slack-sync/connect` yourself and
+   connect; with `DRY_RUN=true` the log shows what would be made.
+3. Set `SLACK_BOT_TOKEN` and `OPENTODO_ADMIN_TOKEN`: from the next round on, every account without a connection is
+   invited once, twenty a round.
+
+A person who was invited is not invited again, and neither is one whose connection was switched off: they open
+the connect page again themselves.
 
 ## Development
 
-`mise install`, then `just check`. See [AGENTS.md](AGENTS.md).
+`mise install`, then `just check`; `just test-db` runs the tests that need PostgreSQL, in a throwaway container.
+See [AGENTS.md](AGENTS.md).
