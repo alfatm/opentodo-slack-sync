@@ -67,7 +67,8 @@ pub struct Due {
 }
 
 /// Where an OpenTodo task came from, in OpenTodo's own shape. A task of this service has `kind` `import`,
-/// `provider` `slack` and the to-do's id in `id`.
+/// `provider` `slack` and in `id` the key of its message (`message:<channel>:<ts>`) or, for a to-do of no message,
+/// the to-do's id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub kind: String,
