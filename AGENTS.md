@@ -11,7 +11,7 @@ A Rust workspace, crates flat under `backend/crates`, each depending only on the
 
 | Crate | Holds | Depends on |
 |---|---|---|
-| `server` | the binary `opentodo-slack-sync`: configuration, the polling loop, the health endpoint | all |
+| `server` | the binary `opentodo-slack-sync`: configuration, the commands people send from Slack, the watch of OpenTodo, the connect pages, invitations | all |
 | `sync` | the reconciliation of one pass: pure, no network, no clock of its own | `model` |
 | `store` | PostgreSQL: connections, pending sign-ins, invitations; tokens sealed with the service's key | nothing |
 | `slack` | the Slack Web API: a person's `todos.*`, the app's OAuth exchange and the bot's invitation | `model` |

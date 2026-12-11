@@ -15,7 +15,9 @@ Turns Slack messages into [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) ta
 | completes or reschedules a to-do in Slack | nothing until **Sync** or **Sync all** |
 
 To get there, a person connects once: the bot writes to them after their first sign-in to OpenTodo, with a button
-to the connect page: **Allow** in Slack, then **Завершить подключение**.
+to the connect page: **Allow** in Slack, then **Завершить подключение**. Their to-dos and tasks are brought in
+step once right after that. When somebody else's sync is running, a person's own waits its turn and the bot says
+so.
 
 ## Why it looks like this
 
@@ -67,7 +69,7 @@ A full pass, run by **Sync**, **Sync all** and a saved message, for the person w
 | Due moved or cleared on one side | the other follows; a date-only task due reaches Slack at `DEFAULT_DUE_TIME` |
 | Both sides changed the same thing | Slack wins |
 | The task is in the Trash | its to-do is completed, once; the task is never made again. Reopened in Slack afterwards, the to-do stays open; taken back out of the Trash, the task reopens it |
-| The pair has no memory (a reconnect, the upgrade from 0.2) | the task is made to match Slack; a task in the Trash leaves its to-do as it is |
+| The pair has no memory (first pairing, a reconnect) | the two are merged: done on either side becomes done on both; a due only one side has is copied to the other; two different dues: Slack's; a task in the Trash leaves its to-do as it is |
 | A Salesforce to-do changed in OpenTodo | left alone: Slack does not let it change |
 | The to-do is gone from Slack | the task is left alone |
 | Two tasks claim one to-do | the older one is the pair, the other is left alone |
@@ -78,9 +80,12 @@ Limits:
 - The link into the Slack app (`slack://…`) opens only for a person who allowed the scheme `slack` in OpenTodo:
   Settings → Integrations → Links to other apps. Until then it reads as text; the origin's web address works for
   everybody.
-- A reconnect, and the upgrade from 0.2, start without memory: on the first pass every task takes Slack's
-  state, so a change made only in OpenTodo that never reached Slack is undone once. The project `Slack` and the
-  field `Slack sync` that 0.2 made stay in the account until the person removes them.
+- A reconnect starts without memory; its pairs are merged as above, so a to-do reopened in Slack on purpose while
+  its task stayed done is completed again.
+- Between two syncs a due changed on both sides ends as OpenTodo's: the watch sends the task's due without
+  seeing Slack's.
+- When Slack refuses a change the watch sent (a Salesforce to-do, a to-do deleted in Slack), the task keeps it and
+  it is not sent again until the task changes or the person syncs.
 - A mention reads as the person's name when the token has the user scope `users:read`, and as the user id
   (`@U036D7P16HE`) without it or when the lookup fails on the pass that makes the task.
 - A task purged from the Trash while its to-do is still pending is made again.
