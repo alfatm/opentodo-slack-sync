@@ -238,21 +238,43 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
     Ok(())
 }
 
-/// An HTTP 200 with `ok: false` is an error whose text names the method and Slack's code. Mutations: `ok` not read
-/// (the answer then fails as a missing `todo` or passes as an empty list), the method or the code left out.
+/// An HTTP 200 with `ok: false` is an error whose text names the method and Slack's code, and [`crate::refused`]
+/// reads the code from it, also under added context; an `ok: false` without a code, an HTTP 500 and a 429 are no
+/// refusal. Mutations: `ok` not read (the answer then fails as a missing `todo` or passes as an empty list), the
+/// method or the code left out, a refusal of a person's call made text only (`refused` then gives `None`), a missing
+/// code or an HTTP failure read as a refusal.
 #[tokio::test]
 async fn ok_false_is_an_error_naming_the_method_and_the_code() -> erris::Result<()> {
     let (base, _) = stand_in(|seen| {
-        let code = if seen.path() == "/api/todos.update" { "todo_not_found" } else { "invalid_auth" };
-        ok(json!({ "ok": false, "error": code }))
+        let date_due = seen.field("date_due").and_then(Value::as_i64);
+        match (seen.path(), date_due) {
+            ("/api/todos.update", Some(500)) => {
+                Answer { status: StatusCode::INTERNAL_SERVER_ERROR, retry_after: None, body: json!({}) }
+            }
+            ("/api/todos.update", Some(429)) => {
+                Answer { status: StatusCode::TOO_MANY_REQUESTS, retry_after: None, body: json!({}) }
+            }
+            ("/api/todos.update", Some(_)) => ok(json!({ "ok": false })),
+            ("/api/todos.update", None) => ok(json!({ "ok": false, "error": "todo_not_found" })),
+            _ => ok(json!({ "ok": false, "error": "invalid_auth" })),
+        }
     })
     .await?;
     let client = Client::new(&base, TOKEN)?;
     let update = TodoUpdate { status: Some(TodoStatus::Completed), date_due: None };
     let failed = be::err!(client.update("T1", &update).await)?;
     be::contains!(failed.to_string(), "todos.update answered todo_not_found")?;
+    be::eq!(crate::refused(&failed), Some("todo_not_found".to_owned()))?;
+    let wrapped = be::err!(client.update("T1", &update).await.wrap_report("sending Ann's change"))?;
+    be::eq!(crate::refused(&wrapped), Some("todo_not_found".to_owned()))?;
     let failed = be::err!(client.list_all().await)?;
     be::contains!(failed.to_string(), "todos.list answered invalid_auth")?;
+    be::eq!(crate::refused(&failed), Some("invalid_auth".to_owned()))?;
+    for date_due in [1, 500, 429] {
+        let moved = TodoUpdate { status: None, date_due: Some(date_due) };
+        let failed = be::err!(client.update("T1", &moved).await)?;
+        be::none!(crate::refused(&failed), "{failed:?} read as Slack's refusal")?;
+    }
     Ok(())
 }
 

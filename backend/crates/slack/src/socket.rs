@@ -9,6 +9,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 use std::result::Result as StdResult;
+use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -33,8 +34,9 @@ pub enum Incoming {
     GlobalShortcut { callback_id: String, user_id: String, team_id: String },
     /// A button of a message the app sent.
     Button { action_id: String, value: String, user_id: String, team_id: String, response_url: Option<String> },
-    /// The person saved a message (the event `star_added` with an item of type `message`).
-    StarAdded { user_id: String, channel_id: String, message_ts: String },
+    /// The person saved a message (the event `star_added` with an item of type `message`), in the workspace
+    /// `team_id`.
+    StarAdded { user_id: String, team_id: String, channel_id: String, message_ts: String },
     /// Anything else, acknowledged and named for the log (`events_api:reaction_added`, `interactive:view_submission`,
     /// …). A frame that is no JSON is `unreadable frame`.
     Other { kind: String },
@@ -69,9 +71,10 @@ impl std::fmt::Debug for Incoming {
                     .field("response_url", &response_url.as_ref().map(|_| "…"))
                     .finish()
             }
-            Self::StarAdded { user_id, channel_id, message_ts } => {
+            Self::StarAdded { user_id, team_id, channel_id, message_ts } => {
                 f.debug_struct("StarAdded")
                     .field("user_id", user_id)
+                    .field("team_id", team_id)
                     .field("channel_id", channel_id)
                     .field("message_ts", message_ts)
                     .finish()
@@ -81,9 +84,15 @@ impl std::fmt::Debug for Incoming {
     }
 }
 
+/// How long a connection may stay silent, pings included, before it counts as gone. Slack pings an open connection
+/// every few seconds, so this much silence is a half-open connection, which would otherwise look alive for good.
+const IDLE_LIMIT: Duration = Duration::from_secs(120);
+
 /// An open Socket Mode connection. `Debug` names nothing: the address it was opened at carries a ticket.
 pub struct Socket {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// Silence after which [`Socket::next`] gives the connection up.
+    idle_limit: Duration,
 }
 
 impl std::fmt::Debug for Socket {
@@ -122,17 +131,24 @@ impl Socket {
             tokio::time::timeout(CALL_TIMEOUT, tokio_tungstenite::connect_async(answer.url.as_str())).await;
         let connected = connecting.wrap_report("opening the Socket Mode connection timed out")?;
         let (stream, _response) = connected.wrap_report("opening the Socket Mode connection")?;
-        Ok(Self { stream })
+        Ok(Self { stream, idle_limit: IDLE_LIMIT })
+    }
+
+    /// The silence after which [`Socket::next`] gives the connection up, in place of 120 s, so a test need not wait.
+    #[cfg(test)]
+    pub(crate) fn set_idle_limit(&mut self, limit: Duration) {
+        self.idle_limit = limit;
     }
 
     /// The next thing a person did. Every envelope that carries an `envelope_id` is acknowledged before this returns
     /// it, whatever its type, so Slack never retries it and the person never sees a timeout. `Ok(None)`: Slack closed
-    /// the socket or asked to reconnect — the caller connects again. `hello` and pings are handled inside.
+    /// the socket or asked to reconnect, or nothing at all (not even a ping) arrived for 120 s — the caller connects
+    /// again. `hello` and pings are handled inside.
     ///
     /// A payload this build cannot read is [`Incoming::Other`], never an error: one odd payload must not take the
     /// socket down. An error is the connection itself failing.
     pub async fn next(&mut self) -> erris::Result<Option<Incoming>> {
-        while let Some(read) = self.stream.next().await {
+        while let Some(read) = self.read().await {
             let message = match read {
                 StdResult::Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                     return Ok(None);
@@ -157,6 +173,17 @@ impl Socket {
             }
         }
         Ok(None)
+    }
+
+    /// The next frame, or `None` when the stream ended or stayed silent past the idle limit.
+    async fn read(&mut self) -> Option<StdResult<Message, tungstenite::Error>> {
+        let waited = tokio::time::timeout(self.idle_limit, self.stream.next()).await;
+        let Some(read) = waited.ok() else {
+            let seconds = self.idle_limit.as_secs();
+            tracing::info!(seconds, "Socket Mode stayed silent, pings included; giving the connection up");
+            return None;
+        };
+        read
     }
 
     async fn acknowledge(&mut self, envelope_id: &str) -> erris::Result<()> {
@@ -224,12 +251,16 @@ fn interactive(payload: &Value) -> Incoming {
     })
 }
 
-/// An `events_api` payload: a saved message, anything else by the event's `type`.
+/// An `events_api` payload: a saved message, anything else by the event's `type`. The workspace is the payload's
+/// `team_id`; a saved message without one is not read.
 fn event(payload: &Value) -> Incoming {
     let event = payload.get("event").unwrap_or(&Value::Null);
     let kind = event.get("type").and_then(Value::as_str);
-    let read = match kind {
-        Some("star_added") => StarAddedWire::deserialize(event).ok().and_then(StarAddedWire::into_incoming),
+    let team_id = payload.get("team_id").and_then(Value::as_str);
+    let read = match (kind, team_id) {
+        (Some("star_added"), Some(team_id)) => {
+            StarAddedWire::deserialize(event).ok().and_then(|star| star.into_incoming(team_id))
+        }
         _ => None,
     };
     read.unwrap_or_else(|| {
@@ -361,11 +392,16 @@ struct StarMessageWire {
 
 impl StarAddedWire {
     /// `None` for an item that is not a message, or a message without its channel or timestamp.
-    fn into_incoming(self) -> Option<Incoming> {
+    fn into_incoming(self, team_id: &str) -> Option<Incoming> {
         let Self { user, item } = self;
         if item.kind != "message" {
             return None;
         }
-        Some(Incoming::StarAdded { user_id: user, channel_id: item.channel?, message_ts: item.message?.ts })
+        Some(Incoming::StarAdded {
+            user_id: user,
+            team_id: team_id.to_owned(),
+            channel_id: item.channel?,
+            message_ts: item.message?.ts,
+        })
     }
 }

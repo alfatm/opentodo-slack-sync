@@ -7,13 +7,20 @@
 //! | global shortcut `sync_all` | a full pass; a direct message with the summary |
 //! | a saved message (`star_added`) | a full pass, silently: its to-do carries the text the event does not |
 //! | button `task_done` / `task_remove` | the task is completed / moved to the Trash; the reply is replaced |
+//! | a connection just made on the connect page | a full pass, silently, so the person sees their to-dos at once |
 //!
 //! - Slack's to-do list is read only by a full pass, which the cooldown and the one-at-a-time rule of
 //!   [`crate::fleet`] bound. A pass refused by the cooldown is answered with the wait; a saved message refused by it
-//!   gets one pass at the end of the cooldown, however many more are saved meanwhile.
-//! - A person without an active connection is told to connect, with the button that opens the connect page, and
-//!   nothing else is done; a message they save is passed by.
+//!   gets one pass at the end of the cooldown, however many more are saved meanwhile. A pass that waits for another
+//!   person's is first answered that it is queued, where the person waits for an answer.
+//! - A saved message's pass that failed for any reason but a dead token is tried once more at the end of the
+//!   cooldown; a second failure is only logged.
+//! - A person without an active connection, or one acting from a workspace other than their connection's, is told
+//!   to connect, with the button that opens the connect page, and nothing else is done; a message they save is
+//!   passed by.
 //! - The buttons never touch Slack: the OpenTodo watch carries the change over.
+//! - On stop nothing new starts, a delayed pass not yet begun is dropped, and the work in flight gets a deadline to
+//!   finish and answer.
 //! - The log names the Slack and OpenTodo user ids, never a token, a reply address, a message's text or a task's
 //!   title.
 
@@ -23,10 +30,12 @@ use crate::web::BASE;
 use erris::prelude::*;
 use model::{Task, TaskPatch};
 use slack::{Incoming, Reply, ReplyButton};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use store::{Connection, Store};
 use sync::SavedMessage;
+use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinError, JoinSet};
 
 const ADD_TASK: &str = "add_task";
 const SYNC_MESSAGE: &str = "sync_message";
@@ -46,6 +55,7 @@ const ADD_FAILED: &str = "Не получилось добавить задач�
 const LOOKUP_FAILED: &str = "Не получилось. Попробуйте позже.";
 const TASK_UNAVAILABLE: &str = "Не получилось: задача недоступна.";
 const REMOVED: &str = "Убрано в корзину.";
+const QUEUED: &str = "Сверка в очереди: сейчас сверяется другой человек.";
 const DRY_RUN_NOTE: &str = "\n_Пробный запуск: ничего не создано и не отправлено._";
 
 /// Everything a person can trigger. Cheap to clone: clones share one state.
@@ -60,6 +70,10 @@ struct Inner {
     app: Arc<slack::App>,
     /// The origin people open OpenTodo at, for the links of the buttons.
     origin: String,
+    /// The work started for incoming items, delayed passes and first passes, so a stop can wait for it.
+    tasks: std::sync::Mutex<JoinSet<()>>,
+    /// Turns once, on stop: nothing new starts and a delayed pass not yet begun is dropped.
+    stop: watch::Sender<bool>,
 }
 
 /// The message a message shortcut names.
@@ -67,6 +81,20 @@ struct Message {
     channel_id: String,
     message_ts: String,
     text: String,
+}
+
+/// The Slack user an item came from and the workspace they acted in.
+#[derive(Clone, Copy)]
+struct Who<'a> {
+    user: &'a str,
+    team: &'a str,
+}
+
+/// Whether a quiet pass that fails is tried once more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    Once,
+    No,
 }
 
 /// Who asked, as far as the store can tell.
@@ -96,52 +124,99 @@ enum Ensured {
 impl Commands {
     /// `origin` is the public origin people open OpenTodo at.
     pub fn new(fleet: Arc<Fleet>, store: Store, app: Arc<slack::App>, origin: &str) -> Self {
-        Self { inner: Arc::new(Inner { fleet, store, app, origin: origin.to_owned() }) }
+        let (stop, _) = watch::channel(false);
+        let tasks = std::sync::Mutex::new(JoinSet::new());
+        Self { inner: Arc::new(Inner { fleet, store, app, origin: origin.to_owned(), tasks, stop }) }
+    }
+
+    /// Does what `incoming` asks on a task of its own, so a slow full pass never holds up the next item.
+    pub fn start(&self, incoming: Incoming) {
+        let commands = self.clone();
+        self.spawn(async move { commands.handle(incoming).await });
+    }
+
+    /// Starts the first full pass of each connection `connected` names by its Slack user id, until every sender is
+    /// gone.
+    pub async fn first_passes(self, mut connected: mpsc::UnboundedReceiver<String>) {
+        while let Some(user) = connected.recv().await {
+            let commands = self.clone();
+            self.spawn(async move { commands.first_pass(&user).await });
+        }
+    }
+
+    /// Stops: nothing new starts, a delayed pass not yet begun is dropped, and the work in flight gets `deadline` to
+    /// finish and answer; what still runs then is cut off.
+    pub async fn drain(&self, deadline: Duration) {
+        let mut tasks = {
+            let mut tasks = self.inner.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+            self.inner.stop.send_replace(true);
+            std::mem::take(&mut *tasks)
+        };
+        let finished = tokio::time::timeout(deadline, async {
+            while let Some(joined) = tasks.join_next().await {
+                ended(joined);
+            }
+        })
+        .await;
+        if finished.is_err() {
+            tracing::warn!(left = tasks.len(), seconds = deadline.as_secs(), "work still running at stop is cut off");
+            tasks.shutdown().await;
+        }
+    }
+
+    /// Runs `work` on a task of its own that [`Commands::drain`] waits for; once stopping, `work` is dropped.
+    fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.inner.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(joined) = tasks.try_join_next() {
+            ended(joined);
+        }
+        let stopping = *self.inner.stop.borrow();
+        if stopping {
+            tracing::info!("stopping: new work is not started");
+            return;
+        }
+        tasks.spawn(work);
     }
 
     /// Does what `incoming` asks and answers the person. Every failure is a warning in the log and, where the person
     /// waits for an answer, a reply saying so.
     pub async fn handle(&self, incoming: Incoming) {
         match incoming {
-            Incoming::MessageShortcut {
-                callback_id,
-                user_id,
-                team_id: _,
-                channel_id,
-                message_ts,
-                text,
-                response_url,
-            } => {
+            Incoming::MessageShortcut { callback_id, user_id, team_id, channel_id, message_ts, text, response_url } => {
                 let message = Message { channel_id, message_ts, text };
+                let asker = Who { user: &user_id, team: &team_id };
                 match callback_id.as_str() {
-                    ADD_TASK => self.add_task(&user_id, &message, &response_url).await,
-                    SYNC_MESSAGE => self.sync_message(&user_id, &message, &response_url).await,
+                    ADD_TASK => self.add_task(asker, &message, &response_url).await,
+                    SYNC_MESSAGE => self.sync_message(asker, &message, &response_url).await,
                     other => tracing::debug!(callback_id = other, slack_user = %user_id, "an unknown message shortcut"),
                 }
             }
-            Incoming::GlobalShortcut { callback_id, user_id, team_id: _ } => {
+            Incoming::GlobalShortcut { callback_id, user_id, team_id } => {
                 match callback_id.as_str() {
-                    SYNC_ALL => self.sync_all(&user_id).await,
+                    SYNC_ALL => self.sync_all(Who { user: &user_id, team: &team_id }).await,
                     other => tracing::debug!(callback_id = other, slack_user = %user_id, "an unknown global shortcut"),
                 }
             }
-            Incoming::Button { action_id, value, user_id, team_id: _, response_url } => {
+            Incoming::Button { action_id, value, user_id, team_id, response_url } => {
                 match action_id.as_str() {
                     TASK_DONE | TASK_REMOVE => {
-                        self.button(&user_id, action_id == TASK_DONE, &value, response_url.as_deref()).await;
+                        let asker = Who { user: &user_id, team: &team_id };
+                        self.button(asker, action_id == TASK_DONE, &value, response_url.as_deref()).await;
                     }
                     OPEN_TASK | CONNECT => {}
                     other => tracing::debug!(action_id = other, slack_user = %user_id, "an unknown button"),
                 }
             }
-            Incoming::StarAdded { user_id, channel_id: _, message_ts: _ } => self.star_added(&user_id).await,
+            Incoming::StarAdded { user_id, team_id, channel_id: _, message_ts: _ } => {
+                self.star_added(Who { user: &user_id, team: &team_id }).await;
+            }
             Incoming::Other { kind } => tracing::debug!(%kind, "passed by"),
         }
     }
 
-    async fn add_task(&self, user: &str, message: &Message, response_url: &str) {
+    async fn add_task(&self, asker: Who<'_>, message: &Message, response_url: &str) {
         let to = To::Response(response_url);
-        let asked = self.connection_or_answer(user, to).await;
+        let asked = self.connection_or_answer(asker, to).await;
         let Some(connection) = asked else { return };
         let mut person = self.inner.fleet.person(connection.id).await;
         let ensured = self.ensure_task(&connection, &mut person, message).await;
@@ -162,9 +237,9 @@ impl Commands {
         self.answer(&connection.slack_user_id, to, &reply).await;
     }
 
-    async fn sync_message(&self, user: &str, message: &Message, response_url: &str) {
+    async fn sync_message(&self, asker: Who<'_>, message: &Message, response_url: &str) {
         let to = To::Response(response_url);
-        let asked = self.connection_or_answer(user, to).await;
+        let asked = self.connection_or_answer(asker, to).await;
         let Some(connection) = asked else { return };
         let fleet = &self.inner.fleet;
         let mut person = fleet.person(connection.id).await;
@@ -179,7 +254,7 @@ impl Commands {
         let reply = match fleet.cooldown_left(&person) {
             Some(left) => wait_reply(left),
             None => {
-                let end = fleet.full_pass(&self.inner.store, &connection, &mut person).await;
+                let end = self.pass(&connection, &mut person, Some(to)).await;
                 match end {
                     PassEnd::Done(outcome) => {
                         let task = self.task_of(&connection, &mut person, message, permalink.as_deref()).await;
@@ -197,15 +272,15 @@ impl Commands {
         self.answer(&connection.slack_user_id, to, &reply).await;
     }
 
-    async fn sync_all(&self, user: &str) {
-        let asked = self.connection_or_answer(user, To::Dm).await;
+    async fn sync_all(&self, asker: Who<'_>) {
+        let asked = self.connection_or_answer(asker, To::Dm).await;
         let Some(connection) = asked else { return };
         let fleet = &self.inner.fleet;
         let mut person = fleet.person(connection.id).await;
         let reply = match fleet.cooldown_left(&person) {
             Some(left) => wait_reply(left),
             None => {
-                let end = fleet.full_pass(&self.inner.store, &connection, &mut person).await;
+                let end = self.pass(&connection, &mut person, Some(To::Dm)).await;
                 match end {
                     PassEnd::Done(outcome) => plain(self.summary(outcome)),
                     end => self.failure_reply(end),
@@ -216,55 +291,122 @@ impl Commands {
         self.answer(&connection.slack_user_id, To::Dm, &reply).await;
     }
 
-    /// A saved message: a full pass now, or one at the end of the cooldown when none is scheduled yet.
-    async fn star_added(&self, user: &str) {
-        let asked = self.asker(user).await;
+    /// A saved message: a quiet pass, tried once more when it fails.
+    async fn star_added(&self, asker: Who<'_>) {
+        let asked = self.asker(asker.user, Some(asker.team)).await;
         let Asker::Connected(connection) = asked else { return };
+        self.quiet_pass(&connection, Retry::Once, "a saved message was synced").await;
+    }
+
+    /// The first pass of a connection just made: a quiet pass.
+    async fn first_pass(&self, user: &str) {
+        let asked = self.asker(user, None).await;
+        let Asker::Connected(connection) = asked else {
+            tracing::warn!(slack_user = %user, "a connection just made could not be read; no first pass");
+            return;
+        };
+        self.quiet_pass(&connection, Retry::No, "a new connection was synced").await;
+    }
+
+    /// A full pass nobody waits for: now, or one at the end of the cooldown when none is scheduled yet. With
+    /// [`Retry::Once`], a pass that fails for any reason but a dead token is tried once more at the end of the
+    /// cooldown.
+    async fn quiet_pass(&self, connection: &Connection, retry: Retry, done: &'static str) {
         let fleet = &self.inner.fleet;
         let mut person = fleet.person(connection.id).await;
         match fleet.cooldown_left(&person) {
             None => {
-                let end = fleet.full_pass(&self.inner.store, &connection, &mut person).await;
-                tracing::debug!(slack_user = %connection.slack_user_id, ?end, "a saved message was synced");
-            }
-            Some(left) => {
-                if !person.delayed {
-                    person.delayed = true;
-                    tokio::spawn(self.clone().delayed_pass(connection.id, connection.slack_user_id.clone(), left));
+                let end = self.pass(connection, &mut person, None).await;
+                tracing::debug!(slack_user = %connection.slack_user_id, ?end, "{done}");
+                if retry == Retry::Once && failed(end) {
+                    self.schedule(connection, &mut person, Retry::No);
                 }
             }
+            Some(_) => self.schedule(connection, &mut person, retry),
         }
     }
 
+    /// One pass at the end of the person's cooldown, unless one is scheduled already.
+    fn schedule(&self, connection: &Connection, person: &mut Person, retry: Retry) {
+        if person.delayed {
+            return;
+        }
+        person.delayed = true;
+        let wait = self.inner.fleet.cooldown_left(person).unwrap_or_default();
+        let commands = self.clone();
+        let (id, user) = (connection.id, connection.slack_user_id.clone());
+        self.spawn(async move { commands.delayed_pass(id, user, wait, retry).await });
+    }
+
     /// The one pass scheduled for the end of a person's cooldown. When another pass started meanwhile, that one
-    /// already read the saved messages, and this one is not run.
-    async fn delayed_pass(self, connection_id: i64, user: String, wait: Duration) {
-        tokio::time::sleep(wait).await;
+    /// already read the saved messages, and this one is not run; on stop it is dropped.
+    async fn delayed_pass(self, connection_id: i64, user: String, wait: Duration, retry: Retry) {
+        let mut stop = self.inner.stop.subscribe();
+        let stopped = *stop.borrow_and_update();
+        if stopped {
+            return;
+        }
+        let slept = tokio::select! {
+            () = tokio::time::sleep(wait) => true,
+            _ = stop.changed() => false,
+        };
+        if !slept {
+            tracing::debug!(slack_user = %user, "stopping: a delayed pass is dropped");
+            return;
+        }
         let fleet = &self.inner.fleet;
         let mut person = fleet.person(connection_id).await;
         person.delayed = false;
         if fleet.cooldown_left(&person).is_some() {
             return;
         }
-        let asked = self.asker(&user).await;
+        let asked = self.asker(&user, None).await;
         // A connection replaced or disabled meanwhile is not passed: the new one starts on its own.
         let connection = match asked {
             Asker::Connected(connection) if connection.id == connection_id => connection,
             _ => return,
         };
-        let end = fleet.full_pass(&self.inner.store, &connection, &mut person).await;
+        let end = self.pass(&connection, &mut person, None).await;
         tracing::debug!(slack_user = %connection.slack_user_id, ?end, "the saved messages were synced");
+        if failed(end) {
+            match retry {
+                Retry::Once => self.schedule(&connection, &mut person, Retry::No),
+                Retry::No => {
+                    let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+                    tracing::warn!(%slack_user, %opentodo_user, ?end, "a quiet pass failed twice; left to the next");
+                }
+            }
+        }
+    }
+
+    /// A full pass for the person, who must be held. When another person's pass holds the service's one slot, `to`
+    /// (where the person waits for an answer) is first told that the pass is queued.
+    async fn pass(&self, connection: &Connection, person: &mut Person, to: Option<To<'_>>) -> PassEnd {
+        let fleet = &self.inner.fleet;
+        let free = fleet.pass_slot_now();
+        let slot = match free {
+            Some(slot) => slot,
+            None => {
+                if let Some(to) = to {
+                    self.answer(&connection.slack_user_id, to, &plain(QUEUED.to_owned())).await;
+                }
+                let freed = fleet.pass_slot().await;
+                let Some(slot) = freed else { return PassEnd::Failed };
+                slot
+            }
+        };
+        fleet.full_pass(&self.inner.store, connection, person, slot).await
     }
 
     /// `task_done` (`done`) or `task_remove` on the task `task_id`, with the person's own token: OpenTodo decides
     /// whether the task is theirs.
-    async fn button(&self, user: &str, done: bool, task_id: &str, response_url: Option<&str>) {
+    async fn button(&self, asker: Who<'_>, done: bool, task_id: &str, response_url: Option<&str>) {
         let Some(response_url) = response_url else {
-            tracing::warn!(slack_user = %user, "a button came without a reply address; nothing was done");
+            tracing::warn!(slack_user = %asker.user, "a button came without a reply address; nothing was done");
             return;
         };
         let to = To::Response(response_url);
-        let asked = self.connection_or_answer(user, to).await;
+        let asked = self.connection_or_answer(asker, to).await;
         let Some(connection) = asked else { return };
         let fleet = &self.inner.fleet;
         let mut person = fleet.person(connection.id).await;
@@ -380,21 +522,32 @@ impl Commands {
     }
 
     /// The person's active connection, or `None` once they were told to connect (or that the lookup failed).
-    async fn connection_or_answer(&self, user: &str, to: To<'_>) -> Option<Connection> {
-        let asked = self.asker(user).await;
+    async fn connection_or_answer(&self, asker: Who<'_>, to: To<'_>) -> Option<Connection> {
+        let asked = self.asker(asker.user, Some(asker.team)).await;
         let reply = match asked {
             Asker::Connected(connection) => return Some(connection),
             Asker::Stranger => self.connect_reply(NOT_CONNECTED),
             Asker::Unknown => plain(LOOKUP_FAILED.to_owned()),
         };
-        self.answer(user, to, &reply).await;
+        self.answer(asker.user, to, &reply).await;
         None
     }
 
-    async fn asker(&self, user: &str) -> Asker {
+    /// Who `user` is to the store. Asked from the workspace `team`, a connection made in another workspace is not
+    /// theirs there.
+    async fn asker(&self, user: &str, team: Option<&str>) -> Asker {
         let found = self.inner.store.connection_by_slack_user(user).await;
         match found {
-            Ok(Some(connection)) => Asker::Connected(connection),
+            Ok(Some(connection)) => {
+                let elsewhere = team.filter(|team| *team != connection.slack_team_id);
+                match elsewhere {
+                    Some(team) => {
+                        tracing::info!(slack_user = %user, team, "asked from a workspace other than the connection's");
+                        Asker::Stranger
+                    }
+                    None => Asker::Connected(connection),
+                }
+            }
             Ok(None) => Asker::Stranger,
             Err(report) => {
                 tracing::warn!(slack_user = %user, error = ?report, "the connection could not be read");
@@ -484,6 +637,18 @@ fn action(text: &str, action_id: &str, value: &str) -> ReplyButton {
 fn wait_reply(left: Duration) -> Reply {
     let seconds = left.as_secs().saturating_add(u64::from(left.subsec_nanos() > 0)).max(1);
     plain(format!("Сверка была только что. Повторите через {seconds} с."))
+}
+
+/// Whether a pass failed for a reason that may pass: anything but a dead token or a pass done.
+fn failed(end: PassEnd) -> bool {
+    matches!(end, PassEnd::Failed | PassEnd::RateLimited)
+}
+
+/// Logs a piece of work that ended other than by returning.
+fn ended(joined: std::result::Result<(), JoinError>) {
+    if let std::result::Result::Err(failure) = joined {
+        tracing::warn!(error = %failure, "a piece of work ended abnormally");
+    }
 }
 
 /// Whether either side refused the person's token as dead.

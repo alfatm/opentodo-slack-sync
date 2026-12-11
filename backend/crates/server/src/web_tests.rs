@@ -1,6 +1,7 @@
 //! Tests of the HTTP side. The cookie, origin and state helpers and the static routes are pure; the flow tests need
 //! PostgreSQL (`just test-db`) and run against stand-ins for Slack and OpenTodo on loopback ports.
 
+use crate::test_rig::until;
 use crate::test_support::{Log, Seen, browser, count, fresh_store, header_values, requests, serve, stand_in};
 use crate::web::{
     BASE,
@@ -26,7 +27,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
+use std::time::Duration;
 use store::{PendingSlack, Store};
+use tokio::sync::mpsc;
 
 const PUBLIC: &str = "https://todo.example.com";
 const AUTHORIZE: &str = "https://slack.example/oauth/v2/authorize";
@@ -321,7 +324,8 @@ async fn rig_at(public: &str) -> erris::Result<Rig> {
     let (opentodo_base, opentodo) = stand_in(opentodo_script).await?;
     let slack_api = format!("{slack_base}/api");
     let app = slack::App::new(&slack_api, AUTHORIZE, "CID", "client-secret", None)?;
-    let web = Web::new(store.clone(), Arc::new(app), Public::parse(public)?, opentodo_base, slack_api);
+    let (connected, _) = mpsc::unbounded_channel();
+    let web = Web::new(store.clone(), Arc::new(app), Public::parse(public)?, opentodo_base, slack_api, connected);
     let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240 };
     let base = serve(router(web, health)).await?;
     Ok(Rig { base, store, pool, slack, opentodo, client: browser()? })
@@ -672,5 +676,48 @@ async fn a_local_run_keeps_the_plain_cookies() -> erris::Result<()> {
     let status: Value =
         rig.get(&format!("{BASE}/status"), Some(&format!("__Host-sss_pending={pending_id}"))).await?.json().await?;
     be::eq!(status, json!({ "slack": false }))?;
+    Ok(())
+}
+
+/// A finished connection gets its first full pass by itself: Slack's to-dos are listed once, with the new person's
+/// token, before they ask for anything. Mutations: no pass requested at finish, the pass asked for another person,
+/// two passes.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_finished_connection_gets_its_first_pass() -> erris::Result<()> {
+    let rig = crate::test_rig::rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    let (connected, first_passes) = mpsc::unbounded_channel();
+    tokio::spawn(rig.commands.clone().first_passes(first_passes));
+    let app = slack::App::new(&rig.slack_api, AUTHORIZE, "CID", "client-secret", None)?;
+    let public = Public::parse(PUBLIC)?;
+    let web =
+        Web::new(rig.store.clone(), Arc::new(app), public, rig.opentodo_base.clone(), rig.slack_api.clone(), connected);
+    let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240 };
+    let base = serve(router(web, health)).await?;
+    let pending = PendingSlack {
+        slack_user_id: "U7".to_owned(),
+        slack_team_id: "T1".to_owned(),
+        slack_token: SLACK_USER_TOKEN.to_owned(),
+    };
+    let id = rig.store.save_pending(&pending).await?;
+
+    let finished = browser()?
+        .post(format!("{base}{BASE}/finish"))
+        .header("content-type", "application/json")
+        .header("origin", PUBLIC)
+        .header("cookie", format!("__Host-sss_pending={id}"))
+        .body(json!({ "token": GOOD_TOKEN }).to_string())
+        .send()
+        .await?;
+    be::eq!(finished.status(), reqwest::StatusCode::OK)?;
+    let listings = || {
+        let bearers: Vec<Option<String>> =
+            rig.slack_calls("todos.list").into_iter().map(|seen| seen.authorization).collect();
+        bearers
+    };
+    be::sure!(until(|| !listings().is_empty()).await, "no first pass")?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    be::eq!(listings(), vec![Some(format!("Bearer {SLACK_USER_TOKEN}"))])?;
     Ok(())
 }

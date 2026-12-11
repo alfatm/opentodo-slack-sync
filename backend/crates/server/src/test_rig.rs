@@ -116,6 +116,9 @@ fn opentodo_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
     if seen.path == "/api/v1/tasks" && seen.method == Method::GET {
         return (StatusCode::OK, json!({ "tasks": world.tasks }));
     }
+    if seen.path == "/api/v1/me" {
+        return (StatusCode::OK, json!({ "user": { "id": "O7", "email": "new@example.com", "name": "New" } }));
+    }
     if seen.path == "/api/v1/tasks" && seen.method == Method::POST {
         world.created += 1;
         let mut made = seen.body.clone();
@@ -155,6 +158,10 @@ pub struct Rig {
     pub slack: Log,
     pub opentodo: Log,
     pub world: Shared,
+    /// Slack's Web API on the stand-in.
+    pub slack_api: String,
+    /// OpenTodo on the stand-in.
+    pub opentodo_base: String,
     slack_base: String,
 }
 
@@ -182,13 +189,14 @@ pub async fn paced_rig(cooldown: Duration, pace: Duration) -> erris::Result<Rig>
     let (opentodo_base, opentodo) =
         paced_stand_in(move |seen: &Seen| opentodo_answer(&opentodo_world, seen), pace).await?;
     let api = format!("{slack_base}/api");
+    let slack_api = api.clone();
     let app = Arc::new(slack::App::new(&api, &format!("{slack_base}/authorize"), "cid", "secret", Some("xoxb-bot"))?);
     let progress = Arc::new(AtomicI64::new(0));
     let clock = Clock::default();
     let fleet = Arc::new(Fleet::new(
         Settings {
             slack_api_url: api,
-            opentodo_url: opentodo_base,
+            opentodo_url: opentodo_base.clone(),
             zone: Zone { tz: TimeZone::UTC, name: "UTC".to_owned(), default_time: civil::time(9, 0, 0, 0) },
             dry_run: false,
             cooldown,
@@ -197,7 +205,20 @@ pub async fn paced_rig(cooldown: Duration, pace: Duration) -> erris::Result<Rig>
         clock.clone(),
     ));
     let commands = Commands::new(Arc::clone(&fleet), store.clone(), app, ORIGIN);
-    Ok(Rig { store, pool, fleet, commands, clock, progress, slack, opentodo, world, slack_base })
+    Ok(Rig {
+        store,
+        pool,
+        fleet,
+        commands,
+        clock,
+        progress,
+        slack,
+        opentodo,
+        world,
+        slack_api,
+        opentodo_base,
+        slack_base,
+    })
 }
 
 impl Rig {
@@ -267,6 +288,16 @@ impl Rig {
             .await?;
         Ok(reason)
     }
+}
+
+/// Waits until `check` holds, at most 5 s; whether it held.
+pub async fn until(mut check: impl FnMut() -> bool) -> bool {
+    let mut waited = 0;
+    while !check() && waited < 100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waited += 1;
+    }
+    check()
 }
 
 /// The text of a reply or a direct message.

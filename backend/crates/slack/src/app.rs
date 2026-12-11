@@ -164,11 +164,10 @@ impl App {
         let answer: LookupAnswer =
             serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {METHOD} answer"))?;
         if !answer.ok {
-            let code = answer.error.unwrap_or_else(|| "no error code".to_owned());
-            if code == "users_not_found" {
+            if answer.error.as_deref() == Some("users_not_found") {
                 return Ok(None);
             }
-            return Err(erris::Report::from_error(Answered { method: METHOD, code }));
+            return Err(answered(METHOD, answer.error));
         }
         let Some(user) = answer.user else {
             return Err(erris::report!("{METHOD} answered ok without a user"));
@@ -228,8 +227,7 @@ impl App {
         // Slack answers a response_url with `{"ok":true}` or a bare `ok`; only a JSON refusal is one.
         let verdict: StdResult<Verdict, _> = serde_json::from_slice(&body);
         if let StdResult::Ok(Verdict { ok: false, error }) = verdict {
-            let code = error.unwrap_or_else(|| "no error code".to_owned());
-            return Err(erris::Report::from_error(Answered { method: METHOD, code }));
+            return Err(answered(METHOD, error));
         }
         Ok(())
     }
@@ -248,7 +246,7 @@ impl App {
         self.post_message(authorization, &message).await
     }
 
-    /// Sends `chat.postMessage` with `message` as its JSON arguments; Slack's refusal is an [`Answered`].
+    /// Sends `chat.postMessage` with `message` as its JSON arguments; Slack's refusal is an [`answered`] error.
     async fn post_message(&self, authorization: &HeaderValue, message: &serde_json::Value) -> erris::Result<()> {
         const METHOD: &str = "chat.postMessage";
         let body = serde_json::to_vec(message).wrap_report(format_args!("writing the arguments of {METHOD}"))?;
@@ -262,8 +260,7 @@ impl App {
         let verdict: Verdict =
             serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {METHOD} answer"))?;
         if !verdict.ok {
-            let code = verdict.error.unwrap_or_else(|| "no error code".to_owned());
-            return Err(erris::Report::from_error(Answered { method: METHOD, code }));
+            return Err(answered(METHOD, verdict.error));
         }
         Ok(())
     }
@@ -323,8 +320,8 @@ fn without_url<T>(result: std::result::Result<T, reqwest::Error>) -> std::result
     }
 }
 
-/// Slack's `ok: false` answer to one of the app's calls. It reads `<method> answered <code>`, the text
-/// [`crate::dead_token`] looks for; [`refused`] reads the code from the value.
+/// Slack's `ok: false` answer with its code, to any call of this crate. It reads `<method> answered <code>`, the
+/// text [`crate::dead_token`] looks for; [`refused`] reads the code from the value.
 #[derive(Debug)]
 struct Answered {
     method: &'static str,
@@ -339,10 +336,20 @@ impl std::fmt::Display for Answered {
 
 impl std::error::Error for Answered {}
 
-/// Slack's code when `error`, from [`App::user_by_email`], [`App::send_invite`], [`App::respond`] or [`App::dm`], is
-/// Slack refusing the call with `ok: false`: Slack read the request and said no, so asking again the same way gets
-/// the same answer. `None` for a failure that may pass: a lost connection, a timeout, a rate limit, an HTTP error
-/// status, an unreadable answer. Context added around the error does not hide the code.
+/// The error of Slack answering `method` with `ok: false` and `code`. An answer without a code says nothing about
+/// the request, so it is no refusal: [`refused`] gives `None` for it.
+pub(crate) fn answered(method: &'static str, code: Option<String>) -> erris::Report {
+    match code {
+        Some(code) => erris::Report::from_error(Answered { method, code }),
+        None => erris::report!("{method} answered no error code"),
+    }
+}
+
+/// Slack's code when `error`, from any call of [`App`] or [`crate::Client`], is Slack answering `ok: false` with a
+/// code: Slack read the request and said no. Whether asking again may help depends on the code (`ratelimited` and
+/// `internal_error` may pass, `todo_not_found` will not); that is the caller's to judge. `None` for a failure with no
+/// code: a lost connection, a timeout, an HTTP error status (a 429 included), an unreadable answer, an `ok: false`
+/// without a code. Context added around the error does not hide the code.
 #[must_use]
 pub fn refused(error: &erris::Report) -> Option<String> {
     error.unwrap_recursive::<Answered>().map(|answered| answered.code.clone())

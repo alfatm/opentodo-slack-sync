@@ -38,6 +38,11 @@ fn update(todo_id: &str, status: &str) -> (String, String) {
     (todo_id.to_owned(), status.to_owned())
 }
 
+/// The global shortcut `sync_all` of `user` in the workspace `T1`.
+fn sync_all(user: &str) -> Incoming {
+    Incoming::GlobalShortcut { callback_id: "sync_all".to_owned(), user_id: user.to_owned(), team_id: "T1".to_owned() }
+}
+
 /// A task completed in OpenTodo whose pair remembers its to-do pending: the watch sends one `todos.update` completing
 /// the to-do and remembers it done, and the next round sends nothing. A connected person without pairs costs no
 /// request, Slack's list is never read, and every round, one with nobody included, stamps the readiness time.
@@ -70,21 +75,104 @@ async fn the_watch_sends_a_task_completed_in_opentodo_to_slack_once() -> erris::
     Ok(())
 }
 
-/// Slack answering `todo_not_found` is a refusal the to-do cannot get past: the change is remembered as sent and not
-/// asked again in the next round. Mutation: a refusal treated like a failure that may pass (sent every round).
+/// Slack answering `todo_not_found` is a refusal the to-do cannot get past: nothing is remembered, and the same
+/// update is not sent in the next round; the task changing again sends its new update, and a full pass of the person
+/// lets the refused one go once more. Mutations: the refusal remembered as sent (the next full pass would then
+/// reopen the task), a refusal sent every round, a refusal never sent again after a change or a full pass, a refusal
+/// counted as a dead token.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
-async fn a_refused_update_is_remembered_and_not_sent_again() -> erris::Result<()> {
+async fn a_refused_update_is_not_remembered_and_waits_for_a_change() -> erris::Result<()> {
     let rig = rig(Duration::ZERO).await?;
     let paired = rig.connect("U1", "O1").await?;
+    rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
     rig.world().update = UpdateAnswer::Refused("todo_not_found");
     rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.watch_rounds(2).await;
+    be::eq!(rig.updates(), vec![update("T1", "completed")])?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
+
+    // The task changes again: reopened, the pair asks for nothing; completed once more, the update goes out again.
+    rig.world().tasks = vec![task("k1", "Call Bob", "T1", None)];
     rig.watch_rounds(1).await;
-    be::eq!(rig.memory(paired.id, "T1").await?, Some(DONE))?;
+    rig.world().tasks = vec![task("k1", "Call Bob", "T1", Some(6))];
+    rig.watch_rounds(2).await;
+    be::eq!(rig.updates().len(), 2)?;
+
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(rig.updates().len(), 3)?;
+    rig.watch_rounds(1).await;
+    be::eq!(rig.updates().len(), 4)?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
+    be::eq!(rig.active().await?, vec![paired.id])?;
+    Ok(())
+}
+
+/// Slack's `ok: false` with `ratelimited` is a failure that may pass, like an HTTP error: nothing is remembered, the
+/// person's other change waits, and the next round sends the first again. Mutation: every `ok: false` read as a
+/// refusal for good (the change then never sent again).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn ratelimited_as_an_answer_may_pass() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let paired = rig.connect("U1", "O1").await?;
+    rig.world().tasks.extend([task("k1", "Call Bob", "T1", Some(5)), task("k2", "Call Ann", "T2", Some(6))]);
+    rig.world().update = UpdateAnswer::Refused("ratelimited");
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T2", "k2", PENDING).await?;
     rig.watch_rounds(1).await;
     be::eq!(rig.updates(), vec![update("T1", "completed")])?;
-    be::eq!(rig.active().await?, vec![paired.id])?;
+    rig.watch_rounds(1).await;
+    be::eq!(rig.updates(), vec![update("T1", "completed"), update("T1", "completed")])?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
+    Ok(())
+}
+
+/// The regression: a task completed in OpenTodo whose to-do update Slack refused, followed by a full pass in which
+/// Slack lists the to-do unchanged, leaves the task completed; the pass sends the change again, and once Slack takes
+/// it the pair remembers it. Mutation: the refused change remembered by the watch (the pass then reads Slack's
+/// pending to-do as reopened in Slack and reopens the task).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_refused_watch_update_never_undoes_the_task() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let paired = rig.connect("U1", "O1").await?;
+    rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
+    rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
+    rig.world().update = UpdateAnswer::Refused("not_allowed");
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.watch_rounds(1).await;
+
+    rig.world().update = UpdateAnswer::Took;
+    rig.commands.handle(sync_all("U1")).await;
+    let patches = requests(&rig.opentodo).into_iter().filter(|seen| seen.path == "/api/v1/tasks/k1").count();
+    be::eq!(patches, 0)?;
+    let completed = rig.world().tasks.first().and_then(|task| task.get("completed_at").cloned());
+    be::eq!(completed, Some(serde_json::json!(5)))?;
+    be::eq!(rig.updates(), vec![update("T1", "completed"), update("T1", "completed")])?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(DONE))?;
+    Ok(())
+}
+
+/// A person something else works for (a full pass in flight) is passed by for the round instead of waited for, and
+/// the round still stamps the readiness time; the next round sends their change. Mutation: the watch waiting for the
+/// person's lock (the round hangs behind the pass).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn the_watch_passes_a_busy_person_by() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let paired = rig.connect("U1", "O1").await?;
+    rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    let busy = rig.fleet.person(paired.id).await;
+    let round = tokio::time::timeout(Duration::from_secs(5), rig.watch_rounds(1)).await;
+    be::sure!(round.is_ok(), "the round waited for a busy person")?;
+    be::empty!(rig.updates())?;
+    be::sure!(rig.progress.load(Ordering::Relaxed) > 0, "a round past a busy person stamped no readiness time")?;
+    drop(busy);
+    rig.watch_rounds(1).await;
+    be::eq!(rig.updates(), vec![update("T1", "completed")])?;
     Ok(())
 }
 
@@ -139,36 +227,31 @@ async fn three_dead_token_rounds_disable_the_connection() -> erris::Result<()> {
     Ok(())
 }
 
-/// The memory a full pass stores is read by the next one. Slack keeps the to-do pending throughout. The first pass
-/// has no memory, takes Slack as the truth and reopens the completed task; the person then completes the task in
-/// OpenTodo, and the second pass, remembering Slack said pending, reads that as done in OpenTodo and completes the
-/// to-do. Mutations: the memory not stored or not loaded (the second pass would reopen the task again and Slack would
-/// never hear of it), the memory of another connection read.
+/// The memory a full pass stores is read by the next one. The first pass finds the to-do and the task both completed
+/// and no memory: it sends nothing and remembers the to-do completed. The person then reopens the to-do in Slack, and
+/// the second pass, remembering Slack said completed, reads that as reopened in Slack and reopens the task.
+/// Mutations: the memory not stored or not loaded (the second pass, without memory, would complete the to-do again
+/// and leave the task), the memory of another connection read.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_full_pass_remembers_what_slack_said_for_the_next_one() -> erris::Result<()> {
     let rig = rig(Duration::ZERO).await?;
     let other = rig.connect("U2", "O2").await?;
     let paired = rig.connect("U1", "O1").await?;
-    rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
+    rig.world().todos.push(todo("T1", "completed", "Call Bob", None));
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    let sync_all = || {
-        Incoming::GlobalShortcut {
-            callback_id: "sync_all".to_owned(),
-            user_id: "U1".to_owned(),
-            team_id: "T1".to_owned(),
-        }
-    };
     let patches = |rig: &Rig| requests(&rig.opentodo).iter().filter(|seen| seen.path == "/api/v1/tasks/k1").count();
 
-    rig.commands.handle(sync_all()).await;
-    be::eq!((patches(&rig), rig.updates().len()), (1, 0))?;
-    be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!((patches(&rig), rig.updates().len()), (0, 0))?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(DONE))?;
     be::empty!(rig.store.pair_memories(other.id).await?)?;
 
-    rig.world().tasks = vec![task("k1", "Call Bob", "T1", Some(7))];
-    rig.commands.handle(sync_all()).await;
-    be::eq!((patches(&rig), rig.updates()), (1, vec![update("T1", "completed")]))?;
-    be::eq!(rig.memory(paired.id, "T1").await?, Some(DONE))?;
+    rig.world().todos = vec![todo("T1", "pending", "Call Bob", None)];
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!((patches(&rig), rig.updates().len()), (1, 0))?;
+    let reopened = rig.world().tasks.first().and_then(|task| task.get("completed_at").cloned());
+    be::eq!(reopened, Some(serde_json::Value::Null))?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
     Ok(())
 }

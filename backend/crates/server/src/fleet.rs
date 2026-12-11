@@ -1,12 +1,18 @@
 //! What every person's work shares: the full pass on demand, the OpenTodo watch on a timer, and the rules both keep.
 //!
-//! - Work for one connection never overlaps other work for the same connection: a command, a full pass and a watch
-//!   round of one person queue behind each other. Different people run side by side.
+//! - Work for one connection never overlaps other work for the same connection: a command and a full pass of one
+//!   person queue behind each other, and the watch passes a person who is busy by for that round rather than wait
+//!   behind a long pass. Different people run side by side.
 //! - A full pass lists the person's Slack to-dos, and Slack counts that listing against the whole app, not the
 //!   person: one person's passes start at least the cooldown apart, and the whole service runs one full pass at a
 //!   time; the others queue. A pass that takes longer than 3 minutes is given up.
 //! - The watch never lists Slack: it reads OpenTodo, which is cheap, and sends Slack only what people changed on
 //!   tasks it remembers a to-do for. A person with nothing remembered costs no request.
+//! - The memory of a pair is written only for what Slack took: remembered after a refusal, the next full pass would
+//!   read Slack's unchanged to-do as Slack changing it back and undo the person's task. An update Slack refused for
+//!   good (any `ok: false` but a dead token and the codes that may pass) is not sent again while the task asks for
+//!   the same; the task changing again, a full pass of the person or a restart lets it go once more. Any other
+//!   failure leaves the person's remaining changes to the next round.
 //! - A token that will never work again (revoked, expired, its account gone) disables its connection with the reason
 //!   once three full passes or watch rounds of that person in a row ended so; any other outcome starts the count
 //!   over. The counts live in memory: a restart starts them over too.
@@ -17,18 +23,22 @@ use crate::config::Zone;
 use crate::pass::{Names, Outcome, Remembered, Sides};
 use erris::prelude::*;
 use jiff::Timestamp;
+use model::TodoUpdate;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 use store::{Connection, PairMemory, Store, StoredPair};
 use sync::Memory;
-use tokio::sync::{OwnedMutexGuard, Semaphore, watch};
+use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit, watch};
 use tokio::time::MissedTickBehavior;
 
 /// The reasons a connection is disabled with; the person reads them nowhere but ops do, in the database.
 const SLACK_DEAD: &str = "Slack token no longer works";
 const OPENTODO_DEAD: &str = "OpenTodo token no longer works";
+/// Slack's `ok: false` codes that say nothing about the to-do: the same update may go through on a later round.
+const TRANSIENT_CODES: [&str; 5] =
+    ["ratelimited", "internal_error", "fatal_error", "service_unavailable", "request_timeout"];
 /// Dead-token verdicts in a row before a connection is disabled: one bad answer of a server is no revoked token.
 const STRIKES_TO_DISABLE: u32 = 3;
 /// The longest one full pass or one person's watch may take; a hung server must not hold the person for good.
@@ -75,6 +85,9 @@ pub struct Person {
     last_pass: Option<Instant>,
     /// A full pass is already scheduled for the end of the cooldown.
     pub delayed: bool,
+    /// The watch's updates Slack refused for good since the last full pass, by to-do id: not sent again while the
+    /// task asks for the same.
+    refused: BTreeMap<String, TodoUpdate>,
 }
 
 /// A connection's clients and the tokens they were built with. No `Debug`: it holds both tokens.
@@ -141,11 +154,31 @@ impl Fleet {
 
     /// Waits until nothing else works for connection `id`, and holds it for the caller until the guard drops.
     pub async fn person(&self, id: i64) -> OwnedMutexGuard<Person> {
-        let entry = {
-            let mut people = self.people.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(people.entry(id).or_default())
-        };
-        entry.lock_owned().await
+        self.entry(id).lock_owned().await
+    }
+
+    /// Holds connection `id` for the caller when nothing else works for it now; `None` when something does.
+    pub fn person_now(&self, id: i64) -> Option<OwnedMutexGuard<Person>> {
+        self.entry(id).try_lock_owned().ok()
+    }
+
+    fn entry(&self, id: i64) -> Arc<tokio::sync::Mutex<Person>> {
+        let mut people = self.people.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(people.entry(id).or_default())
+    }
+
+    /// The service's one full-pass slot, when no other pass holds it now.
+    pub fn pass_slot_now(&self) -> Option<SemaphorePermit<'_>> {
+        self.passes.try_acquire().ok()
+    }
+
+    /// The service's one full-pass slot, once the pass holding it is done; `None` when the passes were shut down.
+    pub async fn pass_slot(&self) -> Option<SemaphorePermit<'_>> {
+        let acquired = self.passes.acquire().await;
+        if acquired.is_err() {
+            tracing::warn!("the full passes were shut down");
+        }
+        acquired.ok()
     }
 
     /// How long until the person may start a full pass again; `None` when they may now.
@@ -184,16 +217,19 @@ impl Fleet {
         })
     }
 
-    /// One full pass for the person, who must be held by the caller: lists both sides, reconciles, stores what it
-    /// remembered and counts a dead token. It waits for any other person's pass to finish first, and the cooldown
-    /// runs from the moment it starts. The caller checks [`Fleet::cooldown_left`] before.
-    pub async fn full_pass(&self, store: &Store, connection: &Connection, person: &mut Person) -> PassEnd {
-        let acquired = self.passes.acquire().await;
-        let Some(_permit) = acquired.ok() else {
-            tracing::warn!("the full passes were shut down");
-            return PassEnd::Failed;
-        };
+    /// One full pass for the person, who must be held by the caller, as must the service's pass slot
+    /// ([`Fleet::pass_slot_now`], [`Fleet::pass_slot`]): lists both sides, reconciles, stores what it remembered and
+    /// counts a dead token. The cooldown runs from the moment it starts, and the watch may again send every update
+    /// Slack refused before. The caller checks [`Fleet::cooldown_left`] before.
+    pub async fn full_pass(
+        &self,
+        store: &Store,
+        connection: &Connection,
+        person: &mut Person,
+        _slot: SemaphorePermit<'_>,
+    ) -> PassEnd {
         person.last_pass = Some(self.clock.now());
+        person.refused.clear();
         let (verdict, end) = self.pass_one(store, connection, person).await;
         self.settle(store, connection, person, verdict).await;
         end
@@ -258,7 +294,8 @@ impl Fleet {
     }
 
     /// One round of the OpenTodo watch: for each active connection with remembered pairs, what the person changed on
-    /// those tasks goes to Slack. When the connections cannot be listed, the round is a warning and stamps nothing.
+    /// those tasks goes to Slack. A person something else works for now (a full pass, a command) is passed by until
+    /// the next round. When the connections cannot be listed, the round is a warning and stamps nothing.
     pub async fn watch_round(&self, store: &Store) {
         let listed = store.active_connections().await;
         let connections = match listed {
@@ -270,8 +307,14 @@ impl Fleet {
         };
         self.forget_all_but(&connections);
         for connection in &connections {
-            let mut person = self.person(connection.id).await;
-            self.watch_one(store, connection, &mut person).await;
+            let held = self.person_now(connection.id);
+            match held {
+                Some(mut person) => self.watch_one(store, connection, &mut person).await,
+                None => {
+                    let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+                    tracing::debug!(%slack_user, %opentodo_user, "busy with other work; watched next round");
+                }
+            }
             self.stamp();
         }
         self.stamp();
@@ -298,7 +341,10 @@ impl Fleet {
         if pairs.is_empty() {
             return;
         }
-        let timed = tokio::time::timeout(PASS_TIMEOUT, self.push(store, connection, person, &pairs)).await;
+        let mut refused = std::mem::take(&mut person.refused);
+        let timed =
+            tokio::time::timeout(PASS_TIMEOUT, self.push(store, connection, person, &pairs, &mut refused)).await;
+        person.refused = refused;
         let verdict = timed.unwrap_or_else(|_| {
             tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "watch given up, too slow");
             Verdict::Other
@@ -306,9 +352,17 @@ impl Fleet {
         self.settle(store, connection, person, verdict).await;
     }
 
-    /// Sends Slack what the person changed on remembered tasks, and remembers each change Slack took or refused for
-    /// good. A failure that may pass leaves this person's remaining changes to the next round.
-    async fn push(&self, store: &Store, connection: &Connection, person: &mut Person, pairs: &[StoredPair]) -> Verdict {
+    /// Sends Slack what the person changed on remembered tasks, and remembers each change Slack took. An update Slack
+    /// refused for good goes into `refused` and is not sent again while the task asks for the same; a failure that
+    /// may pass leaves this person's remaining changes to the next round.
+    async fn push(
+        &self,
+        store: &Store,
+        connection: &Connection,
+        person: &mut Person,
+        pairs: &[StoredPair],
+        refused: &mut BTreeMap<String, TodoUpdate>,
+    ) -> Verdict {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let built = self.sides(person, connection);
         let sides = match built {
@@ -349,9 +403,17 @@ impl Fleet {
             memory: &memory,
             team_id: &connection.slack_team_id,
         };
-        for change in sync::push(&tasks, &paired, &ctx) {
+        let changes = sync::push(&tasks, &paired, &ctx);
+        // A to-do whose task no longer asks for anything was changed again since Slack refused it: whatever it asks
+        // for next is sent.
+        refused.retain(|todo, _| changes.iter().any(|change| change.todo_id == *todo));
+        for change in changes {
             let (todo, task) = (&change.todo_id, &change.task_id);
             let Some(update) = &change.slack else { continue };
+            if refused.get(todo) == Some(update) {
+                tracing::debug!(%slack_user, %opentodo_user, %todo, %task, "refused by Slack before; not sent again");
+                continue;
+            }
             if self.settings.dry_run {
                 tracing::info!(%slack_user, %opentodo_user, %todo, %task, ?update, "dry run: would update a to-do");
                 continue;
@@ -360,6 +422,7 @@ impl Fleet {
             let report = match sent {
                 Ok(_) => {
                     tracing::info!(%slack_user, %opentodo_user, %todo, %task, ?update, "to-do updated");
+                    refused.remove(todo);
                     None
                 }
                 Err(report) => Some(report),
@@ -368,7 +431,8 @@ impl Fleet {
                 if slack::dead_token(&report) {
                     return Verdict::Dead { reason: SLACK_DEAD, report };
                 }
-                let Some(code) = update_refused(&report) else {
+                let code = slack::refused(&report).filter(|code| !TRANSIENT_CODES.contains(&code.as_str()));
+                let Some(code) = code else {
                     tracing::warn!(
                         %slack_user,
                         %opentodo_user,
@@ -379,9 +443,18 @@ impl Fleet {
                     );
                     return Verdict::Other;
                 };
-                // Asked again every round, Slack would answer the same and only spend the app's quota; the next
-                // full pass settles the pair.
-                tracing::warn!(%slack_user, %opentodo_user, %todo, %task, %code, "Slack refused a to-do update");
+                // Remembered, the refused change would read on the next full pass as Slack changing the to-do back,
+                // and undo the task; asked again every round, Slack would answer the same and spend the app's quota.
+                tracing::warn!(
+                    %slack_user,
+                    %opentodo_user,
+                    %todo,
+                    %task,
+                    %code,
+                    "Slack refused a to-do update; not sent again until the task changes or a full pass",
+                );
+                refused.insert(todo.clone(), update.clone());
+                continue;
             }
             if let Some(memory) = change.remember {
                 remember(store, connection, todo, task, PairMemory { done: memory.done, due: memory.due }).await;
@@ -445,15 +518,6 @@ async fn remember(store: &Store, connection: &Connection, todo: &str, task: &str
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         tracing::warn!(%slack_user, %opentodo_user, error = ?report, "a memory could not be stored");
     }
-}
-
-/// Slack's code when `report` is Slack answering `todos.update` with `ok: false`: Slack read the change and said no,
-/// so it would say no again. `None` for a failure that may pass: no answer, an HTTP error status, a rate limit.
-fn update_refused(report: &erris::Report) -> Option<String> {
-    report.chain().find_map(|link| {
-        let text = link.as_error().to_string();
-        text.strip_prefix("todos.update answered ").map(str::to_owned)
-    })
 }
 
 /// Whether Slack's rate limit is what stopped the work: an HTTP 429, or Slack's code `ratelimited`.

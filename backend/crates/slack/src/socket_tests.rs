@@ -287,10 +287,51 @@ async fn a_saved_message_is_read() -> erris::Result<()> {
             "event_ts": "1700000100.000200"
         }
     });
-    let incoming = deliver("events_api", &payload).await?;
-    let want =
-        Incoming::StarAdded { user_id: "U1".into(), channel_id: "C1".into(), message_ts: "1700000000.000100".into() };
+    let incoming = deliver("events_api", &payload.clone()).await?;
+    let want = Incoming::StarAdded {
+        user_id: "U1".into(),
+        team_id: "T1".into(),
+        channel_id: "C1".into(),
+        message_ts: "1700000000.000100".into(),
+    };
     be::eq!(incoming, want)?;
+
+    // Without its workspace a saved message cannot be told apart from one of another workspace.
+    let mut without_team = payload;
+    let fields = without_team.as_object_mut();
+    if let Some(fields) = fields {
+        fields.remove("team_id");
+    }
+    be::eq!(deliver("events_api", &without_team).await?, other("events_api:star_added"))?;
+    Ok(())
+}
+
+/// A connection silent past the idle limit, pings included, ends with `Ok(None)`; pings within the limit keep it
+/// open, and what comes after them is still delivered. Mutations: no limit (a half-open connection waits for good),
+/// pings not counted as life, the silence read as an error.
+#[tokio::test]
+async fn a_silent_connection_ends() -> erris::Result<()> {
+    let limit = Duration::from_millis(300);
+    let (mut socket, mut server, _) = connected().await?;
+    socket.set_idle_limit(limit);
+    send(&mut server, &hello()).await?;
+    let pinging = async {
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            server.send(Message::Ping(b"are-you-there".to_vec().into())).await?;
+        }
+        let payload = json!({ "type": "shortcut", "callback_id": "c", "user": { "id": "U1" }, "team": { "id": "T1" } });
+        send(&mut server, &envelope("e1", "interactive", &payload)).await?;
+        erris::Result::Ok(())
+    };
+    let (read, pinged) = tokio::join!(socket.next(), pinging);
+    pinged?;
+    let want = Incoming::GlobalShortcut { callback_id: "c".into(), user_id: "U1".into(), team_id: "T1".into() };
+    be::eq!(read?, Some(want))?;
+
+    let silent = tokio::time::timeout(WAIT, socket.next()).await?;
+    be::eq!(silent?, None)?;
+    drop(server);
     Ok(())
 }
 

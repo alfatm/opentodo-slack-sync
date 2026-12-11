@@ -6,7 +6,8 @@
 //! `Cookie` header, token, code, state or pending id reaches a log line.
 //!
 //! Nothing finishes a connection on its own: the page shows which Slack account is about to be joined to which
-//! OpenTodo account, and only the person's click mints the OpenTodo token and finishes.
+//! OpenTodo account, and only the person's click mints the OpenTodo token and finishes. A finished connection asks
+//! for its first full pass, so the person sees their to-dos without a command.
 //!
 //! | `PUBLIC_URL` | Cookies | Attributes |
 //! |---|---|---|
@@ -53,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 use store::{NewConnection, PendingSlack, Store};
+use tokio::sync::mpsc;
 
 /// Where the ingress sends this service's part of OpenTodo's origin; the page, its cookies and Slack's redirect
 /// all live under it.
@@ -152,17 +154,21 @@ struct Inner {
     opentodo_url: String,
     /// Slack's Web API, to name the person a pending sign-in belongs to.
     slack_api_url: String,
+    /// Where a finished connection asks for its first full pass, by the person's Slack user id.
+    connected: mpsc::UnboundedSender<String>,
 }
 
 impl Web {
+    /// `connected` hears the Slack user id of every connection finished, for its first full pass.
     pub fn new(
         store: Store,
         app: Arc<slack::App>,
         public: Public,
         opentodo_url: String,
         slack_api_url: String,
+        connected: mpsc::UnboundedSender<String>,
     ) -> Self {
-        Self { inner: Arc::new(Inner { store, app, public, opentodo_url, slack_api_url }) }
+        Self { inner: Arc::new(Inner { store, app, public, opentodo_url, slack_api_url, connected }) }
     }
 
     /// Where Slack sends the browser back; the exchange must name the same address.
@@ -410,6 +416,10 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
                 opentodo_user = %connection.opentodo_user_id,
                 "connected",
             );
+            let asked = web.inner.connected.send(connection.slack_user_id.clone());
+            if asked.is_err() {
+                tracing::warn!(slack_user = %connection.slack_user_id, "no first pass: the passes are not listening");
+            }
             let name = if account.name.trim().is_empty() { account.email } else { account.name };
             let cleared = [(SET_COOKIE, clear_cookie(public.pending_cookie(), public.secure))];
             (StatusCode::OK, cleared, Json(Finished { ok: true, name })).into_response()

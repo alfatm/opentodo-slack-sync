@@ -1,6 +1,6 @@
 //! The client and Slack's JSON shapes for the methods it calls with a person's token.
 
-use crate::app::{encode_pairs, send};
+use crate::app::{answered, encode_pairs, send};
 use erris::prelude::*;
 use model::{SlackTodo, TodoSource, TodoStatus, TodoUpdate};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
@@ -113,11 +113,10 @@ impl Client {
         let body = response.bytes().await.wrap_report("reading Slack's users.info answer")?;
         let answer: UserAnswer = serde_json::from_slice(&body).wrap_report("reading Slack's users.info answer")?;
         if !answer.ok {
-            let code = answer.error.unwrap_or_else(|| "no error code".to_owned());
-            if code == "user_not_found" {
+            if answer.error.as_deref() == Some("user_not_found") {
                 return Ok(None);
             }
-            return Err(erris::report!("users.info answered {code}"));
+            return Err(answered("users.info", answer.error));
         }
         let Some(user) = answer.user else {
             return Ok(None);
@@ -142,11 +141,11 @@ impl Client {
         let answer: PermalinkAnswer =
             serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {METHOD} answer"))?;
         if !answer.ok {
-            let code = answer.error.unwrap_or_else(|| "no error code".to_owned());
-            if code == "message_not_found" || code == "channel_not_found" {
+            let gone = matches!(answer.error.as_deref(), Some("message_not_found" | "channel_not_found"));
+            if gone {
                 return Ok(None);
             }
-            return Err(erris::report!("{METHOD} answered {code}"));
+            return Err(answered(METHOD, answer.error));
         }
         let Some(permalink) = answer.permalink.filter(|link| !link.is_empty()) else {
             return Err(erris::report!("{METHOD} answered ok without a permalink"));
@@ -267,12 +266,11 @@ impl RateLimited {
     }
 }
 
-/// `body` as `T` when Slack said `ok`; else an error naming `method` and Slack's code.
-pub(crate) fn read_answer<T: DeserializeOwned>(method: &str, body: &[u8]) -> erris::Result<T> {
+/// `body` as `T` when Slack said `ok`; else an error naming `method` and Slack's code, which [`crate::refused`] reads.
+pub(crate) fn read_answer<T: DeserializeOwned>(method: &'static str, body: &[u8]) -> erris::Result<T> {
     let verdict: Verdict = serde_json::from_slice(body).wrap_report(format_args!("reading Slack's {method} answer"))?;
     if !verdict.ok {
-        let code = verdict.error.unwrap_or_else(|| "no error code".to_owned());
-        return Err(erris::report!("{method} answered {code}"));
+        return Err(answered(method, verdict.error));
     }
     serde_json::from_slice(body).wrap_report(format_args!("reading Slack's {method} answer"))
 }

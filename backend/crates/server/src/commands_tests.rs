@@ -1,7 +1,7 @@
 //! Tests of what a person can trigger, through [`crate::commands::Commands::handle`] against stateful stand-ins for
 //! Slack and OpenTodo and a store of its own (`just test-db`).
 
-use crate::test_rig::{ORIGIN, Rig, button, buttons, paced_rig, rig, task, text, todo};
+use crate::test_rig::{ORIGIN, Rig, button, buttons, paced_rig, rig, task, text, todo, until};
 use crate::test_support::{Seen, requests};
 use axum::http::{Method, StatusCode};
 use erris::be;
@@ -40,11 +40,37 @@ impl Rig {
     }
 
     async fn star(&self, user: &str) {
-        let star =
-            Incoming::StarAdded { user_id: user.to_owned(), channel_id: "C1".to_owned(), message_ts: "5.5".to_owned() };
-        self.commands.handle(star).await;
+        self.commands.handle(star(user, "T1")).await;
+    }
+
+    /// The direct messages the bot sent to `user`, as text, in order.
+    fn dms_to(&self, user: &str) -> Vec<String> {
+        self.dms()
+            .iter()
+            .filter(|seen| seen.body.get("channel").and_then(Value::as_str) == Some(user))
+            .map(|seen| text(seen).to_owned())
+            .collect()
+    }
+
+    /// The listings of Slack's to-dos made with `user`'s token.
+    fn listings_of(&self, user: &str) -> usize {
+        let bearer = format!("Bearer xoxp-secret-{user}");
+        self.slack_calls("todos.list").iter().filter(|seen| seen.authorization.as_deref() == Some(&bearer)).count()
     }
 }
+
+/// `user` saved a message in the workspace `team`.
+fn star(user: &str, team: &str) -> Incoming {
+    Incoming::StarAdded {
+        user_id: user.to_owned(),
+        team_id: team.to_owned(),
+        channel_id: "C1".to_owned(),
+        message_ts: "5.5".to_owned(),
+    }
+}
+
+const QUEUED: &str = "Сверка в очереди: сейчас сверяется другой человек.";
+const NOTHING_DONE: &str = "Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0.";
 
 fn last(seen: &[Seen]) -> erris::Result<&Seen> {
     be::some!(seen.last()).track()
@@ -312,5 +338,140 @@ async fn two_requests_of_one_person_do_not_overlap() -> erris::Result<()> {
         said,
         vec!["Добавлено в OpenTodo: Call Bob".to_owned(), "Эта задача уже есть в OpenTodo: Call Bob".to_owned()]
     )?;
+    Ok(())
+}
+
+/// While another person's pass holds the service's one slot, a pass that must wait first tells its person so: as a
+/// direct message for `sync_all`, as a reply for `sync_message`; each then gets its normal answer once its pass is
+/// done. A pass that finds the slot free says nothing of a queue. Mutations: no notice, the notice to the wrong place,
+/// the notice instead of the answer, a notice when nothing waits.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_queued_pass_says_so_then_answers() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    for (slack, opentodo) in [("U1", "O1"), ("U2", "O2"), ("U3", "O3")] {
+        rig.connect(slack, opentodo).await?;
+    }
+    let slot = be::some!(rig.fleet.pass_slot_now())?;
+    let release = async {
+        let queued = until(|| {
+            rig.dms_to("U2") == vec![QUEUED.to_owned()] && rig.replies().iter().any(|reply| text(reply) == QUEUED)
+        })
+        .await;
+        drop(slot);
+        queued
+    };
+    let (queued, (), ()) = tokio::join!(
+        release,
+        rig.sync_all("U2"),
+        rig.commands.handle(rig.message_shortcut("sync_message", "U3", "1.1", "Call Bob")),
+    );
+    be::sure!(queued, "no queue notice arrived")?;
+    be::eq!(rig.dms_to("U2"), vec![QUEUED.to_owned(), NOTHING_DONE.to_owned()])?;
+    let replies: Vec<String> = rig.replies().iter().map(|reply| text(reply).to_owned()).collect();
+    be::eq!(replies, vec![QUEUED.to_owned(), NOTHING_DONE.to_owned()])?;
+
+    rig.sync_all("U1").await;
+    be::eq!(rig.dms_to("U1"), vec![NOTHING_DONE.to_owned()])?;
+    Ok(())
+}
+
+/// An item from a workspace other than the connection's is answered as from someone not connected, and nothing else
+/// is done: a shortcut, a button, a saved message. Mutations: the workspace not compared (the task made, the pass
+/// run), the comparison made against the wrong value, an answer to a saved message.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn an_item_from_another_workspace_is_not_connected() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    let shortcut = Incoming::MessageShortcut {
+        callback_id: "add_task".to_owned(),
+        user_id: "U1".to_owned(),
+        team_id: "T2".to_owned(),
+        channel_id: "C1".to_owned(),
+        message_ts: "1.1".to_owned(),
+        text: "Call Bob".to_owned(),
+        response_url: rig.response_url(),
+    };
+    rig.commands.handle(shortcut).await;
+    let button = Incoming::Button {
+        action_id: "task_done".to_owned(),
+        value: "k1".to_owned(),
+        user_id: "U1".to_owned(),
+        team_id: "T2".to_owned(),
+        response_url: Some(rig.response_url()),
+    };
+    rig.commands.handle(button).await;
+    let global = Incoming::GlobalShortcut {
+        callback_id: "sync_all".to_owned(),
+        user_id: "U1".to_owned(),
+        team_id: "T2".to_owned(),
+    };
+    rig.commands.handle(global).await;
+    rig.commands.handle(star("U1", "T2")).await;
+
+    let replies = rig.replies();
+    be::len!(replies, 2)?;
+    for reply in &replies {
+        be::eq!(text(reply), "Сначала подключите OpenTodo к Slack.")?;
+        be::eq!(buttons(reply), connect_button())?;
+    }
+    be::eq!(rig.dms_to("U1"), vec!["Сначала подключите OpenTodo к Slack.".to_owned()])?;
+    be::empty!(requests(&rig.opentodo))?;
+    be::eq!(rig.listings(), 0)?;
+    Ok(())
+}
+
+/// A saved message whose pass failed for a reason other than a dead token gets one more pass at the end of the
+/// cooldown, and no third; one whose token is dead gets none. Mutations: no retry, a retry after every failure, a
+/// retry for a dead token, the retry run before the cooldown.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_failed_pass_of_a_saved_message_is_tried_once_more() -> erris::Result<()> {
+    let rig = rig(Duration::from_secs(1)).await?;
+    rig.connect("U1", "O1").await?;
+    rig.connect("U2", "O2").await?;
+    rig.world().listing_limited = true;
+    rig.star("U1").await;
+    be::eq!(rig.listings_of("U1"), 1)?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    be::eq!(rig.listings_of("U1"), 1)?;
+    be::sure!(until(|| rig.listings_of("U1") >= 2).await, "no retry")?;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    be::eq!(rig.listings_of("U1"), 2)?;
+
+    rig.world().listing_limited = false;
+    rig.world().slack_dead = true;
+    rig.star("U2").await;
+    be::eq!(rig.listings_of("U2"), 1)?;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    be::eq!(rig.listings_of("U2"), 1)?;
+    be::empty!(rig.dms())?;
+    Ok(())
+}
+
+/// On stop, a command in flight finishes and its reply is sent; a delayed pass not yet begun does not hold the stop
+/// back; and nothing new starts afterwards. OpenTodo answers slowly, so the command is still running when the stop
+/// comes. Mutations: the work in flight not waited for (no task, no reply), a sleeping delayed pass waited out, new
+/// work started after the stop.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_stop_lets_the_work_in_flight_finish() -> erris::Result<()> {
+    let rig = paced_rig(LONG, Duration::from_millis(300)).await?;
+    rig.connect("U1", "O1").await?;
+    rig.star("U1").await;
+    rig.star("U1").await;
+    rig.commands.start(rig.message_shortcut("add_task", "U1", "1.1", "Call Bob"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    be::empty!(rig.replies())?;
+    let drained = tokio::time::timeout(Duration::from_secs(10), rig.commands.drain(Duration::from_secs(25))).await;
+    be::sure!(drained.is_ok(), "the stop waited for a delayed pass")?;
+    be::len!(rig.creations(), 1)?;
+    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: Call Bob")?;
+
+    rig.commands.start(rig.message_shortcut("add_task", "U1", "2.2", "Call Ann"));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    be::len!(rig.creations(), 1)?;
+    be::eq!(rig.listings(), 1)?;
     Ok(())
 }

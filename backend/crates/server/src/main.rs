@@ -34,7 +34,10 @@ use std::time::Duration;
 use store::Store;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+/// How long the work in flight at a stop may take to finish: inside Kubernetes' default grace period of 30 s.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(25);
 
 #[derive(Parser)]
 #[command(version, about = "Keeps each connected person's Slack To-dos and their OpenTodo tasks in step")]
@@ -83,6 +86,7 @@ async fn run(env: &Env) -> erris::Result<()> {
     let stale_after = i64::try_from(poll_seconds.saturating_mul(3).saturating_add(240)).unwrap_or(i64::MAX);
     let last_round = Arc::new(AtomicI64::new(0));
     let health = web::Health { last_round: Arc::clone(&last_round), stale_after };
+    let (connected, first_passes) = mpsc::unbounded_channel();
     let routes = web::router(
         web::Web::new(
             store.clone(),
@@ -90,6 +94,7 @@ async fn run(env: &Env) -> erris::Result<()> {
             public.clone(),
             env.opentodo.url.clone(),
             env.slack.api_url.clone(),
+            connected,
         ),
         health,
     );
@@ -118,8 +123,13 @@ async fn run(env: &Env) -> erris::Result<()> {
         stopped.clone(),
     ));
     let commands = Commands::new(fleet, store.clone(), Arc::clone(&app), &public.origin);
-    let listening =
-        tokio::spawn(socket::run(commands, env.slack.api_url.clone(), env.slack.app_token.clone(), stopped.clone()));
+    tokio::spawn(commands.clone().first_passes(first_passes));
+    let listening = tokio::spawn(socket::run(
+        commands.clone(),
+        env.slack.api_url.clone(),
+        env.slack.app_token.clone(),
+        stopped.clone(),
+    ));
     let invite_seconds = env.invite_seconds.max(60);
     let inviting = match invitations {
         Some((_, admin_token)) => {
@@ -143,13 +153,14 @@ async fn run(env: &Env) -> erris::Result<()> {
         _ = interrupt.recv() => {},
     }
     stop.send_replace(true);
-    let watched = watching.await;
-    if let Some(failure) = watched.err() {
-        tracing::warn!(error = %failure, "the OpenTodo watch ended abnormally");
-    }
     let listened = listening.await;
     if let Some(failure) = listened.err() {
         tracing::warn!(error = %failure, "the Socket Mode loop ended abnormally");
+    }
+    // What people asked for before the stop is finished and answered, within the pod's grace period.
+    let (watched, ()) = tokio::join!(watching, commands.drain(DRAIN_DEADLINE));
+    if let Some(failure) = watched.err() {
+        tracing::warn!(error = %failure, "the OpenTodo watch ended abnormally");
     }
     if let Some(inviting) = inviting {
         let invited = inviting.await;
