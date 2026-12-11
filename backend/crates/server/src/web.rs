@@ -21,13 +21,13 @@
 //! |---|---|
 //! | `GET /healthz` | 200 while the process runs |
 //! | `GET /readyz` | 200 while a pass or a round finished within three periods and four minutes, else 503 |
-//! | `GET {BASE}/connect`, `connect.js`, `connect.css` | the page, its script and its style |
+//! | `GET {BASE}/connect` | the page, with its script and its style inside it |
 //! | `GET {BASE}/status` | `{"slack": true, "slack_user": name}` for a live Slack half, else `{"slack": false}` |
 //! | `GET {BASE}/slack/start` | a redirect to Slack's authorization, with a fresh state in a cookie |
 //! | `GET {BASE}/slack/callback` | keeps the Slack half, then a redirect back to the page |
 //! | `POST {BASE}/finish` | `{"token": …}`: joins the OpenTodo token to the Slack half into a connection |
 
-use aws_lc_rs::{constant_time, rand};
+use aws_lc_rs::{constant_time, digest, rand};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::header::{
@@ -45,11 +45,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use erris::prelude::*;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, LazyLock};
 use store::{NewConnection, PendingSlack, Store};
 
 /// Where the ingress sends this service's part of OpenTodo's origin; the page, its cookies and Slack's redirect
@@ -72,13 +74,33 @@ const MAX_FINISH_BODY: usize = 4096;
 /// The Slack scopes a connection cannot work without; `users:read` only names mentions and may be refused.
 const REQUIRED_SCOPES: [&str; 2] = ["todos:read", "todos:write"];
 
-/// The page loads only its own script and style and talks only to its own origin; nothing frames it.
-pub const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-                            base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-
-const PAGE: &str = include_str!("../static/connect.html");
+const TEMPLATE: &str = include_str!("../static/connect.html");
 pub const SCRIPT: &str = include_str!("../static/connect.js");
 const STYLE: &str = include_str!("../static/connect.css");
+
+/// The page as it is sent and the policy that goes with it.
+///
+/// The script and the style sit inside the page: OpenTodo's service worker, which controls this origin, answers
+/// every script and stylesheet asked from a server address such as `/api/…` with an empty 404, so a file of its
+/// own never loads in a browser that has opened OpenTodo. The policy names the two by their hashes: nothing else
+/// runs, the page talks only to its own origin, and nothing frames it.
+pub struct Page {
+    pub html: String,
+    pub csp: String,
+}
+
+pub static PAGE: LazyLock<Page> = LazyLock::new(|| {
+    let hash = |text: &str| BASE64.encode(digest::digest(&digest::SHA256, text.as_bytes()));
+    Page {
+        html: TEMPLATE.replace("/*STYLE*/", STYLE).replace("/*SCRIPT*/", SCRIPT),
+        csp: format!(
+            "default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; connect-src 'self'; base-uri 'none'; \
+             form-action 'none'; frame-ancestors 'none'",
+            hash(SCRIPT),
+            hash(STYLE),
+        ),
+    }
+});
 
 /// The origin people open, read from `PUBLIC_URL`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,12 +184,9 @@ pub fn router(web: Web, health: Health) -> Router {
     harden(pages().merge(flow(web)).merge(health_routes(health)))
 }
 
-/// The page, its script and its style: fixed text, no state.
+/// The page: fixed text, no state.
 pub fn pages() -> Router {
-    Router::new()
-        .route(&format!("{BASE}/connect"), get(page))
-        .route(&format!("{BASE}/connect.js"), get(script))
-        .route(&format!("{BASE}/connect.css"), get(style))
+    Router::new().route(&format!("{BASE}/connect"), get(page))
 }
 
 fn flow(web: Web) -> Router {
@@ -204,15 +223,8 @@ async fn ready(State(health): State<Health>) -> StatusCode {
 }
 
 async fn page() -> Response {
-    ([(CONTENT_TYPE, "text/html; charset=utf-8"), (CONTENT_SECURITY_POLICY, PAGE_CSP)], PAGE).into_response()
-}
-
-async fn script() -> Response {
-    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], SCRIPT).into_response()
-}
-
-async fn style() -> Response {
-    ([(CONTENT_TYPE, "text/css; charset=utf-8")], STYLE).into_response()
+    let headers = [(CONTENT_TYPE, "text/html; charset=utf-8"), (CONTENT_SECURITY_POLICY, PAGE.csp.as_str())];
+    (headers, PAGE.html.as_str()).into_response()
 }
 
 #[derive(Serialize)]

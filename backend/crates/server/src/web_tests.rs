@@ -5,7 +5,7 @@ use crate::test_support::{Log, Seen, browser, count, fresh_store, header_values,
 use crate::web::{
     BASE,
     Health,
-    PAGE_CSP,
+    PAGE,
     Public,
     SCRIPT,
     Web,
@@ -146,30 +146,46 @@ fn the_state_must_equal_the_cookie() -> erris::Result<()> {
     Ok(())
 }
 
-/// The page, its script and its style answer with their types and the security headers, the page with its CSP;
-/// an unknown path is hardened too. Mutations: a header left out, the CSP dropped or loosened, `harden` not applied
-/// to a route.
+/// The page answers with its type, the security headers and its policy; an unknown path is hardened too.
+/// Mutations: a header left out, the policy dropped or loosened, `harden` not applied to a route.
 #[tokio::test]
-async fn the_static_routes_are_hardened() -> erris::Result<()> {
+async fn the_page_is_hardened() -> erris::Result<()> {
     let base = serve(harden(pages())).await?;
     let client = browser()?;
-    for (path, content_type, csp) in [
-        ("connect", "text/html; charset=utf-8", Some(PAGE_CSP)),
-        ("connect.js", "text/javascript; charset=utf-8", None),
-        ("connect.css", "text/css; charset=utf-8", None),
-    ] {
-        let answer = client.get(format!("{base}{BASE}/{path}")).send().await?;
-        be::eq!(answer.status(), reqwest::StatusCode::OK)?;
-        let headers = answer.headers();
-        be::eq!(header_values(headers, "content-type"), vec![content_type])?;
-        assert_hardened(headers)?;
-        be::eq!(header_values(headers, "content-security-policy"), csp.into_iter().collect::<Vec<_>>())?;
-    }
+    let answer = client.get(format!("{base}{BASE}/connect")).send().await?;
+    be::eq!(answer.status(), reqwest::StatusCode::OK)?;
+    be::eq!(header_values(answer.headers(), "content-type"), vec!["text/html; charset=utf-8"])?;
+    assert_hardened(answer.headers())?;
+    be::eq!(header_values(answer.headers(), "content-security-policy"), vec![PAGE.csp.as_str()])?;
     let missing = client.get(format!("{base}{BASE}/nothing")).send().await?;
     be::eq!(missing.status(), reqwest::StatusCode::NOT_FOUND)?;
     assert_hardened(missing.headers())?;
-    be::contains!(PAGE_CSP, "default-src 'none'")?;
-    be::contains!(PAGE_CSP, "frame-ancestors 'none'")?;
+    be::contains!(PAGE.csp, "default-src 'none'")?;
+    be::contains!(PAGE.csp, "frame-ancestors 'none'")?;
+    be::sure!(
+        !PAGE.csp.contains("unsafe-inline") && !PAGE.csp.contains("'self'; style"),
+        "the policy lets other code in"
+    )?;
+    Ok(())
+}
+
+/// The page asks for no file of its own: OpenTodo's service worker answers a script or a stylesheet from a server
+/// address with an empty 404, which left the page at «Загрузка…» in every browser that had opened OpenTodo. The
+/// script and the style are inside it, whole, and the policy's hashes are theirs. Mutations: a `src` or `href` to
+/// a file, a placeholder left in, a hash of other text (the browser would then refuse to run the script).
+#[test]
+fn the_page_carries_its_script_and_style() -> erris::Result<()> {
+    be::sure!(
+        !PAGE.html.contains("<script src") && !PAGE.html.contains("rel=\"stylesheet\""),
+        "the page asks for a file"
+    )?;
+    be::sure!(!PAGE.html.contains("/*SCRIPT*/") && !PAGE.html.contains("/*STYLE*/"), "a placeholder is left in")?;
+    be::contains!(PAGE.html, &format!("<script>{SCRIPT}</script>"))?;
+    // Text that ends the element early would cut the script and break its hash.
+    be::sure!(!SCRIPT.contains("</script") && !SCRIPT.contains("<!--"), "the script cannot sit inside the page")?;
+    // sha256 of the empty string, in base64: a hash taken of nothing.
+    be::sure!(!PAGE.csp.contains("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="), "a hash of nothing")?;
+    be::eq!(PAGE.csp.matches("'sha256-").count(), 2)?;
     Ok(())
 }
 

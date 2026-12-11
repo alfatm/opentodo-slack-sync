@@ -18,8 +18,12 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
 - **The connect page lives on OpenTodo's own origin**, under `/api/slack-sync/`. OpenTodo hands an API token
   only to its signed-in user; a page of the same origin can ask for one in the person's browser, so nobody copies
   a token by hand. The price: this service receives OpenTodo's cookies on its requests and must be trusted like
-  OpenTodo itself. It reads only its own two cookies. The path is under `/api/` because OpenTodo's service worker
-  answers every other navigation itself.
+  OpenTodo itself. It reads only its own two cookies.
+- **Two things about that page follow from OpenTodo's service worker**, which controls the whole origin. The
+  path is under `/api/` because the worker answers every other navigation with the app itself. And the page
+  carries its script and style inside it, named in its policy by their hashes, because the worker answers a
+  script or a stylesheet asked from a server address with an empty 404. Should OpenTodo's "refuse" mode be
+  switched on, the worker would sandbox the page and the connect flow would stop working.
 - **OpenTodo's OAuth was not usable**: its tokens work on the MCP endpoint only, and each person would have to
   switch on "Let AI apps and agents change my tasks" by hand.
 - **The database holds connections, not tasks.** Who connected which Slack user to which OpenTodo account, both
