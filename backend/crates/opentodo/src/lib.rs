@@ -184,8 +184,12 @@ impl Client {
             let mut path = api.path_segments_mut().ok().ok_or_report("the OpenTodo address cannot take a path")?;
             path.pop_if_empty().extend(["api", "v1"]);
         }
-        let http =
-            reqwest::Client::builder().timeout(TIMEOUT).build().wrap_report("building the OpenTodo HTTP client")?;
+        // A redirect followed would turn a POST or PATCH into a GET and carry the token to wherever it points.
+        let http = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .wrap_report("building the OpenTodo HTTP client")?;
         Ok(Self { http, api, token: token.to_owned() })
     }
 
@@ -218,8 +222,8 @@ impl Client {
         Ok(patched.into_task())
     }
 
-    /// The id of the live project named exactly `name`, created when there is none. Of several, the oldest.
-    pub async fn ensure_project(&self, name: &str) -> erris::Result<String> {
+    /// The id of the live project named exactly `name`, if there is one. Of several, the oldest. Writes nothing.
+    pub async fn find_project(&self, name: &str) -> erris::Result<Option<String>> {
         let (request, what) = self.request(Method::GET, &["projects"], None)?;
         let list: ProjectList = self.send(request, &what).await?;
         let found = list
@@ -227,18 +231,23 @@ impl Client {
             .into_iter()
             .filter(|project| project.deleted_at.is_none() && project.name == name)
             .min_by(|a, b| oldest((a.created_at, &a.id), (b.created_at, &b.id)));
-        if let Some(project) = found {
-            return Ok(project.id);
+        Ok(found.map(|project| project.id))
+    }
+
+    /// The id of the live project named exactly `name`, created when there is none.
+    pub async fn ensure_project(&self, name: &str) -> erris::Result<String> {
+        let found = self.find_project(name).await?;
+        if let Some(id) = found {
+            return Ok(id);
         }
         let (request, what) = self.request(Method::POST, &["projects"], None)?;
         let created: Created = self.send(request.json(&serde_json::json!({ "name": name })), &what).await?;
         Ok(created.id)
     }
 
-    /// The id of the live global text field named exactly `name`, created when no live field has that name. A live
-    /// field of that name of another type or scope is an error: it is neither reused nor changed, and no second one is
-    /// made beside it.
-    pub async fn ensure_text_field(&self, name: &str) -> erris::Result<String> {
+    /// The id of the live global text field named exactly `name`, if there is one. A live field of that name of
+    /// another type or scope is an error: it is neither reused nor changed. Writes nothing.
+    pub async fn find_text_field(&self, name: &str) -> erris::Result<Option<String>> {
         let (request, what) = self.request(Method::GET, &["fields"], None)?;
         let list: FieldList = self.send(request, &what).await?;
         let live: Vec<FieldWire> =
@@ -257,8 +266,15 @@ impl Client {
             ));
         }
         let found = live.into_iter().min_by(|a, b| oldest((a.created_at, &a.id), (b.created_at, &b.id)));
-        if let Some(field) = found {
-            return Ok(field.id);
+        Ok(found.map(|field| field.id))
+    }
+
+    /// The id of the live global text field named exactly `name`, created when no live field has that name; no
+    /// second one is ever made beside a field of that name of another type or scope.
+    pub async fn ensure_text_field(&self, name: &str) -> erris::Result<String> {
+        let found = self.find_text_field(name).await?;
+        if let Some(id) = found {
+            return Ok(id);
         }
         let body = serde_json::json!({ "name": name, "type": "text", "workspace_id": GLOBAL_WORKSPACE });
         let (request, what) = self.request(Method::POST, &["fields"], None)?;

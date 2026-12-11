@@ -13,6 +13,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const PAGE_SIZE: u32 = 50;
 /// The pages `list_all` reads before it calls the cursor endless: 10 000 to-dos, far beyond one person's tab.
 const MAX_PAGES: usize = 200;
+/// How often one listing request waits out a rate limit, and the longest wait Slack may ask for; a longer one
+/// fails the listing, and the next pass tries again.
+const RATE_LIMIT_WAITS: usize = 3;
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
 /// The body type every method is sent with.
 const JSON_UTF8: &str = "application/json; charset=utf-8";
 
@@ -67,9 +71,15 @@ impl Client {
         for _page in 0..self.max_pages {
             // A cursor is valid only with the status it was handed out for, so every page asks for `all`.
             let args = ListArgs { status: "all", limit: PAGE_SIZE, cursor: cursor.as_deref() };
-            let page: ListPage = self.call("todos.list", &args).await?;
+            let page: ListPage = self.call_waiting("todos.list", &args).await?;
             for todo in page.todos {
-                todos.push(todo.into_model()?);
+                // One to-do in a state this build does not know must not stop the sync of all the others; left
+                // out, its task is simply left alone.
+                let id = todo.id.clone();
+                match todo.into_model() {
+                    Ok(todo) => todos.push(todo),
+                    Err(report) => tracing::warn!(todo = %id, error = ?report, "a to-do was passed by"),
+                }
             }
             let next = page.response_metadata.and_then(|meta| meta.next_cursor).filter(|next| !next.is_empty());
             match next {
@@ -112,8 +122,45 @@ impl Client {
         answer.todo.into_model()
     }
 
-    /// POSTs `args` as JSON to `method` and reads Slack's answer as `T` once it said `ok`.
+    /// POSTs `args` as JSON to `method` and reads Slack's answer as `T` once it said `ok`. A rate limit is an error.
     async fn call<A: Serialize, T: DeserializeOwned>(&self, method: &'static str, args: &A) -> erris::Result<T> {
+        let answer = self.call_once(method, args).await?;
+        match answer {
+            Answer::Read(read) => Ok(read),
+            Answer::Limited(limited) => Err(limited.report(method)),
+        }
+    }
+
+    /// [`Client::call`], but a rate limit is waited out, a few times: a listing is many pages against one limit
+    /// per minute, and failing it at the limit would end the sync for good once the to-dos outgrow that limit.
+    async fn call_waiting<A: Serialize, T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        args: &A,
+    ) -> erris::Result<T> {
+        for _attempt in 0..RATE_LIMIT_WAITS {
+            let answer = self.call_once(method, args).await?;
+            let limited = match answer {
+                Answer::Read(read) => return Ok(read),
+                Answer::Limited(limited) => limited,
+            };
+            let wait = limited.retry_after.as_deref().and_then(|text| text.parse::<u64>().ok());
+            match wait {
+                Some(seconds) if seconds <= MAX_RATE_LIMIT_WAIT.as_secs() => {
+                    tokio::time::sleep(Duration::from_secs(seconds.max(1))).await;
+                }
+                _ => return Err(limited.report(method)),
+            }
+        }
+        self.call(method, args).await
+    }
+
+    /// One request. A rate limit is an answer, not an error: the caller may wait it out.
+    async fn call_once<A: Serialize, T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        args: &A,
+    ) -> erris::Result<Answer<T>> {
         let body = serde_json::to_vec(args).wrap_report(format_args!("writing the arguments of {method}"))?;
         let url = format!("{}/{method}", self.base);
         let sent = self
@@ -127,17 +174,35 @@ impl Client {
         let response = sent.wrap_report(format_args!("calling Slack's {method}"))?;
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = response.headers().get(RETRY_AFTER).map(|value| value.to_str().unwrap_or("unreadable"));
-            return Err(match retry_after {
-                Some(wait) => erris::report!("Slack rate-limited {method} (HTTP 429), Retry-After: {wait}"),
-                None => erris::report!("Slack rate-limited {method} (HTTP 429) with no Retry-After"),
-            });
+            let retry_after =
+                response.headers().get(RETRY_AFTER).map(|value| value.to_str().unwrap_or("unreadable").to_owned());
+            return Ok(Answer::Limited(RateLimited { retry_after }));
         }
         if !status.is_success() {
             return Err(erris::report!("Slack answered {method} with HTTP {status}"));
         }
         let body = response.bytes().await.wrap_report(format_args!("reading Slack's {method} answer"))?;
-        read_answer(method, &body)
+        let read = read_answer(method, &body)?;
+        Ok(Answer::Read(read))
+    }
+}
+
+enum Answer<T> {
+    Read(T),
+    Limited(RateLimited),
+}
+
+/// Slack's HTTP 429 and what its `Retry-After` header said.
+struct RateLimited {
+    retry_after: Option<String>,
+}
+
+impl RateLimited {
+    fn report(&self, method: &str) -> erris::Report {
+        match &self.retry_after {
+            Some(wait) => erris::report!("Slack rate-limited {method} (HTTP 429), Retry-After: {wait}"),
+            None => erris::report!("Slack rate-limited {method} (HTTP 429) with no Retry-After"),
+        }
     }
 }
 

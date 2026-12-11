@@ -222,8 +222,8 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
         }))
     })
     .await?;
-    let failed = be::err!(Client::new(&base, TOKEN)?.list_all().await)?;
-    be::contains!(failed.to_string(), "\"archived\"")?;
+    // One to-do in a status this build does not know is passed by; it does not fail the listing of the others.
+    be::eq!(Client::new(&base, TOKEN)?.list_all().await?, Vec::new())?;
     Ok(())
 }
 
@@ -347,14 +347,37 @@ async fn create_sends_the_title_and_a_due_date_only_when_set() -> erris::Result<
     Ok(())
 }
 
-/// An HTTP 429 is an error naming the method and the `Retry-After` Slack sent; another non-2xx status is an error
-/// naming the method and the status. Mutations: the header not read, a 429 or a 503 read as a body.
+/// A listing waits out a short rate limit and goes on from the same page. Mutations: a 429 failing the listing at
+/// once (the sync then ends for good once the to-dos outgrow one minute's limit), the page after the wait skipped.
+#[tokio::test]
+async fn a_listing_waits_out_a_short_rate_limit() -> erris::Result<()> {
+    let (base, log) = stand_in(|_| ok(json!({ "ok": true, "todos": [manual("T1", "one")] }))).await?;
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (limited_base, limited_log) = stand_in(move |_| {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            Answer { status: StatusCode::TOO_MANY_REQUESTS, retry_after: Some("1"), body: json!({}) }
+        } else {
+            ok(json!({ "ok": true, "todos": [manual("T1", "one")] }))
+        }
+    })
+    .await?;
+    let plain = Client::new(&base, TOKEN)?.list_all().await?;
+    let waited = Client::new(&limited_base, TOKEN)?.list_all().await?;
+    be::eq!(waited, plain)?;
+    be::len!(requests(&log), 1)?;
+    be::len!(requests(&limited_log), 2)?;
+    Ok(())
+}
+
+/// An HTTP 429 asking for a longer wait than a pass can afford is an error naming the method and the `Retry-After`
+/// Slack sent; another non-2xx status is an error naming the method and the status. Mutations: the header not
+/// read, a 429 or a 503 read as a body, a retry of anything but a short rate limit.
 #[tokio::test]
 async fn a_429_names_its_retry_after() -> erris::Result<()> {
     let (base, log) = stand_in(|seen| {
         match seen.path() {
             "/api/todos.list" => {
-                Answer { status: StatusCode::TOO_MANY_REQUESTS, retry_after: Some("30"), body: json!({}) }
+                Answer { status: StatusCode::TOO_MANY_REQUESTS, retry_after: Some("300"), body: json!({}) }
             }
             _ => Answer { status: StatusCode::SERVICE_UNAVAILABLE, retry_after: None, body: json!({ "ok": true }) },
         }
@@ -363,7 +386,7 @@ async fn a_429_names_its_retry_after() -> erris::Result<()> {
     let client = Client::new(&base, TOKEN)?;
     let limited = be::err!(client.list_all().await)?.to_string();
     be::contains!(limited, "todos.list")?;
-    be::contains!(limited, "Retry-After: 30")?;
+    be::contains!(limited, "Retry-After: 300")?;
     let unavailable = be::err!(client.create("x", None).await)?.to_string();
     be::contains!(unavailable, "todos.create")?;
     be::contains!(unavailable, "503")?;

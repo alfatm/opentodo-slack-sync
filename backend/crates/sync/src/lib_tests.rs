@@ -80,7 +80,7 @@ fn memory(text: &str) -> BTreeMap<String, String> {
 }
 
 fn pair(slack: Option<TodoUpdate>, task: Option<TaskPatch>) -> PairChange {
-    PairChange { todo_id: "T1".into(), task_id: "k1".into(), slack, task }
+    PairChange { todo_id: "T1".into(), task_id: "k1".into(), slack, task, task_if_refused: None }
 }
 
 fn only_pairs(pairs: Vec<PairChange>) -> Plan {
@@ -354,9 +354,85 @@ fn a_trashed_task_completes_its_todo_and_is_never_recreated() -> erris::Result<(
 
     let got = plan(&[todo("T1", TodoStatus::Pending, None)], &tasks, &ctx(&tz));
     let update = TodoUpdate { status: Some(TodoStatus::Completed), date_due: None };
-    be::eq!(got, only_pairs(vec![pair(Some(update), None)]))?;
+    let remember = TaskPatch { fields: memory("completed -"), ..TaskPatch::default() };
+    be::eq!(got, only_pairs(vec![pair(Some(update), Some(remember))]))?;
 
     be::eq!(plan(&[todo("T1", TodoStatus::Completed, None)], &tasks, &ctx(&tz)), empty())?;
+    Ok(())
+}
+
+/// The Trash completes a to-do once. Reopened in Slack afterwards, it stays open: only its owner can have done
+/// that. Taken back out of the Trash, the task reads as reopened in OpenTodo and reopens the to-do. Mutations:
+/// the memory not written on the trashed task (the to-do is completed again on every pass), a restored task
+/// completed because Slack is.
+#[test]
+fn the_trash_completes_a_todo_once_and_a_restore_reopens_it() -> erris::Result<()> {
+    let tz = zone()?;
+    let mut trashed = task("k1", "T1", Some("completed -"));
+    trashed.deleted_at = Some(10);
+    let reopened_in_slack = plan(&[todo("T1", TodoStatus::Pending, None)], &[trashed], &ctx(&tz));
+    be::eq!(reopened_in_slack, only_skips(vec![skip("T1", "k1", SkipReason::ReopenedAfterTrash)]))?;
+
+    let restored = task("k1", "T1", Some("completed -"));
+    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[restored], &ctx(&tz));
+    let reopen = TodoUpdate { status: Some(TodoStatus::Pending), date_due: None };
+    let remember = TaskPatch { fields: memory("pending -"), ..TaskPatch::default() };
+    be::eq!(got, only_pairs(vec![pair(Some(reopen), Some(remember))]))?;
+    Ok(())
+}
+
+/// A to-do Slack lists twice, as it may when the list shifts between pages, makes one task. Mutation: the second
+/// sight planned like the first.
+#[test]
+fn a_todo_listed_twice_makes_one_task() -> erris::Result<()> {
+    let tz = zone()?;
+    let twice = [todo("T1", TodoStatus::Pending, None), todo("T1", TodoStatus::Pending, None)];
+    be::eq!(plan(&twice, &[], &ctx(&tz)).create.len(), 1)?;
+    Ok(())
+}
+
+/// When Slack refuses an update, what Slack itself changed still reaches the task, and the memory learns that
+/// much only. Here the task's due moved (for Slack) while the to-do was completed in Slack (for the task).
+/// Mutations: no fallback (one refused update holds the pair for good), a fallback that also remembers the due
+/// Slack never took (the next pass would then move the task's due back).
+#[test]
+fn what_slack_changed_reaches_the_task_even_when_slack_refuses_the_update() -> erris::Result<()> {
+    let tz = zone()?;
+    let mut moved = task("k1", "T1", Some("pending -"));
+    moved.due = Some(berlin("2026-12-20", "11:00"));
+    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[moved], &ctx(&tz));
+    let at = secs("2026-12-20T10:00:00Z")?;
+    let expected = PairChange {
+        todo_id: "T1".into(),
+        task_id: "k1".into(),
+        slack: Some(TodoUpdate { status: None, date_due: Some(at) }),
+        task: Some(TaskPatch {
+            completed_at: Some(Some(NOW_MS)),
+            due: None,
+            fields: memory(&format!("completed {at}")),
+        }),
+        task_if_refused: Some(TaskPatch { completed_at: Some(Some(NOW_MS)), due: None, fields: memory("completed -") }),
+    };
+    be::eq!(got, only_pairs(vec![expected]))?;
+
+    // Only OpenTodo changed: nothing came from Slack, so a refusal leaves the task as it is.
+    let mut only_task = task("k1", "T1", Some("pending -"));
+    only_task.completed_at = Some(5);
+    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[only_task], &ctx(&tz));
+    be::eq!(got.pairs.first().map(|pair| pair.task_if_refused.clone()), Some(None))?;
+    Ok(())
+}
+
+/// A task without memory whose due cannot be read keeps that due. Mutation: an unreadable due cleared because
+/// Slack has none.
+#[test]
+fn without_memory_an_unreadable_task_due_is_kept() -> erris::Result<()> {
+    let tz = zone()?;
+    let mut odd = task("k1", "T1", None);
+    odd.due = Some(due("2026-12-20", Some("11:00"), Some("Nowhere/Zone")));
+    let got = plan(&[todo("T1", TodoStatus::Pending, None)], &[odd], &ctx(&tz));
+    let remember = TaskPatch { fields: memory("pending -"), ..TaskPatch::default() };
+    be::eq!(got, only_pairs(vec![pair(None, Some(remember))]))?;
     Ok(())
 }
 

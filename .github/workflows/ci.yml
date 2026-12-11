@@ -14,8 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # The tools of mise.toml; the compiler comes from rust-toolchain.toml through rustup.
-      - uses: jdx/mise-action@v2
       - run: rustup toolchain install
+      - uses: jdx/mise-action@v2
       - run: just check
 
   # A new version in Cargo.toml on main is a release: the image and the tag v<version>.
@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - run: rustup toolchain install
       - id: version
         run: |
           set -euo pipefail

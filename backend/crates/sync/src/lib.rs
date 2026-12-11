@@ -61,6 +61,10 @@ pub struct PairChange {
     pub task_id: String,
     pub slack: Option<TodoUpdate>,
     pub task: Option<TaskPatch>,
+    /// What the task still needs when Slack refused `slack`: the changes Slack itself made and the memory of those
+    /// alone. Without it one update Slack keeps refusing (a due in the past, say) would hold back everything Slack
+    /// changes on that to-do. `None` when `slack` is `None` or nothing came from Slack.
+    pub task_if_refused: Option<TaskPatch>,
 }
 
 /// A to-do or task the pass left alone, and why.
@@ -81,6 +85,9 @@ pub enum SkipReason {
     ReadOnlySource,
     /// The paired to-do is no longer in Slack's list.
     TodoGone,
+    /// The task is in the Trash and its to-do was completed for that already; the to-do is pending again, which
+    /// only its owner can have done.
+    ReopenedAfterTrash,
 }
 
 /// Plans one pass over the user's to-dos and every task of theirs, tombstones included. The result is
@@ -101,7 +108,13 @@ pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
         }
     }
 
+    // Slack may repeat a to-do when its list shifts between two pages; the second sight would make a second task.
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for todo in todos {
+        let first_sight = seen.insert(todo.id.as_str());
+        if !first_sight {
+            continue;
+        }
         let found = candidates.get(todo.id.as_str()).map_or(&[][..], Vec::as_slice);
         let mut live: Vec<&Task> = found.iter().copied().filter(|task| task.deleted_at.is_none()).collect();
         live.sort_by(|a, b| oldest_first(a, b));
@@ -115,7 +128,7 @@ pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
             None => {
                 let trashed = found.iter().copied().min_by(|a, b| oldest_first(a, b));
                 match trashed {
-                    Some(task) => in_trash(todo, task, &mut out),
+                    Some(task) => in_trash(todo, task, ctx, &mut out),
                     None => create(todo, ctx, &mut out),
                 }
             }
@@ -172,21 +185,32 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
     });
 }
 
-/// A to-do whose task is in the Trash: the user threw the task away, so the to-do is completed. The task is never
-/// patched and never recreated.
-fn in_trash(todo: &SlackTodo, task: &Task, out: &mut Plan) {
+/// A to-do whose task is in the Trash: the user threw the task away, so the to-do is completed, once. The task
+/// then remembers it as completed, so a to-do its owner reopens in Slack is not completed again on every pass, and
+/// a task taken back out of the Trash reads as reopened in OpenTodo. The task is never recreated.
+fn in_trash(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
     if slack_done(todo) {
+        return;
+    }
+    let remembered = task.fields.get(ctx.field_id).and_then(|text| Memory::parse(text));
+    if remembered.is_some_and(|memory| memory.done) {
+        out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReopenedAfterTrash));
         return;
     }
     if !editable(todo) {
         out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReadOnlySource));
         return;
     }
+    let memory = Memory { done: true, due: slack_due(todo) };
     out.pairs.push(PairChange {
         todo_id: todo.id.clone(),
         task_id: task.id.clone(),
         slack: Some(TodoUpdate { status: Some(TodoStatus::Completed), date_due: None }),
-        task: None,
+        task: Some(TaskPatch {
+            fields: BTreeMap::from([(ctx.field_id.to_owned(), memory.text())]),
+            ..TaskPatch::default()
+        }),
+        task_if_refused: None,
     });
 }
 
@@ -212,13 +236,19 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
     let mut update = TodoUpdate::default();
     let mut read_only = false;
 
+    // The memory as it would be were only Slack's own changes taken: what the task learns when Slack refuses
+    // the update planned for it.
+    let mut from_slack = memory;
+
     let new_memory = match memory {
-        // Slack is the truth: the task is made to match it and learns what it said.
+        // Slack is the truth: the task is made to match it and learns what it said. A task due that cannot be
+        // read is left as it is: clearing it would lose what the user wrote.
         None => {
             if s_done != o_done {
                 patch.completed_at = Some(s_done.then_some(ctx.now_ms));
             }
             if let Some(due) = s_task_due
+                && o_due.is_ok()
                 && o_due != Ok(s_due)
             {
                 patch.due = Some(due);
@@ -226,6 +256,11 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
             Memory { done: s_done, due: s_due }
         }
         Some(m) => {
+            let slack_moved_due = s_due != m.due && s_task_due.is_some();
+            from_slack = Some(Memory {
+                done: if s_done != m.done { s_done } else { m.done },
+                due: if slack_moved_due { s_due } else { m.due },
+            });
             let done = if s_done != m.done {
                 if s_done != o_done {
                     patch.completed_at = Some(s_done.then_some(ctx.now_ms));
@@ -279,9 +314,27 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
         out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReadOnlySource));
     }
     let slack = (update != TodoUpdate::default()).then_some(update);
+    let task_if_refused = match (&slack, from_slack) {
+        (Some(_), Some(kept)) => {
+            let mut fallback = patch.clone();
+            fallback.fields.clear();
+            let kept_text = kept.text();
+            if stored != Some(&kept_text) {
+                fallback.fields.insert(ctx.field_id.to_owned(), kept_text);
+            }
+            (fallback != TaskPatch::default()).then_some(fallback)
+        }
+        _ => None,
+    };
     let task_patch = (patch != TaskPatch::default()).then_some(patch);
     if slack.is_some() || task_patch.is_some() {
-        out.pairs.push(PairChange { todo_id: todo.id.clone(), task_id: task.id.clone(), slack, task: task_patch });
+        out.pairs.push(PairChange {
+            todo_id: todo.id.clone(),
+            task_id: task.id.clone(),
+            slack,
+            task: task_patch,
+            task_if_refused,
+        });
     }
 }
 

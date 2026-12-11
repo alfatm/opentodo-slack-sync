@@ -16,7 +16,7 @@ pub struct Env {
     /// The wall time, `HH:MM`, a date-only task due stands for in Slack.
     #[env(default = "09:00")]
     pub default_due_time: String,
-    /// Seconds between two passes.
+    /// Seconds between two passes; fewer than 5 counts as 5.
     #[env(default = 60)]
     pub poll_seconds: u64,
     /// With `true` a pass logs what it would send and sends nothing.
@@ -69,6 +69,8 @@ impl Env {
             TimeZone::get(&self.timezone).wrap_report(format_args!("TIMEZONE {:?} is not a zone", self.timezone))?;
         let default_time = civil::Time::strptime("%H:%M", &self.default_due_time)
             .wrap_report(format_args!("DEFAULT_DUE_TIME {:?} is not HH:MM", self.default_due_time))?;
-        Ok(Zone { tz, name: self.timezone.clone(), default_time })
+        // The zone's own spelling: jiff reads `europe/berlin`, OpenTodo may not.
+        let name = tz.iana_name().unwrap_or(&self.timezone).to_owned();
+        Ok(Zone { tz, name, default_time })
     }
 }

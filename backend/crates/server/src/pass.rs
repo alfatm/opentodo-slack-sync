@@ -6,6 +6,9 @@ use erris::prelude::*;
 use jiff::Timestamp;
 use sync::{Context, PairChange, Plan};
 
+/// A dry run's stand-in for the id of a project or field a real pass would make first.
+const MISSING: &str = "(not made yet)";
+
 pub struct Sides {
     pub slack: slack::Client,
     pub opentodo: opentodo::Client,
@@ -28,8 +31,17 @@ pub struct Outcome {
 impl Sides {
     pub async fn pass(&self) -> erris::Result<Outcome> {
         // Looked up on every pass: a project or field removed by hand is made again instead of failing forever.
-        let project_id = self.opentodo.ensure_project(&self.project_name).await.wrap_report("finding the project")?;
-        let field_id = self.opentodo.ensure_text_field(&self.field_name).await.wrap_report("finding the sync field")?;
+        // A dry run writes nothing, these two included: what is missing gets a name that says so.
+        let (project_id, field_id) = if self.dry_run {
+            let project = self.opentodo.find_project(&self.project_name).await.wrap_report("finding the project")?;
+            let field = self.opentodo.find_text_field(&self.field_name).await.wrap_report("finding the sync field")?;
+            (project.unwrap_or_else(|| MISSING.to_owned()), field.unwrap_or_else(|| MISSING.to_owned()))
+        } else {
+            let project = self.opentodo.ensure_project(&self.project_name).await.wrap_report("finding the project")?;
+            let field =
+                self.opentodo.ensure_text_field(&self.field_name).await.wrap_report("finding the sync field")?;
+            (project, field)
+        };
         let todos = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
         let tasks = self.opentodo.list_tasks().await.wrap_report("listing the OpenTodo tasks")?;
         let ctx = Context {
@@ -79,22 +91,30 @@ impl Sides {
             if let Err(report) = sent {
                 tracing::warn!(todo = %pair.todo_id, task = %pair.task_id, error = ?report, "to-do update failed");
                 outcome.failed += 1;
+                // What Slack itself changed still reaches the task; the refused change is planned again next pass.
+                if let Some(patch) = &pair.task_if_refused {
+                    self.patch(pair, patch, outcome).await;
+                }
                 return;
             }
             tracing::info!(todo = %pair.todo_id, task = %pair.task_id, ?update, "to-do updated");
             outcome.to_slack += 1;
         }
         if let Some(patch) = &pair.task {
-            let sent = self.opentodo.patch_task(&pair.task_id, patch).await;
-            match sent {
-                Ok(_) => {
-                    tracing::info!(todo = %pair.todo_id, task = %pair.task_id, ?patch, "task updated");
-                    outcome.to_opentodo += 1;
-                }
-                Err(report) => {
-                    tracing::warn!(todo = %pair.todo_id, task = %pair.task_id, error = ?report, "task update failed");
-                    outcome.failed += 1;
-                }
+            self.patch(pair, patch, outcome).await;
+        }
+    }
+
+    async fn patch(&self, pair: &PairChange, patch: &model::TaskPatch, outcome: &mut Outcome) {
+        let sent = self.opentodo.patch_task(&pair.task_id, patch).await;
+        match sent {
+            Ok(_) => {
+                tracing::info!(todo = %pair.todo_id, task = %pair.task_id, ?patch, "task updated");
+                outcome.to_opentodo += 1;
+            }
+            Err(report) => {
+                tracing::warn!(todo = %pair.todo_id, task = %pair.task_id, error = ?report, "task update failed");
+                outcome.failed += 1;
             }
         }
     }
@@ -106,7 +126,8 @@ fn describe(plan: &Plan) -> Outcome {
         tracing::info!(todo = ?task.origin.id, title = %task.title, "dry run: would create a task");
     }
     for pair in &plan.pairs {
-        tracing::info!(todo = %pair.todo_id, task = %pair.task_id, slack = ?pair.slack, opentodo = ?pair.task, "dry run: would update");
+        let (todo, task) = (&pair.todo_id, &pair.task_id);
+        tracing::info!(%todo, %task, slack = ?pair.slack, opentodo = ?pair.task, "dry run: would update");
     }
     Outcome {
         created: plan.create.len(),

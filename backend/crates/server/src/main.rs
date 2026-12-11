@@ -77,7 +77,8 @@ async fn run(env: &Env, sides: Sides) -> erris::Result<()> {
     let last_good: LastGood = Arc::new(AtomicI64::new(0));
     let listener = TcpListener::bind(&env.listen).await.wrap_report(format_args!("binding {}", env.listen))?;
     // Three missed passes is a stall worth a restart; a single failed one is Slack or OpenTodo being away.
-    let stale_after = i64::try_from(env.poll_seconds.saturating_mul(3).saturating_add(60)).unwrap_or(i64::MAX);
+    let poll_seconds = env.poll_seconds.max(5);
+    let stale_after = i64::try_from(poll_seconds.saturating_mul(3).saturating_add(60)).unwrap_or(i64::MAX);
     let health = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/readyz", get(ready))
@@ -86,10 +87,10 @@ async fn run(env: &Env, sides: Sides) -> erris::Result<()> {
 
     let mut terminate = signal(SignalKind::terminate()).wrap_report("listening for SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).wrap_report("listening for SIGINT")?;
-    let mut ticker = tokio::time::interval(Duration::from_secs(env.poll_seconds.max(5)));
+    let mut ticker = tokio::time::interval(Duration::from_secs(poll_seconds));
     // A pass longer than the period is followed by a full period, never by a burst of late ticks.
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    tracing::info!(poll_seconds = env.poll_seconds, dry_run = env.dry_run, listen = %env.listen, "started");
+    tracing::info!(poll_seconds, dry_run = env.dry_run, listen = %env.listen, "started");
 
     let mut running = true;
     while running {
@@ -117,7 +118,8 @@ async fn run(env: &Env, sides: Sides) -> erris::Result<()> {
     Ok(())
 }
 
-/// 200 while passes keep reading both sides, 503 once they have not for three periods.
+/// 200 while passes keep reading both sides; 503 before the first one and once none has for three periods and a
+/// minute.
 async fn ready(State((last_good, stale_after)): State<(LastGood, i64)>) -> StatusCode {
     let age = Timestamp::now().as_second().saturating_sub(last_good.load(Ordering::Relaxed));
     if age <= stale_after { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }

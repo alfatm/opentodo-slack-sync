@@ -11,8 +11,10 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
   Slack said on the last pass is kept in one global custom text field of the task, because Slack keeps no
   modification time: without that memory "completed in OpenTodo" and "reopened in Slack" look the same. The price
   is one visible field on every task.
-- **Polling, both sides.** Slack has no event for a to-do; one request to each side per pass is simpler than a
+- **Polling, both sides.** Slack has no event for a to-do; reading both lists on every pass is simpler than a
   stream on one of them and loses nothing.
+- **One instance per person.** Two at once can each make a task for the same new to-do, so a deployment runs one
+  replica and stops the old one before it starts the new.
 - **On doubt, nothing.** The service never deletes a task and never completes a to-do it is unsure about.
 
 ## What a pass does
@@ -25,7 +27,7 @@ step: a to-do saved in Slack becomes a task, and completing or rescheduling eith
 | Completed or reopened in OpenTodo | the to-do follows |
 | Due moved or cleared on one side | the other follows; a date-only task due reaches Slack at `DEFAULT_DUE_TIME` |
 | Both sides changed the same thing | Slack wins |
-| The task is in the Trash | its to-do is completed; the task is never made again |
+| The task is in the Trash | its to-do is completed, once; the task is never made again. Reopened in Slack afterwards, the to-do stays open; taken back out of the Trash, the task reopens it |
 | The task is in the Inbox | left alone: OpenTodo refuses custom fields there. Move it to any project |
 | The task has no memory (the field was cleared) | the task is made to match Slack |
 | A Salesforce to-do changed in OpenTodo | left alone: Slack does not let it change |
@@ -38,7 +40,11 @@ Limits:
 - A task purged from the Trash while its to-do is still pending is made again.
 - A snooze is not carried over: a snoozed to-do counts as pending.
 - A Slack due time inside the repeated hour of a clock change moves one hour earlier once.
-- Every pass lists all of the person's to-dos, completed ones included, 50 to a request.
+- Every pass lists all of the person's to-dos, completed ones included, 50 to a request, and waits out Slack's
+  rate limit; with thousands of them a pass takes minutes.
+- When Slack refuses a change made in OpenTodo, the task keeps it, the log names the refusal on every pass, and
+  what Slack itself changes still reaches the task.
+- A to-do in a status this build does not know is passed by, with a warning.
 
 ## Configuration
 
@@ -52,7 +58,7 @@ Limits:
 | `OPENTODO_FIELD` | `Slack sync` | the global text field of the memory; made when missing |
 | `TIMEZONE` | `UTC` | the IANA zone a Slack due time is written in on a task |
 | `DEFAULT_DUE_TIME` | `09:00` | the wall time a date-only task due stands for in Slack |
-| `POLL_SECONDS` | `60` | seconds between passes, at least 5 |
+| `POLL_SECONDS` | `60` | seconds between passes; fewer than 5 counts as 5 |
 | `DRY_RUN` | `false` | log what a pass would send and send nothing |
 | `LISTEN` | `0.0.0.0:8080` | the health endpoint |
 | `LOG` | `info` | a `tracing` filter directive; `debug` also shows what was left alone and why |
@@ -66,8 +72,8 @@ Limits:
 | `opentodo-slack-sync probe` | lists the to-dos through the live API: checks the token and `todos:read` |
 | `opentodo-slack-sync probe --write` | also makes a to-do and completes it: checks `todos:write` |
 
-`/healthz` answers 200 while the process runs; `/readyz` answers 503 once no pass has read both sides for three
-periods.
+`/healthz` answers 200 while the process runs; `/readyz` answers 503 before the first pass and once none has read
+both sides for three periods and a minute.
 
 ## First start
 
