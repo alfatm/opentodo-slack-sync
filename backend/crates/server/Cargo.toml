@@ -9,6 +9,18 @@ name = "opentodo-slack-sync"
 path = "src/main.rs"
 
 [dependencies]
+axum = { workspace = true }
+clap = { workspace = true }
+envstruct = { workspace = true }
+erris = { workspace = true }
+jiff = { workspace = true }
+model = { workspace = true }
+opentodo = { workspace = true }
+slack = { workspace = true }
+sync = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

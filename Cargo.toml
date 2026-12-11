@@ -31,7 +31,7 @@ double_negations = "deny"
 [workspace.dependencies]
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-envstruct = { version = "2.0.0", default-features = false }
+envstruct = { version = "2.0.0", default-features = false, features = ["serde_json"] }
 erris = { version = "4.2.0", default-features = false, features = ["span", "tracked"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 model = { path = "backend/crates/model" }
