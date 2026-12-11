@@ -56,8 +56,8 @@ pub struct Context<'a> {
     pub now_ms: i64,
     /// Slack user ids to the names shown for them; a mention of an id that is not here stays the id.
     pub names: &'a BTreeMap<String, String>,
-    /// The memory of this person's to-dos, by Slack to-do id. A to-do that is not here has no memory: Slack is then
-    /// the truth for its task.
+    /// The memory of this person's to-dos, by Slack to-do id. A to-do that is not here has no memory: its pair is
+    /// then merged, so that neither side's work is undone (see [`plan`]).
     pub memory: &'a BTreeMap<String, Memory>,
     /// The Slack workspace of the person, for links into the Slack app.
     pub team_id: &'a str,
@@ -145,6 +145,12 @@ pub fn message_key(channel_id: &str, message_ts: &str) -> String {
 ///
 /// A task belongs to a to-do when its origin names the to-do's id or, for a to-do of a message, the message's
 /// [`message_key`]; a new task for a message to-do is made under that key, so asking for the message again finds it.
+///
+/// A live pair without memory (a task made from a message, a reconnect) cannot tell which side changed, and full
+/// passes are rare, so taking either side as the truth would undo work done on the other. It is merged attribute by
+/// attribute instead: done on either side makes both done; a due only one side has goes to the other; two different
+/// dues take Slack's; a task due that cannot be read is left alone. A to-do Slack does not let change (a Salesforce
+/// task) is a `ReadOnlySource` skip, and its memory records Slack's own state.
 #[must_use]
 pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
     let mut out = Plan { create: Vec::new(), pairs: Vec::new(), skipped: Vec::new() };
@@ -461,26 +467,49 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
 
     // The memory as it would be were only Slack's own changes taken: what the task learns when Slack refuses
     // the update planned for it.
-    let mut from_slack = memory;
+    let from_slack: Memory;
 
     let new_memory = match memory {
-        // Slack is the truth: the task is made to match it and learns what it said. A task due that cannot be
-        // read is left as it is: clearing it would lose what the user wrote.
+        // Nothing tells which side changed since the pair was made, so neither side's work is undone: a done on
+        // either side makes both done, a due only one side has goes to the other, and where both have a due and they
+        // differ Slack wins. A task due that cannot be read is left as it is on both sides.
         None => {
-            if s_done != o_done {
-                patch.completed_at = Some(s_done.then_some(ctx.now_ms));
-            }
-            if let Some(due) = s_task_due
-                && o_due.is_ok()
-                && o_due != Ok(s_due)
-            {
-                patch.due = Some(due);
-            }
-            Memory { done: s_done, due: s_due }
+            from_slack = Memory { done: s_done, due: s_due };
+            let done = if s_done == o_done {
+                s_done
+            } else if s_done {
+                patch.completed_at = Some(Some(ctx.now_ms));
+                true
+            } else if editable(todo) {
+                update.status = Some(TodoStatus::Completed);
+                true
+            } else {
+                read_only = true;
+                s_done
+            };
+            let due = match (s_due, o_due) {
+                (None, Ok(Some(task_due))) => {
+                    if editable(todo) {
+                        update.date_due = Some(task_due);
+                        Some(task_due)
+                    } else {
+                        read_only = true;
+                        None
+                    }
+                }
+                (Some(_), Ok(task_due)) if task_due != s_due => {
+                    if let Some(due) = s_task_due {
+                        patch.due = Some(due);
+                    }
+                    s_due
+                }
+                _ => s_due,
+            };
+            Memory { done, due }
         }
         Some(m) => {
             let slack_moved_due = s_due != m.due && s_task_due.is_some();
-            from_slack = Some(Memory { done: s_done, due: if slack_moved_due { s_due } else { m.due } });
+            from_slack = Memory { done: s_done, due: if slack_moved_due { s_due } else { m.due } };
             let done = if s_done != m.done {
                 if s_done != o_done {
                     patch.completed_at = Some(s_done.then_some(ctx.now_ms));
@@ -533,9 +562,9 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
     let slack = (update != TodoUpdate::default()).then_some(update);
     let task_patch = (patch != TaskPatch::default()).then_some(patch);
     // The task patch holds only what Slack changed, so it is also what the task needs when Slack refuses.
-    let (task_if_refused, remember_if_refused) = match (&slack, from_slack) {
-        (Some(_), Some(kept)) => (task_patch.clone(), (memory != Some(kept)).then_some(kept)),
-        _ => (None, None),
+    let (task_if_refused, remember_if_refused) = match &slack {
+        Some(_) => (task_patch.clone(), (memory != Some(from_slack)).then_some(from_slack)),
+        None => (None, None),
     };
     if slack.is_some() || task_patch.is_some() || remember.is_some() {
         out.pairs.push(PairChange {

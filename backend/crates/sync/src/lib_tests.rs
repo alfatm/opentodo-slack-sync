@@ -601,11 +601,14 @@ fn an_inbox_pair_is_reconciled() -> erris::Result<()> {
     Ok(())
 }
 
-/// Without a memory Slack is the truth: the task takes Slack's status and due, the memory learns it, and Slack gets
-/// nothing; the memory of another to-do is not this one's. Mutations: a Slack update sent, the due or status not
-/// matched, the memory looked up by another key.
+/// Without a memory a pair is merged: a task done in OpenTodo completes its pending to-do, and where both sides have
+/// a different due Slack's wins; the memory learns the state Slack will have, and a refused update leaves the task
+/// with Slack's due and the memory with Slack's current state. The memory of another to-do is not this one's.
+/// Mutations: the task reopened because Slack is pending (Slack as the truth), Slack's due not winning, the memory
+/// taking Slack's state before the update, the fallback carrying the task's own change, the memory looked up by
+/// another key.
 #[test]
-fn without_memory_the_task_is_made_to_match_slack() -> erris::Result<()> {
+fn without_memory_a_pair_is_merged() -> erris::Result<()> {
     let tz = zone()?;
     let at = secs("2026-12-12T08:30:00Z")?;
     let others = BTreeMap::from([("T-other".to_owned(), completed(None)), ("k1".to_owned(), completed(None))]);
@@ -613,8 +616,86 @@ fn without_memory_the_task_is_made_to_match_slack() -> erris::Result<()> {
     unknown.completed_at = Some(5);
     unknown.due = Some(berlin("2026-12-20", "11:00"));
     let got = plan(&[todo("T1", TodoStatus::Pending, Some(at))], &[unknown], &ctx(&tz, &others));
-    let patch = TaskPatch { completed_at: Some(None), due: Some(Some(berlin("2026-12-12", "09:30"))) };
+    let patch = TaskPatch { completed_at: None, due: Some(Some(berlin("2026-12-12", "09:30"))) };
+    let want = PairChange {
+        slack: Some(TodoUpdate { status: Some(TodoStatus::Completed), date_due: None }),
+        task: Some(patch.clone()),
+        remember: Some(completed(Some(at))),
+        task_if_refused: Some(patch),
+        remember_if_refused: Some(pending(Some(at))),
+        ..pair(None, None, None)
+    };
+    be::eq!(got, only_pairs(vec![want]))?;
+    Ok(())
+}
+
+/// A task completed in OpenTodo whose to-do is pending and has no memory (made by the shortcut and completed before
+/// the first pass) completes the to-do and is left untouched; applied, the next pass is empty. Mutation: the task
+/// reopened to match Slack, which undid the person's work on the first pass.
+#[test]
+fn without_memory_a_task_done_in_opentodo_completes_its_todo() -> erris::Result<()> {
+    let tz = zone()?;
+    let done = Task { completed_at: Some(5), ..task("k1", "T1") };
+    let todos = vec![todo("T1", TodoStatus::Pending, None)];
+    let got = plan(&todos, std::slice::from_ref(&done), &ctx(&tz, &NO_MEMORY));
+    let want = PairChange {
+        remember_if_refused: Some(pending(None)),
+        ..pair(Some(TodoUpdate { status: Some(TodoStatus::Completed), date_due: None }), None, Some(completed(None)))
+    };
+    be::eq!(got, only_pairs(vec![want]))?;
+    converges("done in OpenTodo", todos, vec![done], BTreeMap::new())
+}
+
+/// A task with a due and a to-do without one, and no memory: Slack gets the task's due. The reverse, a to-do with a
+/// due and a task without, gives the task Slack's. Mutations: Slack's missing due taken as the truth (the task's due
+/// cleared), the due not sent to Slack, the task left without Slack's due.
+#[test]
+fn without_memory_a_due_only_one_side_has_goes_to_the_other() -> erris::Result<()> {
+    let tz = zone()?;
+    let at = secs("2026-12-12T08:30:00Z")?;
+    let with_due = Task { due: Some(berlin("2026-12-12", "09:30")), ..task("k1", "T1") };
+    let todos = vec![todo("T1", TodoStatus::Pending, None)];
+    let got = plan(&todos, std::slice::from_ref(&with_due), &ctx(&tz, &NO_MEMORY));
+    let want = PairChange {
+        remember_if_refused: Some(pending(None)),
+        ..pair(Some(TodoUpdate { status: None, date_due: Some(at) }), None, Some(pending(Some(at))))
+    };
+    be::eq!(got, only_pairs(vec![want]))?;
+    converges("due in OpenTodo only", todos, vec![with_due], BTreeMap::new())?;
+
+    let todos = vec![todo("T1", TodoStatus::Pending, Some(at))];
+    let got = plan(&todos, &[task("k1", "T1")], &ctx(&tz, &NO_MEMORY));
+    let patch = TaskPatch { completed_at: None, due: Some(Some(berlin("2026-12-12", "09:30"))) };
     be::eq!(got, only_pairs(vec![pair(None, Some(patch), Some(pending(Some(at))))]))?;
+    converges("due in Slack only", todos, vec![task("k1", "T1")], BTreeMap::new())
+}
+
+/// Both sides done and no memory: only the memory is written. Mutations: a Slack update or a task patch sent for a
+/// state both already have, the memory not written.
+#[test]
+fn without_memory_both_done_only_learns_it() -> erris::Result<()> {
+    let tz = zone()?;
+    let done = Task { completed_at: Some(5), ..task("k1", "T1") };
+    let got = plan(&[todo("T1", TodoStatus::Completed, None)], &[done], &ctx(&tz, &NO_MEMORY));
+    be::eq!(got, only_pairs(vec![pair(None, None, Some(completed(None)))]))?;
+    Ok(())
+}
+
+/// A Salesforce to-do without memory takes nothing from OpenTodo: a task done or with a due of its own is one
+/// `ReadOnlySource` skip, and the memory records Slack's own state. Mutations: the editable check dropped, the memory
+/// recording the task's state (the next pass would then complete the task's way in Slack's name).
+#[test]
+fn without_memory_a_salesforce_todo_takes_nothing_from_opentodo() -> erris::Result<()> {
+    let tz = zone()?;
+    let salesforce = SlackTodo { source: TodoSource::SalesforceTask, ..todo("T1", TodoStatus::Pending, None) };
+    let changed = Task { completed_at: Some(5), due: Some(berlin("2026-12-12", "09:30")), ..task("k1", "T1") };
+    let got = plan(&[salesforce], &[changed], &ctx(&tz, &NO_MEMORY));
+    let want = Plan {
+        create: Vec::new(),
+        pairs: vec![pair(None, None, Some(pending(None)))],
+        skipped: vec![skip("T1", "k1", SkipReason::ReadOnlySource)],
+    };
+    be::eq!(got, want)?;
     Ok(())
 }
 
@@ -763,7 +844,18 @@ fn a_planned_pass_converges() -> erris::Result<()> {
             vec![with(Some(5), Some(berlin("2026-12-20", "11:00")))],
             BTreeMap::new(),
         ),
-        ("no memory, completed in Slack", vec![completed_todo(None)], vec![with(None, on_time)], BTreeMap::new()),
+        (
+            "no memory, completed in Slack",
+            vec![completed_todo(None)],
+            vec![with(None, on_time.clone())],
+            BTreeMap::new(),
+        ),
+        (
+            "no memory, done and due in OpenTodo",
+            vec![pending_todo(None)],
+            vec![with(Some(5), on_time)],
+            BTreeMap::new(),
+        ),
         ("in the Inbox", vec![completed_todo(Some(at))], vec![inbox], remembered),
         ("trash", vec![pending_todo(None)], vec![trashed], remembers(pending(None))),
     ];
