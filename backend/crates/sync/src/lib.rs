@@ -1,1 +1,383 @@
 //! The reconciliation of one pass: pure, no network, no clock of its own.
+//!
+//! A to-do and a task are a pair when the task's origin names the to-do. Slack keeps no modification time, so
+//! what Slack said on the last pass is remembered in one custom text field of the task; a difference from that
+//! memory tells which side changed. When both sides changed the same attribute, Slack wins. On doubt (a task in
+//! the Inbox, a second task for one to-do, a to-do gone from Slack, a due that cannot be read) the pass changes
+//! nothing and reports a [`Skip`] or leaves the attribute as it is: it never deletes a task and never completes a
+//! to-do it is unsure about.
+
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, civil};
+use model::{Due, NewTask, Origin, SlackTodo, Task, TaskPatch, TodoSource, TodoStatus, TodoUpdate};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+mod lib_tests;
+
+/// The origin `kind` and `provider` of a task this service created.
+const ORIGIN_KIND: &str = "import";
+const ORIGIN_PROVIDER: &str = "slack";
+/// The title of a task whose to-do has none.
+const UNTITLED: &str = "Slack to-do";
+
+/// What a pass needs besides the two lists.
+pub struct Context<'a> {
+    /// The project new tasks are created in.
+    pub project_id: &'a str,
+    /// The custom field that remembers what Slack last said.
+    pub field_id: &'a str,
+    /// The zone a Slack due time is written in on a task, and a task's date-only due is read in.
+    pub tz: &'a TimeZone,
+    /// Its IANA name, written into a task's `due.tz`.
+    pub tz_name: &'a str,
+    /// The wall time a date-only task due stands for in Slack.
+    pub default_time: civil::Time,
+    /// Unix milliseconds, for `completed_at`.
+    pub now_ms: i64,
+}
+
+/// The changes of one pass and what it left alone on doubt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub create: Vec<NewTask>,
+    pub pairs: Vec<PairChange>,
+    pub skipped: Vec<Skip>,
+}
+
+impl Plan {
+    /// Nothing to send to either side; skips may still be there.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.create.is_empty() && self.pairs.is_empty()
+    }
+}
+
+/// What one pair needs. The caller sends `slack` first and sends `task` only when that succeeded (or was `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairChange {
+    pub todo_id: String,
+    pub task_id: String,
+    pub slack: Option<TodoUpdate>,
+    pub task: Option<TaskPatch>,
+}
+
+/// A to-do or task the pass left alone, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skip {
+    pub todo_id: Option<String>,
+    pub task_id: Option<String>,
+    pub reason: SkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The paired task is in the Inbox, where OpenTodo refuses custom field writes.
+    InboxTask,
+    /// A second live task claims the same to-do.
+    DuplicateTask,
+    /// OpenTodo changed something Slack does not let this to-do take (a Salesforce task).
+    ReadOnlySource,
+    /// The paired to-do is no longer in Slack's list.
+    TodoGone,
+}
+
+/// Plans one pass over the user's to-dos and every task of theirs, tombstones included. The result is
+/// deterministic: creates, pairs and skips follow the order of `todos`, then the skips of tasks whose to-do is
+/// gone follow by task id. Applying the plan to both sides and planning again gives an empty plan.
+#[must_use]
+pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
+    let mut out = Plan { create: Vec::new(), pairs: Vec::new(), skipped: Vec::new() };
+
+    let mut candidates: BTreeMap<&str, Vec<&Task>> = BTreeMap::new();
+    let mut orphans: Vec<&Task> = Vec::new();
+    let todo_ids: BTreeSet<&str> = todos.iter().map(|todo| todo.id.as_str()).collect();
+    for task in tasks {
+        let Some(origin) = slack_origin(task) else { continue };
+        match origin.id.as_deref() {
+            Some(id) if todo_ids.contains(id) => candidates.entry(id).or_default().push(task),
+            _ => orphans.push(task),
+        }
+    }
+
+    for todo in todos {
+        let found = candidates.get(todo.id.as_str()).map_or(&[][..], Vec::as_slice);
+        let mut live: Vec<&Task> = found.iter().copied().filter(|task| task.deleted_at.is_none()).collect();
+        live.sort_by(|a, b| oldest_first(a, b));
+        match live.split_first() {
+            Some((pair, others)) => {
+                for other in others {
+                    out.skipped.push(skip(Some(&todo.id), Some(&other.id), SkipReason::DuplicateTask));
+                }
+                reconcile(todo, pair, ctx, &mut out);
+            }
+            None => {
+                let trashed = found.iter().copied().min_by(|a, b| oldest_first(a, b));
+                match trashed {
+                    Some(task) => in_trash(todo, task, &mut out),
+                    None => create(todo, ctx, &mut out),
+                }
+            }
+        }
+    }
+
+    let mut gone: Vec<&Task> = orphans.into_iter().filter(|task| task.deleted_at.is_none()).collect();
+    gone.sort_by(|a, b| a.id.cmp(&b.id));
+    for task in gone {
+        let todo_id = slack_origin(task).and_then(|origin| origin.id.as_deref());
+        out.skipped.push(skip(todo_id, Some(&task.id), SkipReason::TodoGone));
+    }
+    out
+}
+
+/// The origin of a task this service created, whatever its to-do id.
+fn slack_origin(task: &Task) -> Option<&Origin> {
+    task.origin
+        .as_ref()
+        .filter(|origin| origin.kind == ORIGIN_KIND && origin.provider.as_deref() == Some(ORIGIN_PROVIDER))
+}
+
+/// The older task first; the id settles a tie.
+fn oldest_first(a: &Task, b: &Task) -> Ordering {
+    (a.created_at, &a.id).cmp(&(b.created_at, &b.id))
+}
+
+fn skip(todo_id: Option<&str>, task_id: Option<&str>, reason: SkipReason) -> Skip {
+    Skip { todo_id: todo_id.map(str::to_owned), task_id: task_id.map(str::to_owned), reason }
+}
+
+/// A to-do with no task at all: a pending one gets its task, a completed one is history and stays out.
+fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
+    if slack_done(todo) {
+        return;
+    }
+    let s_due = slack_due(todo);
+    let title = if todo.title.trim().is_empty() { UNTITLED.to_owned() } else { todo.title.clone() };
+    // A due jiff cannot hold is left off the task; the memory keeps Slack's value, so later passes leave the due
+    // alone instead of clearing it in Slack.
+    let due = s_due.and_then(|secs| to_task(secs, ctx));
+    let memory = Memory { done: false, due: s_due };
+    out.create.push(NewTask {
+        title,
+        project_id: ctx.project_id.to_owned(),
+        due,
+        origin: Origin {
+            kind: ORIGIN_KIND.to_owned(),
+            provider: Some(ORIGIN_PROVIDER.to_owned()),
+            id: Some(todo.id.clone()),
+            url: todo.permalink.clone(),
+        },
+        fields: BTreeMap::from([(ctx.field_id.to_owned(), memory.text())]),
+    });
+}
+
+/// A to-do whose task is in the Trash: the user threw the task away, so the to-do is completed. The task is never
+/// patched and never recreated.
+fn in_trash(todo: &SlackTodo, task: &Task, out: &mut Plan) {
+    if slack_done(todo) {
+        return;
+    }
+    if !editable(todo) {
+        out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReadOnlySource));
+        return;
+    }
+    out.pairs.push(PairChange {
+        todo_id: todo.id.clone(),
+        task_id: task.id.clone(),
+        slack: Some(TodoUpdate { status: Some(TodoStatus::Completed), date_due: None }),
+        task: None,
+    });
+}
+
+/// One live pair: rules for the Inbox, a missing memory and a remembered state.
+fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
+    if task.project_id.is_none() {
+        out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::InboxTask));
+        return;
+    }
+    let s_done = slack_done(todo);
+    let s_due = slack_due(todo);
+    // `None`: Slack's due is beyond what a task can hold, so the due is left as it is on both sides.
+    let s_task_due: Option<Option<Due>> = match s_due {
+        None => Some(None),
+        Some(secs) => to_task(secs, ctx).map(Some),
+    };
+    let o_done = task.completed_at.is_some();
+    let o_due = task_due(task, ctx);
+    let stored = task.fields.get(ctx.field_id);
+    let memory = stored.and_then(|text| Memory::parse(text));
+
+    let mut patch = TaskPatch::default();
+    let mut update = TodoUpdate::default();
+    let mut read_only = false;
+
+    let new_memory = match memory {
+        // Slack is the truth: the task is made to match it and learns what it said.
+        None => {
+            if s_done != o_done {
+                patch.completed_at = Some(s_done.then_some(ctx.now_ms));
+            }
+            if let Some(due) = s_task_due
+                && o_due != Ok(s_due)
+            {
+                patch.due = Some(due);
+            }
+            Memory { done: s_done, due: s_due }
+        }
+        Some(m) => {
+            let done = if s_done != m.done {
+                if s_done != o_done {
+                    patch.completed_at = Some(s_done.then_some(ctx.now_ms));
+                }
+                s_done
+            } else if o_done != m.done {
+                if editable(todo) {
+                    let status = if o_done { TodoStatus::Completed } else { TodoStatus::Pending };
+                    update.status = Some(status);
+                    o_done
+                } else {
+                    read_only = true;
+                    m.done
+                }
+            } else {
+                m.done
+            };
+            let due = if s_due != m.due {
+                match s_task_due {
+                    Some(due) => {
+                        if o_due != Ok(s_due) {
+                            patch.due = Some(due);
+                        }
+                        s_due
+                    }
+                    None => m.due,
+                }
+            } else {
+                match o_due {
+                    Ok(d) if d != m.due => {
+                        if editable(todo) {
+                            update.date_due = Some(d.unwrap_or(0));
+                            d
+                        } else {
+                            read_only = true;
+                            m.due
+                        }
+                    }
+                    _ => m.due,
+                }
+            };
+            Memory { done, due }
+        }
+    };
+
+    let text = new_memory.text();
+    if stored != Some(&text) {
+        patch.fields.insert(ctx.field_id.to_owned(), text);
+    }
+    if read_only {
+        out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReadOnlySource));
+    }
+    let slack = (update != TodoUpdate::default()).then_some(update);
+    let task_patch = (patch != TaskPatch::default()).then_some(patch);
+    if slack.is_some() || task_patch.is_some() {
+        out.pairs.push(PairChange { todo_id: todo.id.clone(), task_id: task.id.clone(), slack, task: task_patch });
+    }
+}
+
+/// `Snoozed` is not done.
+fn slack_done(todo: &SlackTodo) -> bool {
+    todo.status == TodoStatus::Completed
+}
+
+/// Slack's due to the minute, a task's precision. Slack stores a cleared due as the creation time.
+fn slack_due(todo: &SlackTodo) -> Option<i64> {
+    let secs = todo.date_due?;
+    if secs <= 0 || secs == todo.date_created {
+        return None;
+    }
+    Some(secs - secs.rem_euclid(60))
+}
+
+/// Slack refuses to complete, reopen or reschedule a Salesforce task.
+fn editable(todo: &SlackTodo) -> bool {
+    todo.source != TodoSource::SalesforceTask
+}
+
+/// A Slack due as a task's due in the user's zone; `None` beyond the range jiff holds.
+fn to_task(secs: i64, ctx: &Context<'_>) -> Option<Due> {
+    let at = Timestamp::from_second(secs).ok()?;
+    let wall = ctx.tz.to_datetime(at);
+    Some(Due {
+        date: wall.date().to_string(),
+        time: Some(format!("{:02}:{:02}", wall.hour(), wall.minute())),
+        tz: Some(ctx.tz_name.to_owned()),
+    })
+}
+
+/// A task's due as Slack would store it; `None` when its date, time or zone does not read.
+fn to_slack(due: &Due, ctx: &Context<'_>) -> Option<i64> {
+    let date = civil::Date::strptime("%Y-%m-%d", &due.date).ok()?;
+    let Some(time_text) = &due.time else {
+        let at = ctx.tz.to_timestamp(date.to_datetime(ctx.default_time)).ok()?;
+        return Some(at.as_second());
+    };
+    let time = civil::Time::strptime("%H:%M", time_text).ok()?;
+    let zone = match &due.tz {
+        Some(name) => TimeZone::get(name).ok()?,
+        None => ctx.tz.clone(),
+    };
+    let at = zone.to_timestamp(date.to_datetime(time)).ok()?;
+    Some(at.as_second())
+}
+
+/// The task's due cannot be read, so it says nothing about what changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CannotTell;
+
+/// The task's due as Slack would see it.
+fn task_due(task: &Task, ctx: &Context<'_>) -> Result<Option<i64>, CannotTell> {
+    match &task.due {
+        None => Ok(None),
+        Some(due) => to_slack(due, ctx).map(Some).ok_or(CannotTell),
+    }
+}
+
+/// What Slack said on the last pass, kept in the task's field as `<pending|completed> <-|unix seconds>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Memory {
+    done: bool,
+    due: Option<i64>,
+}
+
+impl Memory {
+    /// Any text other than the exact form [`Memory::text`] writes is no memory.
+    fn parse(text: &str) -> Option<Self> {
+        let (status, due) = text.split_once(' ')?;
+        let done = match status {
+            "pending" => false,
+            "completed" => true,
+            _ => return None,
+        };
+        let due = if due == "-" {
+            None
+        } else {
+            let secs: i64 = due.parse().ok()?;
+            // Only the form this service writes: `+5` or `05` read as numbers but are someone else's text.
+            let canonical = secs.to_string();
+            if canonical != due {
+                return None;
+            }
+            Some(secs)
+        };
+        Some(Self { done, due })
+    }
+
+    fn text(self) -> String {
+        let status = if self.done { "completed" } else { "pending" };
+        match self.due {
+            Some(secs) => format!("{status} {secs}"),
+            None => format!("{status} -"),
+        }
+    }
+}
