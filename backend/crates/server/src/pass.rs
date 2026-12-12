@@ -10,6 +10,7 @@
 //! fit the same way.
 
 use crate::config::Zone;
+use crate::fleet::rate_limited;
 use crate::metrics::{Failure, Metrics};
 use erris::prelude::*;
 use jiff::Timestamp;
@@ -90,24 +91,25 @@ impl Names {
                 continue;
             }
             let asked = ask_name(slack, &id, &mut complained).await;
-            if let Some(name) = asked {
+            if let Ok(name) = asked {
                 known.insert(id, name);
             }
         }
         known.iter().filter_map(|(id, name)| name.clone().map(|name| (id.clone(), name))).collect()
     }
 
-    /// Slack's answer about `id`, asked the first time: `Some(None)` when it knows no such user, `None` when the
-    /// lookup failed (one warning).
-    async fn answer(&self, slack: &slack::Client, id: &str) -> Option<Option<String>> {
+    /// Slack's answer about `id`, asked the first time: `None` when it knows no such user.
+    ///
+    /// # Errors
+    /// The lookup failed or Slack refused it; already one warning.
+    async fn answer(&self, slack: &slack::Client, id: &str) -> erris::Result<Option<String>> {
         let mut known = self.known.lock().await;
         if let Some(name) = known.get(id) {
-            return Some(name.clone());
+            return Ok(name.clone());
         }
-        let asked = ask_name(slack, id, &mut false).await;
-        let name = asked?;
+        let name = ask_name(slack, id, &mut false).await?;
         known.insert(id.to_owned(), name.clone());
-        Some(name)
+        Ok(name)
     }
 }
 
@@ -118,8 +120,39 @@ enum Answer {
     Unknown,
     /// Slack limited the lookup.
     Limited,
-    /// The lookup failed (network, a 5xx); already a warning.
+    /// The lookup ended in an error, already a warning: a new task goes without the part, and a re-import judges it
+    /// ([`judged`]).
+    Failed(erris::Report),
+}
+
+/// What a re-import makes of Slack's answer about one part of a message's source.
+enum Part {
+    /// The part, or `None` where Slack will not say: the task is rewritten without it.
+    Given(Option<String>),
+    Limited,
     Failed,
+}
+
+/// The one place a re-import tells a refusal from a failure. Slack refusing the lookup with a code (`missing_scope`,
+/// `user_not_visible`, any code of `ok: false` but a rate limit) will not say, so the task is rewritten without the
+/// part, as a new task would be: a person without a scope would otherwise never get a task rewritten. A rate limit
+/// (HTTP 429 or `ratelimited`) is limited. Anything else (Slack unreachable, an HTTP 5xx, an answer that does not read)
+/// failed: the task keeps its text for a later pass, since rewritten without the part it would read poorer for good.
+fn judged(answer: Answer) -> Part {
+    match answer {
+        Answer::Found(part) => Part::Given(Some(part)),
+        Answer::Unknown => Part::Given(None),
+        Answer::Limited => Part::Limited,
+        Answer::Failed(report) => {
+            if rate_limited(&report) {
+                Part::Limited
+            } else if slack::refused(&report).is_some() {
+                Part::Given(None)
+            } else {
+                Part::Failed
+            }
+        }
+    }
 }
 
 /// The source of a message as a re-import needs it: complete as far as Slack will say, or not at all.
@@ -129,20 +162,20 @@ enum Looked {
     Failed,
 }
 
-/// Slack's answer about `id`: the name it shows, or `Some(None)` when it knows no such user. `None` when the lookup
-/// failed, with one warning per caller's batch (`complained`): without the scope every lookup fails alike.
-async fn ask_name(slack: &slack::Client, id: &str, complained: &mut bool) -> Option<Option<String>> {
+/// Slack's answer about `id`: the name it shows, or `None` when it knows no such user.
+///
+/// # Errors
+/// The lookup failed or Slack refused it, with one warning per caller's batch (`complained`): without the scope every
+/// lookup fails alike.
+async fn ask_name(slack: &slack::Client, id: &str, complained: &mut bool) -> erris::Result<Option<String>> {
     let looked_up = slack.user_name(id).await;
-    match looked_up {
-        Ok(name) => Some(name),
-        Err(report) => {
-            if !*complained {
-                tracing::warn!(user = %id, error = ?report, "a user could not be named");
-                *complained = true;
-            }
-            None
-        }
+    if let Err(report) = &looked_up
+        && !*complained
+    {
+        tracing::warn!(user = %id, error = ?report, "a user could not be named");
+        *complained = true;
     }
+    looked_up
 }
 
 /// What conversations are called (`#general`, `@Ann`), by the Slack user id of the person looking and the channel
@@ -474,13 +507,13 @@ impl Sides {
         let asked = self.author_of(channel_id, message_ts).await;
         let author = match asked {
             Answer::Found(author) => Some(author),
-            Answer::Unknown | Answer::Failed => None,
+            Answer::Unknown | Answer::Failed(_) => None,
             Answer::Limited => return None,
         };
         let labelled = self.label(channel_id).await;
         let channel = match labelled {
             Answer::Found(label) => Some(label),
-            Answer::Unknown | Answer::Failed => None,
+            Answer::Unknown | Answer::Failed(_) => None,
             Answer::Limited => return None,
         };
         Some(Source { author, channel })
@@ -488,21 +521,19 @@ impl Sides {
 
     /// [`Sides::source_of`] for a re-import, which rewrites a task that already has a text: a part Slack will not
     /// give is left out as for a new task, but a lookup that failed or was limited gives no source at all, so the task
-    /// keeps its text until a later pass learns the whole of it.
+    /// keeps its text until a later pass learns the whole of it ([`judged`]).
     async fn complete_source_of(&self, channel_id: &str, message_ts: &str) -> Looked {
         let asked = self.author_of(channel_id, message_ts).await;
-        let author = match asked {
-            Answer::Found(author) => Some(author),
-            Answer::Unknown => None,
-            Answer::Limited => return Looked::Limited,
-            Answer::Failed => return Looked::Failed,
+        let author = match judged(asked) {
+            Part::Given(author) => author,
+            Part::Limited => return Looked::Limited,
+            Part::Failed => return Looked::Failed,
         };
         let labelled = self.label(channel_id).await;
-        let channel = match labelled {
-            Answer::Found(label) => Some(label),
-            Answer::Unknown => None,
-            Answer::Limited => return Looked::Limited,
-            Answer::Failed => return Looked::Failed,
+        let channel = match judged(labelled) {
+            Part::Given(label) => label,
+            Part::Limited => return Looked::Limited,
+            Part::Failed => return Looked::Failed,
         };
         Looked::Found(Source { author, channel })
     }
@@ -514,9 +545,9 @@ impl Sides {
             Ok(Lookup::Found(Author::User(id))) => {
                 let named = self.names.answer(&self.slack, &id).await;
                 match named {
-                    Some(Some(name)) => Answer::Found(name),
-                    Some(None) => Answer::Unknown,
-                    None => Answer::Failed,
+                    Ok(Some(name)) => Answer::Found(name),
+                    Ok(None) => Answer::Unknown,
+                    Err(report) => Answer::Failed(report),
                 }
             }
             Ok(Lookup::Found(Author::Named(name))) => Answer::Found(name),
@@ -526,7 +557,7 @@ impl Sides {
                 let slack_user = &self.slack_user_id;
                 let channel = channel_id;
                 tracing::warn!(%slack_user, %channel, error = ?report, "a message's author could not be read");
-                Answer::Failed
+                Answer::Failed(report)
             }
         }
     }
@@ -545,9 +576,9 @@ impl Sides {
             Ok(Lookup::Found(Channel::Direct(user))) => {
                 let named = self.names.answer(&self.slack, &user).await;
                 match named {
-                    Some(Some(name)) => format!("@{name}"),
-                    Some(None) => return Answer::Unknown,
-                    None => return Answer::Failed,
+                    Ok(Some(name)) => format!("@{name}"),
+                    Ok(None) => return Answer::Unknown,
+                    Err(report) => return Answer::Failed(report),
                 }
             }
             Ok(Lookup::Unknown) => return Answer::Unknown,
@@ -555,7 +586,7 @@ impl Sides {
             Err(report) => {
                 let slack_user = &self.slack_user_id;
                 tracing::warn!(%slack_user, channel = %channel_id, error = ?report, "a channel could not be named");
-                return Answer::Failed;
+                return Answer::Failed(report);
             }
         };
         self.labels.known.lock().unwrap_or_else(PoisonError::into_inner).insert(key, label.clone());

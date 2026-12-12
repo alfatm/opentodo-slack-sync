@@ -708,6 +708,56 @@ async fn a_failed_lookup_leaves_the_task_to_a_later_reimport_pass() -> erris::Re
     Ok(())
 }
 
+/// A person whose token lacks `users:read` (Slack answers every `users.info` with `missing_scope`) still gets their
+/// re-import: its tasks are rewritten without the author, it is over in one pass, and no message says it was given
+/// up. A `users.info` that answers HTTP 500 instead still leaves the task as it was, put off to a later pass.
+/// Mutations: every error of a lookup taken as failed (nothing rewritten, the re-import given up after three
+/// passes), a refusal taken as a rate limit, a server error taken as Slack's refusal (the task rewritten without its
+/// author for good).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_refusal_to_name_the_author_does_not_hold_the_reimport() -> erris::Result<()> {
+    let authored_by_a_user = |rig: &Rig, count: usize, refusal: (axum::http::StatusCode, &'static str)| {
+        old_message_tasks(rig, count);
+        let mut world = rig.world();
+        for n in 1..=count {
+            world.authors.insert(stamp(n), json!({ "user": "UA" }));
+        }
+        world.users_refusal = Some(refusal);
+    };
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    authored_by_a_user(&rig, 2, (axum::http::StatusCode::OK, "missing_scope"));
+    rig.ask_reimport("U1").await;
+    let without_author = |ts: &str| {
+        let header = "2023.11.14 · #general";
+        let link = format!("[Открыть в Slack]({})", crate::test_rig::permalink("C1", ts));
+        json!({
+            "title": format!("{header}: Call Bob"),
+            "description": format!("{link}\n\n{header}\n\nCall Bob"),
+            "project_id": null,
+            "section_id": null,
+        })
+    };
+    let want = vec![("k1".to_owned(), without_author(&stamp(1))), ("k2".to_owned(), without_author(&stamp(2)))];
+    be::eq!(rig.rewrites(), want)?;
+    be::sure!(rig.fleet.person(connection.id).await.reimport.is_none(), "the re-import outlived its one pass")?;
+    be::eq!(
+        dm_texts(&rig),
+        vec!["Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 2.".to_owned()]
+    )?;
+
+    let broken = crate::test_rig::rig(Duration::ZERO).await?;
+    let connection = broken.connect("U1", "O1").await?;
+    authored_by_a_user(&broken, 1, (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal"));
+    broken.ask_reimport("U1").await;
+    be::empty!(broken.rewrites())?;
+    be::sure!(broken.fleet.person(connection.id).await.reimport.is_some(), "a server error ended the re-import")?;
+    let summary = dm_texts(&broken).last().cloned().unwrap_or_default();
+    be::contains!(summary, "Отложено сообщений — 1")?;
+    Ok(())
+}
+
 /// A saved message of `user` in the workspace `T1`: a quiet full pass.
 fn star_added(user: &str) -> Incoming {
     Incoming::StarAdded {

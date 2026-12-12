@@ -59,6 +59,8 @@ pub struct World {
     pub channels: BTreeMap<String, Value>,
     /// The names `users.info` gives, by user id; any other is `user_not_found`.
     pub users: BTreeMap<String, String>,
+    /// Slack answers every `users.info` with this status and, with `ok: false`, this code.
+    pub users_refusal: Option<(StatusCode, &'static str)>,
     /// The person's `app_link_schemes` as OpenTodo's export holds it: a JSON array in a string, `""` for none.
     pub app_link_schemes: String,
     /// OpenTodo's export fails with HTTP 500.
@@ -197,6 +199,9 @@ fn slack_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
         "conversations.history" | "conversations.replies" => messages_answer(&world, seen, method),
         "conversations.info" => channel_answer(&world, seen),
         "users.info" => {
+            if let Some((status, code)) = world.users_refusal {
+                return (status, json!({ "ok": false, "error": code }));
+            }
             let id = seen.param("user").unwrap_or_default();
             match world.users.get(&id) {
                 Some(name) => {
@@ -380,6 +385,7 @@ async fn built_rig(
         broken: BTreeSet::new(),
         channels: BTreeMap::new(),
         users: BTreeMap::new(),
+        users_refusal: None,
         app_link_schemes: String::new(),
         export_fails: false,
         webhooks: BTreeMap::new(),
