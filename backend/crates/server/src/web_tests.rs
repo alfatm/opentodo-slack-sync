@@ -904,6 +904,36 @@ async fn a_reconnect_replaces_the_webhook_and_a_failure_does_not_fail_it() -> er
     Ok(())
 }
 
+/// The connect step holds the person while it keeps the new connection's webhook: a watch round that comes while
+/// OpenTodo is still making that webhook passes the person by, and one webhook is made and stored. Mutation: the hold
+/// removed, so the round, reading the row before the webhook is stored, makes a second one and overwrites the first.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_watch_round_during_the_connect_makes_no_second_webhook() -> erris::Result<()> {
+    let hooks_url = "https://todo.example.com/api/slack-sync/hooks/opentodo";
+    let rig = crate::test_rig::paced_hooks_rig(hooks_url, Duration::from_millis(500)).await?;
+    let making = || {
+        requests(&rig.opentodo)
+            .iter()
+            .any(|seen| seen.method == reqwest::Method::POST && seen.path == "/api/v1/webhooks")
+    };
+    let round = async {
+        // OpenTodo has the request to make the webhook and holds its answer back for the pace.
+        let started = until(making).await;
+        rig.fleet.watch_round(&rig.store).await;
+        started
+    };
+    let (finished, started) = tokio::join!(finish_on(&rig, Some(hooks_url)), round);
+    be::eq!(finished?, reqwest::StatusCode::OK)?;
+    be::sure!(started, "the connect step never made a webhook")?;
+    let made: Vec<String> = rig.world().webhooks.keys().cloned().collect();
+    be::len!(made, 1)?;
+    let connection = be::some!(rig.store.connection_by_slack_user("U7").await?)?;
+    let stored = be::some!(connection.webhook)?;
+    be::eq!(made, vec![stored.id])?;
+    Ok(())
+}
+
 /// The usual reconnect follows a disabled connection: its webhook is deleted in OpenTodo all the same. Mutation: the
 /// old webhook read from the active connection only, which a disabled one is not.
 #[tokio::test]

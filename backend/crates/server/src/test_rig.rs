@@ -356,7 +356,12 @@ pub async fn continued_rig(cooldown: Duration, continue_after: Duration) -> erri
 
 /// [`rig`] whose watch keeps every person's webhook pointed at `hooks_url`.
 pub async fn hooks_rig(hooks_url: &str) -> erris::Result<Rig> {
-    built_rig(Duration::ZERO, Duration::ZERO, Some(hooks_url.to_owned()), false, CONTINUE_AFTER).await
+    paced_hooks_rig(hooks_url, Duration::ZERO).await
+}
+
+/// [`hooks_rig`] with OpenTodo answering each request `pace` after it arrived.
+pub async fn paced_hooks_rig(hooks_url: &str, pace: Duration) -> erris::Result<Rig> {
+    built_rig(Duration::ZERO, pace, Some(hooks_url.to_owned()), false, CONTINUE_AFTER).await
 }
 
 /// [`rig`] without a cooldown in a dry run (`DRY_RUN`).

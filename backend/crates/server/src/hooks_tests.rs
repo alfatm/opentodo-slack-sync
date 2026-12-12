@@ -46,7 +46,11 @@ struct Hooked {
 }
 
 async fn hooked(capacity: usize) -> erris::Result<Hooked> {
-    let rig = rig(Duration::ZERO).await?;
+    hooked_on(rig(Duration::ZERO).await?, capacity).await
+}
+
+/// [`hooked`] on `rig`.
+async fn hooked_on(rig: Rig, capacity: usize) -> erris::Result<Hooked> {
     let connection = rig.connect("U1", "O1").await?;
     rig.store.set_webhook(connection.id, Some(&Hook { id: "w1".to_owned(), secret: SECRET.to_owned() })).await?;
     let (queue, deliveries) = mpsc::channel(capacity);
@@ -408,6 +412,40 @@ async fn deliveries_of_one_waiting_task_coalesce() -> erris::Result<()> {
     worker.await?;
     be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
     be::eq!(updates(&rig), vec![update("T1", "completed")])?;
+    Ok(())
+}
+
+/// A delivery that arrives while the work of an earlier one for the same task is reading that task is queued and
+/// worked again: the task, completed in OpenTodo after that read was answered (open, nothing to send), is read a
+/// second time and its to-do completed in Slack; both deliveries are counted `queued`. Mutation: the task let go of
+/// the pending ones after its work rather than before the read (the second delivery taken as a duplicate, the
+/// completion left to the watch).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_delivery_while_the_task_is_read_is_worked_again() -> erris::Result<()> {
+    let paced = crate::test_rig::paced_rig(Duration::ZERO, Duration::from_millis(800)).await?;
+    let hooked = hooked_on(paced, 16).await?;
+    let id = hooked.connection.id;
+    hooked.rig.world().tasks.push(task("k1", "Call Bob", "T1", None));
+    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    let (rig, base, stop, worker) = start_worker(hooked);
+    be::eq!(post_delivery(&base, "d1", "k1").await?, 204)?;
+    // OpenTodo has answered the read, and holds the answer back for the pace.
+    let reading = crate::test_rig::until(|| gets(&rig, "/api/v1/tasks/k1") == 1).await;
+    be::sure!(reading, "the first delivery's work never read the task")?;
+    {
+        let mut world = rig.world();
+        let found = world.tasks.iter_mut().find(|task| task.get("id") == Some(&json!("k1")));
+        let fields = be::some!(found.and_then(Value::as_object_mut))?;
+        fields.insert("completed_at".to_owned(), json!(5));
+    }
+    be::eq!(post_delivery(&base, "d2", "k1").await?, 204)?;
+    be::eq!(counted(&rig, "hook_deliveries", "result", "queued")?, some("2"))?;
+    let completed = crate::test_rig::until(|| updates(&rig) == vec![update("T1", "completed")]).await;
+    be::sure!(completed, "the delivery that came during the read was not worked")?;
+    be::eq!(gets(&rig, "/api/v1/tasks/k1"), 2)?;
+    stop.send_replace(true);
+    worker.await?;
     Ok(())
 }
 
