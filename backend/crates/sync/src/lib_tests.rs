@@ -934,7 +934,7 @@ const TS: &str = "1700000000.000100";
 const PERMALINK: &str = "https://acme.slack.com/archives/C024BE91L/p1700000000000100";
 const APP_LINK: &str = "[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=1700000000.000100)";
 /// When the message of [`message`] was written, in Berlin.
-const DATE: &str = "14.11.2023 23:13";
+const DATE: &str = "2023.11.14";
 
 /// A Slack origin with an address.
 fn origin_at(id: &str, url: Option<&str>) -> Option<Origin> {
@@ -1077,7 +1077,7 @@ fn the_task_of_a_message_reads_like_the_task_of_its_todo() -> erris::Result<()> 
 /// A message with date, channel and author: the title is the header, `: ` and the first line; the description the
 /// link, the header and the whole text, apart by an empty line. The ts is late evening in UTC and past midnight in
 /// Berlin, in January. Mutations: the date written in UTC (the day before), the day or month not zero-padded, the
-/// month and day swapped, a 12-hour clock, the parts in another order or joined by another mark, the text cut to
+/// month and day swapped, the time written, the parts in another order or joined by another mark, the text cut to
 /// the title, a single line break between blocks.
 #[test]
 fn a_message_task_says_when_where_and_by_whom() -> erris::Result<()> {
@@ -1085,7 +1085,7 @@ fn a_message_task_says_when_where_and_by_whom() -> erris::Result<()> {
     let ts = format!("{}.000200", secs("2026-01-04T23:05:00Z")?);
     let message =
         SavedMessage { message_ts: ts.clone(), ..saved("Call Bob\nabout the budget", None, ann_in_general()) };
-    let header = "05.01.2026 00:05 · #general · Ann";
+    let header = "2026.01.05 · #general · Ann";
     let link = format!("[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message={ts})");
     be::eq!(
         worded(&message, &wording(&tz, true)),
@@ -1095,7 +1095,7 @@ fn a_message_task_says_when_where_and_by_whom() -> erris::Result<()> {
         message_ts: format!("{}.000200", secs("2026-07-09T13:07:00Z")?),
         ..saved("Call Bob", None, Source::default())
     };
-    be::eq!(worded(&afternoon, &wording(&tz, false)).0, "09.07.2026 15:07: Call Bob")?;
+    be::eq!(worded(&afternoon, &wording(&tz, false)).0, "2026.07.09: Call Bob")?;
     Ok(())
 }
 

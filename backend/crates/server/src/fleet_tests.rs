@@ -255,13 +255,10 @@ async fn a_new_message_todo_gets_a_task_that_says_who_wrote_it_and_where() -> er
         world.users.insert("UA".to_owned(), "Ann".to_owned());
     }
     rig.commands.handle(sync_all("U1")).await;
-    be::eq!(
-        rig.titles(),
-        vec!["14.11.2023 22:13 · #general · Ann: Call Bob", "14.11.2023 22:14 · #general · Jira: Call Ann"]
-    )?;
+    be::eq!(rig.titles(), vec!["2023.11.14 · #general · Ann: Call Bob", "2023.11.14 · #general · Jira: Call Ann"])?;
     let description = rig.world().tasks.first().and_then(|task| task.get("description").cloned());
     let link = "[Открыть в Slack](https://x.slack.com/archives/C1/p1700000000000100)";
-    be::eq!(description, Some(json!(format!("{link}\n\n14.11.2023 22:13 · #general · Ann\n\nCall Bob"))))?;
+    be::eq!(description, Some(json!(format!("{link}\n\n2023.11.14 · #general · Ann\n\nCall Bob"))))?;
     be::len!(rig.slack_calls("conversations.info"), 1)?;
     Ok(())
 }
@@ -287,7 +284,7 @@ async fn each_person_of_a_direct_conversation_sees_the_other() -> erris::Result<
     // The stand-ins share one list of to-dos and of tasks: the second person's to-do is another message.
     rig.world().todos = vec![todo("T2", "pending", "Call Ann", Some(("D1", "1700000060.000200")))];
     rig.commands.handle(sync_all("U2")).await;
-    be::eq!(rig.titles(), vec!["14.11.2023 22:13 · @Bob · Bob: Call Bob", "14.11.2023 22:14 · @Ann · Ann: Call Ann"])?;
+    be::eq!(rig.titles(), vec!["2023.11.14 · @Bob · Bob: Call Bob", "2023.11.14 · @Ann · Ann: Call Ann"])?;
     be::len!(rig.slack_calls("conversations.info"), 2)?;
     Ok(())
 }
@@ -315,7 +312,7 @@ async fn a_limited_lookup_puts_the_rest_of_the_message_todos_off() -> erris::Res
         world.limited.insert(stamps[1].to_owned());
     }
     rig.commands.handle(sync_all("U1")).await;
-    be::eq!(rig.titles(), vec!["14.11.2023 22:13 · #general · Jira: Call Bob", "Write the report"])?;
+    be::eq!(rig.titles(), vec!["2023.11.14 · #general · Jira: Call Bob", "Write the report"])?;
     be::eq!(rig.histories(), vec![stamps[0].to_owned(), stamps[1].to_owned()])?;
     be::none!(rig.memory(connection.id, "T2").await?)?;
     be::none!(rig.memory(connection.id, "T3").await?)?;
@@ -333,10 +330,10 @@ async fn a_limited_lookup_puts_the_rest_of_the_message_todos_off() -> erris::Res
     be::eq!(
         rig.titles(),
         vec![
-            "14.11.2023 22:13 · #general · Jira: Call Bob",
+            "2023.11.14 · #general · Jira: Call Bob",
             "Write the report",
-            "14.11.2023 22:14 · #general · Jira: Call Bob",
-            "14.11.2023 22:15 · #general · Jira: Call Bob",
+            "2023.11.14 · #general · Jira: Call Bob",
+            "2023.11.14 · #general · Jira: Call Bob",
         ]
     )?;
     be::eq!(
@@ -369,11 +366,7 @@ async fn an_unknown_or_failed_lookup_leaves_its_part_out() -> erris::Result<()> 
     rig.commands.handle(sync_all("U1")).await;
     be::eq!(
         rig.titles(),
-        vec![
-            "14.11.2023 22:13 · #general: Call Bob",
-            "14.11.2023 22:14 · Jira: Call Ann",
-            "14.11.2023 22:15 · #general: Call Eve",
-        ]
+        vec!["2023.11.14 · #general: Call Bob", "2023.11.14 · Jira: Call Ann", "2023.11.14 · #general: Call Eve",]
     )?;
     Ok(())
 }
@@ -429,7 +422,7 @@ async fn a_pass_looks_up_a_bounded_number_of_messages() -> erris::Result<()> {
     rig.commands.handle(sync_all("U1")).await;
     let titles = rig.titles();
     be::len!(&titles, cap)?;
-    be::eq!(titles.first().map(String::as_str), Some("14.11.2023 22:13 · @ann, @bob, @carl · Jira: Call Bob"))?;
+    be::eq!(titles.first().map(String::as_str), Some("2023.11.14 · @ann, @bob, @carl · Jira: Call Bob"))?;
     be::len!(rig.histories(), cap)?;
     Ok(())
 }

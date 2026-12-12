@@ -104,8 +104,8 @@ A task made from a message (**Добавить в OpenTodo**, **Sync**, a saved 
 
 | Part | What it holds |
 |---|---|
-| Title | `{date} · {channel} · {author}: {first line}`, e.g. `14.11.2023 22:13 · #general · Анна: Позвонить Бобу` |
-| `{date}` | when the message was written, `DD.MM.YYYY HH:MM` in the service's `TIMEZONE` |
+| Title | `{date} · {channel} · {author}: {first line}`, e.g. `2023.11.14 · #general · Анна: Позвонить Бобу` |
+| `{date}` | when the message was written, the day as `YYYY.MM.DD` in the service's `TIMEZONE` |
 | `{channel}` | `#name` for a channel; `@` and the other person's name for a direct conversation, so its two people see each other's name |
 | `{author}` | the name Slack shows for the person, or the name a bot or an integration posted under |
 | `{first line}` | the message's first line, at most 200 characters, with Slack's link and mention markup read as text |
@@ -115,9 +115,9 @@ A part Slack does not give is left out with its separator:
 
 | Missing | When | Title |
 |---|---|---|
-| `{author}` | the message was deleted or is hidden from the person, the person lacks the `*:history` scope of its conversation, or the lookup failed | `14.11.2023 22:13 · #general: Позвонить Бобу` |
-| `{channel}` | the conversation is hidden from the person, they lack its `*:read` scope, the other person of a direct conversation has no name, or the lookup failed | `14.11.2023 22:13 · Анна: Позвонить Бобу` |
-| both | a person connected before these scopes existed, until they connect again | `14.11.2023 22:13: Позвонить Бобу` |
+| `{author}` | the message was deleted or is hidden from the person, the person lacks the `*:history` scope of its conversation, or the lookup failed | `2023.11.14 · #general: Позвонить Бобу` |
+| `{channel}` | the conversation is hidden from the person, they lack its `*:read` scope, the other person of a direct conversation has no name, or the lookup failed | `2023.11.14 · Анна: Позвонить Бобу` |
+| both | a person connected before these scopes existed, until they connect again | `2023.11.14: Позвонить Бобу` |
 
 A to-do typed by hand in Slack has no message: its title is its first line, and a longer text is the description, as
 before.

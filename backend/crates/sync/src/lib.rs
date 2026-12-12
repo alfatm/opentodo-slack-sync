@@ -447,12 +447,12 @@ fn present(part: Option<&str>) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-/// When a message was written, as `DD.MM.YYYY HH:MM` in `tz`; `None` when its timestamp does not read.
+/// The day a message was written, as `YYYY.MM.DD` in `tz`; `None` when its timestamp does not read.
 fn message_date(message_ts: &str, tz: &TimeZone) -> Option<String> {
     let seconds = message_ts.split_once('.').map_or(message_ts, |(seconds, _)| seconds);
     let at = Timestamp::from_second(seconds.parse().ok()?).ok()?;
     let wall = tz.to_datetime(at);
-    Some(format!("{:02}.{:02}.{:04} {:02}:{:02}", wall.day(), wall.month(), wall.year(), wall.hour(), wall.minute()))
+    Some(format!("{:04}.{:02}.{:02}", wall.year(), wall.month(), wall.day()))
 }
 
 /// The Markdown link that opens a message in the Slack app. The https permalink opens a browser first; this one

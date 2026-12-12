@@ -110,10 +110,10 @@ async fn add_task_makes_one_task_per_message_and_answers_with_its_buttons() -> e
     let created = last(&creations)?;
     be::eq!(origin_field(created, "id"), "message:C1:1700000000.000100")?;
     be::eq!(origin_field(created, "url"), "https://x.slack.com/archives/C1/p1700000000000100")?;
-    be::eq!(created.body.get("title"), Some(&json!("14.11.2023 22:13: Call Bob")))?;
+    be::eq!(created.body.get("title"), Some(&json!("2023.11.14: Call Bob")))?;
     let replies = rig.replies();
     let reply = last(&replies)?;
-    be::eq!(text(reply), "Добавлено в OpenTodo: 14.11.2023 22:13: Call Bob")?;
+    be::eq!(text(reply), "Добавлено в OpenTodo: 2023.11.14: Call Bob")?;
     be::eq!(buttons(reply), task_buttons("k1"))?;
     be::eq!(reply.body.get("replace_original"), Some(&json!(false)))?;
 
@@ -122,7 +122,7 @@ async fn add_task_makes_one_task_per_message_and_answers_with_its_buttons() -> e
     let replies = rig.replies();
     be::len!(replies, 2)?;
     let reply = last(&replies)?;
-    be::eq!(text(reply), "Эта задача уже есть в OpenTodo: 14.11.2023 22:13: Call Bob")?;
+    be::eq!(text(reply), "Эта задача уже есть в OpenTodo: 2023.11.14: Call Bob")?;
     be::eq!(buttons(reply), task_buttons("k1"))?;
     be::eq!(rig.listings(), 0)?;
     Ok(())
@@ -145,18 +145,15 @@ async fn add_task_says_who_wrote_the_message_and_where() -> erris::Result<()> {
         world.limited.insert("1700000060.000200".to_owned());
     }
     rig.commands.handle(rig.message_shortcut("add_task", "U1", "1700000000.000100", "Call Bob")).await;
-    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 14.11.2023 22:13 · #general · Ann: Call Bob")?;
+    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 2023.11.14 · #general · Ann: Call Bob")?;
     rig.commands.handle(rig.message_shortcut("add_task", "U1", "1700000000.000100", "Call Bob")).await;
-    be::eq!(
-        text(last(&rig.replies())?),
-        "Эта задача уже есть в OpenTodo: 14.11.2023 22:13 · #general · Ann: Call Bob"
-    )?;
+    be::eq!(text(last(&rig.replies())?), "Эта задача уже есть в OpenTodo: 2023.11.14 · #general · Ann: Call Bob")?;
     be::eq!(rig.histories(), vec!["1700000000.000100".to_owned()])?;
     be::len!(rig.slack_calls("conversations.info"), 1)?;
 
     rig.commands.handle(rig.message_shortcut("add_task", "U1", "1700000060.000200", "Call Ann")).await;
-    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 14.11.2023 22:14: Call Ann")?;
-    be::eq!(rig.titles(), vec!["14.11.2023 22:13 · #general · Ann: Call Bob", "14.11.2023 22:14: Call Ann"])?;
+    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 2023.11.14: Call Ann")?;
+    be::eq!(rig.titles(), vec!["2023.11.14 · #general · Ann: Call Bob", "2023.11.14: Call Ann"])?;
     Ok(())
 }
 
@@ -369,8 +366,8 @@ async fn two_requests_of_one_person_do_not_overlap() -> erris::Result<()> {
     be::eq!(
         said,
         vec![
-            "Добавлено в OpenTodo: 01.01.1970 00:00: Call Bob".to_owned(),
-            "Эта задача уже есть в OpenTodo: 01.01.1970 00:00: Call Bob".to_owned(),
+            "Добавлено в OpenTodo: 1970.01.01: Call Bob".to_owned(),
+            "Эта задача уже есть в OpenTodo: 1970.01.01: Call Bob".to_owned(),
         ]
     )?;
     Ok(())
@@ -502,7 +499,7 @@ async fn a_stop_lets_the_work_in_flight_finish() -> erris::Result<()> {
     let drained = tokio::time::timeout(Duration::from_secs(10), rig.commands.drain(Duration::from_secs(25))).await;
     be::sure!(drained.is_ok(), "the stop waited for a delayed pass")?;
     be::len!(rig.creations(), 1)?;
-    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 01.01.1970 00:00: Call Bob")?;
+    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 1970.01.01: Call Bob")?;
 
     rig.commands.start(rig.message_shortcut("add_task", "U1", "2.2", "Call Ann"));
     tokio::time::sleep(Duration::from_millis(800)).await;
