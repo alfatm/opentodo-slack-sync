@@ -215,9 +215,16 @@ Slack's dialog, gives the person's tasks of this service today's wording and mov
 - **In portions.** A task of a message asks Slack who wrote it and where, as a new task does, and these lookups share
   the budget of a pass (at most 40, new tasks first). What does not fit, or what Slack limits, waits: the summary
   says how many were put off, and the service runs the next pass itself a minute later, until none is left. A task
-  already rewritten, or found right, in this re-import is not looked up again. A message Slack no longer gives the
-  author or channel of (deleted, hidden) is reworded without them, as a new task would be; one whose lookup failed
-  (Slack unreachable, a server error) keeps its text and waits for the next pass, counted as put off.
+  already rewritten, or found right, in this re-import is not looked up again.
+- **Slack refusing is not Slack failing.** A message whose author or channel Slack refuses to name (deleted, hidden,
+  a scope the person did not allow, such as `users:read`) is reworded without them, as a new task would be. One whose
+  lookup failed (Slack unreachable, a server error, an answer that does not read) keeps its text and waits for the
+  next pass, counted as put off: rewritten without the part, it would read poorer for good.
+- **Given up when it cannot move.** After three passes in a row that could not move it forward (nothing rewritten,
+  nothing newly found right), the re-import stops and the person gets a direct message saying so, with how many
+  tasks were left when the last pass could count them; pressing **Переимпортировать задачи** again starts it afresh.
+  A pass in which the re-import only waited behind new tasks (they spent the lookups, or Slack limited theirs) does
+  not count. A reconnect ends a running re-import without a message.
 - **The summary** of the passes counts the rewritten tasks («переписано — N»); a rewrite OpenTodo refused counts as
   failed and is tried again on the next pass.
 - **Kept in memory.** A restart forgets a re-import that was still running; asking again is safe: what was rewritten
