@@ -52,10 +52,10 @@ use tokio::task::{JoinError, JoinSet};
 const ADD_TASK: &str = "add_task";
 const SYNC_MESSAGE: &str = "sync_message";
 const SYNC_ALL: &str = "sync_all";
-pub(crate) const TASK_DONE: &str = "task_done";
+const TASK_DONE: &str = "task_done";
 const TASK_REMOVE: &str = "task_remove";
 /// The action ids of the link buttons: Slack reports their clicks too, and they ask for nothing.
-pub(crate) const OPEN_TASK: &str = "open_task";
+const OPEN_TASK: &str = "open_task";
 pub(crate) const CONNECT: &str = "connect";
 
 const NOT_CONNECTED: &str = "Connect OpenTodo to Slack first.";
@@ -219,7 +219,7 @@ impl Commands {
                     other => tracing::debug!(callback_id = other, slack_user = %user_id, "an unknown global shortcut"),
                 }
             }
-            Incoming::Button { action_id, value, user_id, team_id, response_url, trigger_id, on_home: _ } => {
+            Incoming::Button { action_id, value, user_id, team_id, response_url, trigger_id } => {
                 let asker = Who { user: &user_id, team: &team_id };
                 match action_id.as_str() {
                     TASK_DONE | TASK_REMOVE => {
@@ -925,7 +925,7 @@ fn warn_failed(connection: &Connection, report: &erris::Report, what: &str) {
 }
 
 /// The link that opens the task `task_id` in OpenTodo at `origin`.
-pub(crate) fn task_url(origin: &str, task_id: &str) -> String {
+fn task_url(origin: &str, task_id: &str) -> String {
     format!("{origin}/?task={}", query_value(task_id))
 }
 

@@ -496,7 +496,6 @@ impl Rig {
             team_id: "T1".to_owned(),
             response_url: Some(self.response_url()),
             trigger_id: None,
-            on_home: false,
         }
     }
 
@@ -509,7 +508,6 @@ impl Rig {
             team_id: "T1".to_owned(),
             response_url: None,
             trigger_id: trigger.map(str::to_owned),
-            on_home: true,
         }
     }
 

@@ -255,7 +255,6 @@ async fn a_button_is_read_from_its_first_action() -> erris::Result<()> {
         team_id: "T1".into(),
         response_url: Some("https://hooks.slack.com/actions/T1/1/secret-hook".into()),
         trigger_id: Some("1.2.secret-trigger".into()),
-        on_home: false,
     };
     be::eq!(incoming.clone(), want)?;
     let printed = format!("{incoming:?}");
@@ -274,15 +273,13 @@ async fn a_button_is_read_from_its_first_action() -> erris::Result<()> {
         team_id: "T1".into(),
         response_url: None,
         trigger_id: None,
-        on_home: false,
     };
     be::eq!(deliver("interactive", &bare).await?, want)?;
     Ok(())
 }
 
-/// A click on the Home tab reads as a button with its `trigger_id`, `on_home` and no `response_url`, whether Slack
-/// marks it by the container of type `view` or by a `view` of type `home`. Mutations: `on_home` fixed or read from
-/// only one of the two marks, the `trigger_id` dropped.
+/// A click on the Home tab reads as a button with its `trigger_id` and no `response_url`. Mutations: the `trigger_id`
+/// dropped, a payload with a `container` or a `view` not read.
 #[tokio::test]
 async fn a_home_tab_button_carries_its_trigger() -> erris::Result<()> {
     let by_container = json!({
@@ -299,18 +296,8 @@ async fn a_home_tab_button_carries_its_trigger() -> erris::Result<()> {
         team_id: "T1".into(),
         response_url: None,
         trigger_id: Some("1.2.home-trigger".into()),
-        on_home: true,
     };
-    be::eq!(deliver("interactive", &by_container).await?, want.clone())?;
-
-    for (drop, keep) in [("view", "container"), ("container", "view")] {
-        let mut marked_once = by_container.clone();
-        let fields = marked_once.as_object_mut();
-        if let Some(fields) = fields {
-            fields.remove(drop);
-        }
-        be::eq!(deliver("interactive", &marked_once).await?, want.clone(), "only the {keep} marks the Home tab")?;
-    }
+    be::eq!(deliver("interactive", &by_container).await?, want)?;
     Ok(())
 }
 

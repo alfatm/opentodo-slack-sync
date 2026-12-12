@@ -43,9 +43,6 @@ pub enum Incoming {
         response_url: Option<String>,
         /// The click's `trigger_id`: [`crate::App::open_modal`] takes it for three seconds.
         trigger_id: Option<String>,
-        /// The click was on the Home tab (`container.type == "view"`, or a `view` of type `home` in the payload). Such
-        /// a click carries no `response_url`.
-        on_home: bool,
     },
     /// The person saved a message (the event `star_added` with an item of type `message`), in the workspace
     /// `team_id`.
@@ -93,7 +90,7 @@ impl std::fmt::Debug for Incoming {
                     .field("team_id", team_id)
                     .finish()
             }
-            Self::Button { action_id, value, user_id, team_id, response_url, trigger_id, on_home } => {
+            Self::Button { action_id, value, user_id, team_id, response_url, trigger_id } => {
                 f.debug_struct("Button")
                     .field("action_id", action_id)
                     .field("value", value)
@@ -101,7 +98,6 @@ impl std::fmt::Debug for Incoming {
                     .field("team_id", team_id)
                     .field("response_url", &response_url.as_ref().map(|_| "…"))
                     .field("trigger_id", &trigger_id.as_ref().map(|_| "…"))
-                    .field("on_home", on_home)
                     .finish()
             }
             Self::StarAdded { user_id, team_id, channel_id, message_ts } => {
@@ -424,24 +420,7 @@ struct BlockActionsWire {
     #[serde(default)]
     trigger_id: Option<String>,
     #[serde(default)]
-    container: Option<KindWire>,
-    #[serde(default)]
-    view: Option<KindWire>,
-    #[serde(default)]
     actions: Vec<ActionWire>,
-}
-
-/// Any object read only for its `type`.
-#[derive(Deserialize)]
-struct KindWire {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-}
-
-impl KindWire {
-    fn is(wire: Option<&Self>, kind: &str) -> bool {
-        wire.and_then(|wire| wire.kind.as_deref()) == Some(kind)
-    }
 }
 
 #[derive(Deserialize)]
@@ -454,8 +433,7 @@ struct ActionWire {
 impl BlockActionsWire {
     /// The first action; `None` without any.
     fn into_incoming(self) -> Option<Incoming> {
-        let Self { user, team, response_url, trigger_id, container, view, actions } = self;
-        let on_home = KindWire::is(container.as_ref(), "view") || KindWire::is(view.as_ref(), "home");
+        let Self { user, team, response_url, trigger_id, actions } = self;
         let action = actions.into_iter().next()?;
         Some(Incoming::Button {
             action_id: action.action_id,
@@ -464,7 +442,6 @@ impl BlockActionsWire {
             team_id: team.id,
             response_url,
             trigger_id,
-            on_home,
         })
     }
 }

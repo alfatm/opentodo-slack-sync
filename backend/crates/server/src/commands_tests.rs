@@ -433,7 +433,6 @@ async fn an_item_from_another_workspace_is_not_connected() -> erris::Result<()> 
         team_id: "T2".to_owned(),
         response_url: Some(rig.response_url()),
         trigger_id: None,
-        on_home: false,
     };
     rig.commands.handle(button).await;
     let global = Incoming::GlobalShortcut {
