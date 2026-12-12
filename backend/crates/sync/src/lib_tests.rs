@@ -1539,6 +1539,52 @@ fn a_reimport_keeps_an_origin_under_the_todo_id() -> erris::Result<()> {
     Ok(())
 }
 
+/// A re-import never takes the web address off a task: when Slack gives no permalink this time, the origin a new task
+/// would carry has none, and the task keeps its own. Mutation: an origin without an address written over one with.
+#[test]
+fn a_reimport_never_drops_the_address_of_an_origin() -> erris::Result<()> {
+    let tz = zone()?;
+    let with = Context { app_links: false, ..ctx(&tz, &NO_MEMORY) };
+    let todos = [SlackTodo { permalink: None, ..message("Call Bob") }];
+    let made = be::some!(plan(&todos, &[], &with).create.into_iter().next())?.task;
+    be::eq!(&made.origin.url, &None)?;
+    let addressed = Task {
+        title: made.title,
+        description: made.description,
+        project_id: None,
+        origin: origin_at(&message_key(CHANNEL, TS), Some(PERMALINK)),
+        ..task("k1", "unused")
+    };
+    be::empty!(rewords(&todos, &[addressed], &with))?;
+    Ok(())
+}
+
+/// A task in the Trash whose origin opens its message in the Slack app still stands for the to-do: no second task is
+/// made. Mutation: the Trash matched by the origin id alone.
+#[test]
+fn a_trashed_task_opening_its_message_in_the_slack_app_is_never_recreated() -> erris::Result<()> {
+    let tz = zone()?;
+    let memory = remembers(pending(None));
+    let trashed = Task { origin: Some(app_origin()), deleted_at: Some(10), ..task("k1", "unused") };
+    let got = plan(&[message("Call Bob")], &[trashed], &ctx(&tz, &memory));
+    be::empty!(got.create)?;
+    Ok(())
+}
+
+/// The web address finds only an import task: a link someone attached by hand to the same message, kept by OpenTodo as
+/// a `url` origin of provider `slack`, is not this service's task of it. Mutation: the address compared on any kind.
+#[test]
+fn a_hand_made_link_to_the_message_is_not_its_task() -> erris::Result<()> {
+    let by_hand = Origin { kind: "url".into(), provider: Some("slack".into()), id: None, url: Some(PERMALINK.into()) };
+    let linked = Task { origin: Some(by_hand), ..task("k1", "unused") };
+    be::none!(task_of_message(&[linked], CHANNEL, TS, Some(PERMALINK)))?;
+    let import = Task { origin: origin_at("T1", Some(PERMALINK)), ..task("k2", "unused") };
+    let found =
+        task_of_message(std::slice::from_ref(&import), CHANNEL, TS, Some(PERMALINK)).map(|task| task.id.as_str());
+    be::eq!(found, Some("k2"))?;
+    Ok(())
+}
+
 /// A re-import never touches a completed task, a task in the Trash, a task whose to-do Slack no longer lists, or the
 /// second task claiming a to-do; the pair it does touch is the one [`plan`] pairs (the older). Mutations: the
 /// completed or trashed filter dropped, an orphan reworded, a duplicate reworded, the newer of two taken as the pair.

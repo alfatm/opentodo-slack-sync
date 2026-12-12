@@ -250,7 +250,8 @@ pub fn open_pairs<'a>(todos: &'a [SlackTodo], tasks: &'a [Task]) -> Vec<(&'a Sla
 /// Inbox is left out. Decides nothing about dues, completion or memory; reads only the wording parts of `ctx`.
 ///
 /// The origin is brought to the one a new task would carry only when both name the same key, so the pair is found
-/// again; a task whose origin names the to-do's opaque id keeps it.
+/// again; a task whose origin names the to-do's opaque id keeps it. An origin without an address is never written:
+/// Slack may give no permalink this time, and the task would lose the one it has.
 #[must_use]
 pub fn rewords(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Vec<Reword> {
     let mut out = Vec::new();
@@ -258,7 +259,8 @@ pub fn rewords(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Vec<Re
         let (title, description) = todo_words(todo, ctx);
         let wanted = todo_origin(todo, ctx);
         let same_key = task.origin.as_ref().and_then(origin_key) == origin_key(&wanted);
-        let origin = (same_key && task.origin.as_ref() != Some(&wanted)).then_some(wanted);
+        let brings = same_key && wanted.url.is_some() && task.origin.as_ref() != Some(&wanted);
+        let origin = brings.then_some(wanted);
         let right =
             task.title == title && task.description == description && task.project_id.is_none() && origin.is_none();
         if !right {
@@ -427,7 +429,7 @@ pub fn task_of_message<'a>(
         .filter(|task| {
             slack_origin(task).is_some_and(|origin| {
                 origin_key(origin).as_deref() == Some(key.as_str())
-                    || permalink.is_some_and(|url| origin.url.as_deref() == Some(url))
+                    || (origin.kind == ORIGIN_KIND && permalink.is_some_and(|url| origin.url.as_deref() == Some(url)))
             })
         })
         .min_by(|a, b| oldest_first(a, b))
