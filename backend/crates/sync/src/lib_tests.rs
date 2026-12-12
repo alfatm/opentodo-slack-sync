@@ -11,6 +11,8 @@ use crate::{
     SavedMessage,
     Skip,
     SkipReason,
+    Source,
+    Wording,
     message_key,
     plan,
     push,
@@ -38,6 +40,8 @@ fn zone() -> erris::Result<TimeZone> {
 static NO_NAMES: BTreeMap<String, String> = BTreeMap::new();
 /// No to-do has a memory.
 static NO_MEMORY: BTreeMap<String, Memory> = BTreeMap::new();
+/// Slack told nothing about any message.
+static NO_SOURCES: BTreeMap<String, Source> = BTreeMap::new();
 
 fn ctx<'a>(tz: &'a TimeZone, memory: &'a BTreeMap<String, Memory>) -> Context<'a> {
     Context {
@@ -48,6 +52,8 @@ fn ctx<'a>(tz: &'a TimeZone, memory: &'a BTreeMap<String, Memory>) -> Context<'a
         names: &NO_NAMES,
         memory,
         team_id: TEAM,
+        sources: &NO_SOURCES,
+        app_links: true,
     }
 }
 
@@ -261,33 +267,33 @@ fn a_new_pending_todo_gets_a_task_and_a_completed_one_nothing() -> erris::Result
     Ok(())
 }
 
-/// A saved message's task starts with a link that opens the message in the Slack app, followed by the full text
-/// when the title does not say it all; a manual to-do, or a message to-do missing its channel or its timestamp, gets
-/// no link; the origin keeps the https permalink. Mutations: the link left out or put after the text, no blank line
-/// between them, the team, channel or message taken from the wrong value, a link made from half the address, the
-/// permalink replaced by the app link.
+/// A saved message's task starts with a link that opens the message in the Slack app, then the message's date and
+/// the full text; a manual to-do, or a message to-do missing its channel or its timestamp, gets no link and no date;
+/// the origin keeps the https permalink. Mutations: the link left out or put after the text, no blank line between
+/// the blocks, the team, channel or message taken from the wrong value, a link made from half the address, the
+/// permalink replaced by the app link, a date on a to-do without a message.
 #[test]
 fn a_saved_message_links_into_the_slack_app() -> erris::Result<()> {
     let tz = zone()?;
-    let link = "[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=1700000000.000100)";
-    let description = |todo: SlackTodo| -> erris::Result<(Option<String>, Option<String>)> {
+    let made = |todo: SlackTodo| -> erris::Result<NewTask> {
         let got = plan(&[todo], &[], &ctx(&tz, &NO_MEMORY));
-        let made = be::some!(got.create.into_iter().next())?;
-        Ok((made.task.description, made.task.origin.url))
+        Ok(be::some!(got.create.into_iter().next())?.task)
     };
 
-    let (one_line, url) = description(message("Call Bob"))?;
-    be::eq!(one_line.as_deref(), Some(link))?;
-    be::eq!(url.as_deref(), Some("https://acme.slack.com/archives/C024BE91L/p1700000000000100"))?;
+    let one_line = made(message("Call Bob"))?;
+    be::eq!(one_line.title, format!("{DATE}: Call Bob"))?;
+    be::eq!(one_line.description, Some(format!("{APP_LINK}\n\n{DATE}\n\nCall Bob")))?;
+    be::eq!(one_line.origin.url.as_deref(), Some(PERMALINK))?;
 
-    let (multi_line, _) = description(message("Call Bob\nabout the &lt;budget&gt;"))?;
-    be::eq!(multi_line, Some(format!("{link}\n\nCall Bob\nabout the <budget>")))?;
+    let multi_line = made(message("Call Bob\nabout the &lt;budget&gt;"))?;
+    be::eq!(multi_line.description, Some(format!("{APP_LINK}\n\n{DATE}\n\nCall Bob\nabout the <budget>")))?;
 
-    be::eq!(description(todo("T1", TodoStatus::Pending, None))?.0, None)?;
-    let no_ts = SlackTodo { message_ts: None, ..message("Call Bob") };
-    be::eq!(description(no_ts)?.0, None)?;
-    let no_channel = SlackTodo { channel_id: None, ..message("Call Bob\nand Ann") };
-    be::eq!(description(no_channel)?.0.as_deref(), Some("Call Bob\nand Ann"))?;
+    let manual = made(todo("T1", TodoStatus::Pending, None))?;
+    be::eq!((manual.title.as_str(), manual.description), ("Call Bob", None))?;
+    let no_ts = made(SlackTodo { message_ts: None, ..message("Call Bob") })?;
+    be::eq!((no_ts.title.as_str(), no_ts.description), ("Call Bob", None))?;
+    let no_channel = made(SlackTodo { channel_id: None, ..message("Call Bob\nand Ann") })?;
+    be::eq!((no_channel.title.as_str(), no_channel.description.as_deref()), ("Call Bob", Some("Call Bob\nand Ann")))?;
     Ok(())
 }
 
@@ -307,7 +313,7 @@ fn the_slack_app_link_encodes_its_values() -> erris::Result<()> {
     let got = plan(&[todo], &[], &odd);
     let made = be::some!(got.create.first())?;
     be::eq!(
-        made.task.description.as_deref(),
+        made.task.description.as_deref().and_then(|description| description.lines().next()),
         Some("[Открыть в Slack](slack://channel?team=T-._~%20%2F%C3%BC&id=C1%3F&message=1700000000.000100%26x%3D1)")
     )?;
     Ok(())
@@ -927,6 +933,8 @@ const CHANNEL: &str = "C024BE91L";
 const TS: &str = "1700000000.000100";
 const PERMALINK: &str = "https://acme.slack.com/archives/C024BE91L/p1700000000000100";
 const APP_LINK: &str = "[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=1700000000.000100)";
+/// When the message of [`message`] was written, in Berlin.
+const DATE: &str = "14.11.2023 23:13";
 
 /// A Slack origin with an address.
 fn origin_at(id: &str, url: Option<&str>) -> Option<Origin> {
@@ -998,36 +1006,185 @@ fn a_new_task_of_a_message_is_made_under_its_key() -> erris::Result<()> {
     converges("a manual to-do", vec![todo("T2", TodoStatus::Pending, None)], Vec::new(), BTreeMap::new())
 }
 
-/// The task of a message reads like the task of its to-do: the cleaned first line, the app link first, the text
-/// when it says more than the title, mentions by name; its origin is the key and the permalink, and it has no due.
-/// Mutations: the to-do rules not shared (no link, no `Slack to-do`, a raw mention), the key or the permalink left
-/// out of the origin, a description that repeats a one-line title.
+/// The source of a message in `#general`, written by Ann.
+fn ann_in_general() -> Source {
+    Source { channel: Some("#general".into()), author: Some("Ann".into()) }
+}
+
+/// The message of [`message`] as saved by hand, with `text`, `permalink` and `source`.
+fn saved(text: &str, permalink: Option<&str>, source: Source) -> SavedMessage {
+    SavedMessage {
+        channel_id: CHANNEL.into(),
+        message_ts: TS.into(),
+        text: text.into(),
+        permalink: permalink.map(str::to_owned),
+        source,
+    }
+}
+
+/// The wording of a task in `tz` for team [`TEAM`], nobody known by name.
+fn wording(tz: &TimeZone, app_links: bool) -> Wording<'_> {
+    Wording { team_id: TEAM, names: &NO_NAMES, tz, app_links }
+}
+
+/// The title and description [`task_for_message`] gives.
+fn worded(message: &SavedMessage, wording: &Wording<'_>) -> (String, Option<String>) {
+    let task = task_for_message(message, wording);
+    (task.title, task.description)
+}
+
+/// The task of a message is worded exactly like the task [`plan`] makes for a to-do of that message, with the same
+/// source: header, short text, link and full text, mentions by name, `Slack to-do` for no text; its origin is the key
+/// and the permalink, and it has no due. Mutations: the two paths worded apart (the source, the zone, the names or
+/// the link choice not handed to one of them), the plan's source looked up by another key, the key or the permalink
+/// left out of the origin.
 #[test]
 fn the_task_of_a_message_reads_like_the_task_of_its_todo() -> erris::Result<()> {
-    let saved = |text: &str, permalink: Option<&str>| {
-        SavedMessage {
-            channel_id: CHANNEL.into(),
-            message_ts: TS.into(),
-            text: text.into(),
-            permalink: permalink.map(str::to_owned),
-        }
-    };
+    let tz = zone()?;
     let names = BTreeMap::from([("U1".to_owned(), "Ann".to_owned())]);
-    let made = |title: &str, description: String, url: Option<&str>| -> erris::Result<NewTask> {
-        let origin = be::some!(origin_at(&message_key(CHANNEL, TS), url))?;
-        Ok(NewTask { title: title.into(), description: Some(description), due: None, origin })
-    };
+    let sources = BTreeMap::from([
+        (message_key(CHANNEL, TS), ann_in_general()),
+        (message_key(CHANNEL, "1700000000.000999"), Source { channel: Some("#other".into()), author: None }),
+    ]);
+    let texts = ["Call Bob", "Call Bob\nabout the &lt;budget&gt;", "", "<@U1> call Bob"];
+    for app_links in [true, false] {
+        let with = Context { names: &names, sources: &sources, app_links, ..ctx(&tz, &NO_MEMORY) };
+        let words = Wording { names: &names, ..wording(&tz, app_links) };
+        for text in texts {
+            let from_todo = plan(&[message(text)], &[], &with);
+            let from_todo = be::some!(from_todo.create.into_iter().next())?.task;
+            let from_message = task_for_message(&saved(text, Some(PERMALINK), ann_in_general()), &words);
+            be::eq!(&from_message, &from_todo, "{text:?}, app links {app_links}")?;
+        }
+    }
 
-    let got = task_for_message(&saved("Call Bob", Some(PERMALINK)), TEAM, &names);
-    be::eq!(got, made("Call Bob", APP_LINK.to_owned(), Some(PERMALINK))?)?;
-    let got = task_for_message(&saved("Call Bob\nabout the &lt;budget&gt;", Some(PERMALINK)), TEAM, &names);
-    be::eq!(got, made("Call Bob", format!("{APP_LINK}\n\nCall Bob\nabout the <budget>"), Some(PERMALINK))?)?;
-    let got = task_for_message(&saved("", Some(PERMALINK)), TEAM, &names);
-    be::eq!(got, made("Slack to-do", APP_LINK.to_owned(), Some(PERMALINK))?)?;
-    let got = task_for_message(&saved("<@U1> call Bob", Some(PERMALINK)), TEAM, &names);
-    be::eq!(got, made("@Ann call Bob", APP_LINK.to_owned(), Some(PERMALINK))?)?;
-    let got = task_for_message(&saved("Call Bob", None), TEAM, &names);
-    be::eq!(got, made("Call Bob", APP_LINK.to_owned(), None)?)?;
+    let got = task_for_message(
+        &saved("<@U1> call Bob", Some(PERMALINK), ann_in_general()),
+        &Wording { names: &names, ..wording(&tz, true) },
+    );
+    let want = NewTask {
+        title: format!("{DATE} · #general · Ann: @Ann call Bob"),
+        description: Some(format!("{APP_LINK}\n\n{DATE} · #general · Ann\n\n@Ann call Bob")),
+        due: None,
+        origin: be::some!(origin_at(&message_key(CHANNEL, TS), Some(PERMALINK)))?,
+    };
+    be::eq!(got, want)?;
+    let (title, _) = worded(&saved("", None, Source::default()), &wording(&tz, true));
+    be::eq!(title, format!("{DATE}: Slack to-do"))?;
+    Ok(())
+}
+
+/// A message with date, channel and author: the title is the header, `: ` and the first line; the description the
+/// link, the header and the whole text, apart by an empty line. The ts is late evening in UTC and past midnight in
+/// Berlin, in January. Mutations: the date written in UTC (the day before), the day or month not zero-padded, the
+/// month and day swapped, a 12-hour clock, the parts in another order or joined by another mark, the text cut to
+/// the title, a single line break between blocks.
+#[test]
+fn a_message_task_says_when_where_and_by_whom() -> erris::Result<()> {
+    let tz = zone()?;
+    let ts = format!("{}.000200", secs("2026-01-04T23:05:00Z")?);
+    let message =
+        SavedMessage { message_ts: ts.clone(), ..saved("Call Bob\nabout the budget", None, ann_in_general()) };
+    let header = "05.01.2026 00:05 · #general · Ann";
+    let link = format!("[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message={ts})");
+    be::eq!(
+        worded(&message, &wording(&tz, true)),
+        (format!("{header}: Call Bob"), Some(format!("{link}\n\n{header}\n\nCall Bob\nabout the budget")))
+    )?;
+    let afternoon = SavedMessage {
+        message_ts: format!("{}.000200", secs("2026-07-09T13:07:00Z")?),
+        ..saved("Call Bob", None, Source::default())
+    };
+    be::eq!(worded(&afternoon, &wording(&tz, false)).0, "09.07.2026 15:07: Call Bob")?;
+    Ok(())
+}
+
+/// A part Slack did not give is left out of the header with its separator; an empty or blank part counts as not
+/// given; with no part at all the title is the first line alone and the description has no header block. Mutations:
+/// a dangling ` · ` or a leading `: `, an empty part kept, a header block of nothing, an unreadable ts read as the
+/// epoch.
+#[test]
+fn a_missing_part_leaves_no_separator_behind() -> erris::Result<()> {
+    let tz = zone()?;
+    let words = wording(&tz, true);
+    let source = |channel: Option<&str>, author: Option<&str>| {
+        Source { channel: channel.map(str::to_owned), author: author.map(str::to_owned) }
+    };
+    let cases = [
+        (TS, source(None, Some("Ann")), format!("{DATE} · Ann")),
+        (TS, source(Some("#general"), None), format!("{DATE} · #general")),
+        (TS, source(Some(""), Some("  ")), DATE.to_owned()),
+        (TS, Source::default(), DATE.to_owned()),
+        ("not-a-ts", ann_in_general(), "#general · Ann".to_owned()),
+        ("x.000100", source(Some("#general"), Some(" ")), "#general".to_owned()),
+    ];
+    for (ts, source, header) in cases {
+        let message = SavedMessage { message_ts: ts.into(), ..saved("Call Bob", None, source) };
+        let link = format!("[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message={ts})");
+        let want = (format!("{header}: Call Bob"), Some(format!("{link}\n\n{header}\n\nCall Bob")));
+        be::eq!(worded(&message, &words), want, "{ts} {header}")?;
+    }
+    let bare = SavedMessage { message_ts: "not-a-ts".into(), ..saved("Call Bob", None, Source::default()) };
+    let link = "[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=not-a-ts)";
+    be::eq!(worded(&bare, &words), ("Call Bob".to_owned(), Some(format!("{link}\n\nCall Bob"))))?;
+    Ok(())
+}
+
+/// A one-line message, whose title says it all, still has its text in the description after the link and the
+/// header. Mutation: the rule of a hand-typed to-do (no text when the title says it all) applied to a message.
+#[test]
+fn a_one_line_message_keeps_its_text_in_the_description() -> erris::Result<()> {
+    let tz = zone()?;
+    let (_, description) = worded(&saved("Call Bob", Some(PERMALINK), ann_in_general()), &wording(&tz, true));
+    be::eq!(description, Some(format!("{APP_LINK}\n\n{DATE} · #general · Ann\n\nCall Bob")))?;
+    Ok(())
+}
+
+/// The link opens the Slack app when OpenTodo does that for the person; otherwise it is the message's web address,
+/// with the characters that would end a Markdown link encoded, and without one there is no link line and no empty
+/// line before the header; a message with nothing to say has no description. Mutations: the app link always used,
+/// the permalink written raw (a `)` ends the link), an empty link line or a leading empty line, an empty description
+/// instead of none.
+#[test]
+fn the_link_follows_what_opentodo_opens() -> erris::Result<()> {
+    let tz = zone()?;
+    let odd = "https://acme.slack.com/archives/C1/p1?x=(a b)<c>";
+    let encoded = "[Открыть в Slack](https://acme.slack.com/archives/C1/p1?x=%28a%20b%29%3Cc%3E)";
+    let text = |message: &SavedMessage, app_links: bool| worded(message, &wording(&tz, app_links)).1;
+
+    let with_permalink = saved("Call Bob", Some(odd), ann_in_general());
+    let header = format!("{DATE} · #general · Ann");
+    be::eq!(text(&with_permalink, true), Some(format!("{APP_LINK}\n\n{header}\n\nCall Bob")))?;
+    be::eq!(text(&with_permalink, false), Some(format!("{encoded}\n\n{header}\n\nCall Bob")))?;
+    let plain = saved("Call Bob", Some(PERMALINK), ann_in_general());
+    be::eq!(text(&plain, false), Some(format!("[Открыть в Slack]({PERMALINK})\n\n{header}\n\nCall Bob")))?;
+    let without = saved("Call Bob", None, ann_in_general());
+    be::eq!(text(&without, false), Some(format!("{header}\n\nCall Bob")))?;
+    let nothing = SavedMessage { message_ts: "not-a-ts".into(), ..saved("", None, Source::default()) };
+    be::eq!(worded(&nothing, &wording(&tz, false)), ("Slack to-do".to_owned(), None))?;
+    Ok(())
+}
+
+/// A to-do typed by hand in Slack has no message: its title is the first line and its description the whole text
+/// only when the title does not say it all, with no header, date or link, whatever the sources and the link choice.
+/// Mutations: a header or date put on a to-do without a message, a link line without a message, the one-line text
+/// repeated in the description, the text of several lines dropped.
+#[test]
+fn a_todo_typed_by_hand_is_worded_as_before() -> erris::Result<()> {
+    let tz = zone()?;
+    let sources = BTreeMap::from([(message_key(CHANNEL, TS), ann_in_general()), ("T1".to_owned(), ann_in_general())]);
+    for app_links in [true, false] {
+        let with = Context { sources: &sources, app_links, ..ctx(&tz, &NO_MEMORY) };
+        let one_line = SlackTodo { permalink: Some(PERMALINK.into()), ..todo("T1", TodoStatus::Pending, None) };
+        let multi_line = SlackTodo { title: "Call Bob\nabout it".into(), ..todo("T2", TodoStatus::Pending, None) };
+        let got: Vec<(String, Option<String>)> = plan(&[one_line, multi_line], &[], &with)
+            .create
+            .into_iter()
+            .map(|made| (made.task.title, made.task.description))
+            .collect();
+        let want = vec![("Call Bob".to_owned(), None), ("Call Bob".to_owned(), Some("Call Bob\nabout it".to_owned()))];
+        be::eq!(got, want, "app links {app_links}")?;
+    }
     Ok(())
 }
 

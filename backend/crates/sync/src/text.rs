@@ -7,23 +7,18 @@ use std::collections::BTreeMap;
 /// The longest title, in characters; a longer first line is cut and ends in `…`.
 const TITLE_CHARS: usize = 200;
 
-/// The title of a task for a to-do titled `raw`, and its description when the title does not say it all.
-/// `None` for the title when `raw` has no text at all.
-pub(crate) fn title_and_description(raw: &str, names: &BTreeMap<String, String>) -> (Option<String>, Option<String>) {
+/// The title of a task for a to-do titled `raw` and the whole text, cleaned; `None` when `raw` has no text at all.
+pub(crate) fn title_and_text(raw: &str, names: &BTreeMap<String, String>) -> Option<(String, String)> {
     let text = plain(raw, names);
     let text = text.trim();
-    let first_line = text.lines().map(str::trim).find(|line| !line.trim_matches('`').trim().is_empty());
-    let Some(line) = first_line else {
-        return (None, None);
-    };
-    // A quoted line keeps its mark in the description; a title that starts with `>` reads as a typo.
+    let line = text.lines().map(str::trim).find(|line| !line.trim_matches('`').trim().is_empty())?;
+    // A quoted line keeps its mark in the text; a title that starts with `>` reads as a typo.
     let line = line.trim_start_matches('>').trim_start();
     let mut title: String = line.chars().take(TITLE_CHARS).collect();
     if line.chars().count() > TITLE_CHARS {
         title.push('…');
     }
-    let description = (text != title).then(|| text.to_owned());
-    (Some(title), description)
+    Some((title, text.to_owned()))
 }
 
 /// The ids of the users `raw` mentions without a name of its own (`<@U123>`), each once, in order.
@@ -90,13 +85,17 @@ fn reference(token: &str, names: &BTreeMap<String, String>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{mentioned_users, title_and_description};
+    use super::{mentioned_users, title_and_text};
     use erris::be;
     use erris::prelude::*;
     use std::collections::BTreeMap;
 
-    fn both(raw: &str) -> (Option<String>, Option<String>) {
-        title_and_description(raw, &BTreeMap::new())
+    fn title(raw: &str) -> Option<String> {
+        title_and_text(raw, &BTreeMap::new()).map(|(title, _)| title)
+    }
+
+    fn both(raw: &str) -> Option<(String, String)> {
+        title_and_text(raw, &BTreeMap::new())
     }
 
     /// A mention reads as the user's name when it is known, and as the id otherwise. Mutations: the name of
@@ -105,7 +104,10 @@ mod tests {
     fn a_mention_reads_as_the_name_when_it_is_known() -> erris::Result<()> {
         let names = BTreeMap::from([("U1".to_owned(), "Ann".to_owned())]);
         let raw = "<@U1> ask <@U2> and <@U1> again, cc <@U3|carl>";
-        be::eq!(title_and_description(raw, &names).0.as_deref(), Some("@Ann ask @U2 and @Ann again, cc carl"))?;
+        be::eq!(
+            title_and_text(raw, &names).map(|(title, _)| title).as_deref(),
+            Some("@Ann ask @U2 and @Ann again, cc carl")
+        )?;
         be::eq!(mentioned_users(raw), vec!["U1".to_owned(), "U2".to_owned()])?;
         be::eq!(mentioned_users("no mention, a <@broken"), Vec::<String>::new())?;
         Ok(())
@@ -115,42 +117,40 @@ mod tests {
     /// `&amp;lt;` read as `<`.
     #[test]
     fn slack_markup_becomes_plain_text() -> erris::Result<()> {
-        be::eq!(both("<https://example.com/a?b=1&amp;c=2>").0.as_deref(), Some("https://example.com/a?b=1&c=2"))?;
-        be::eq!(both("see <https://example.com|the doc> now").0.as_deref(), Some("see the doc now"))?;
+        be::eq!(title("<https://example.com/a?b=1&amp;c=2>").as_deref(), Some("https://example.com/a?b=1&c=2"))?;
+        be::eq!(title("see <https://example.com|the doc> now").as_deref(), Some("see the doc now"))?;
         be::eq!(
-            both("<mailto:ann@example.com|ann@example.com> - inactive").0.as_deref(),
+            title("<mailto:ann@example.com|ann@example.com> - inactive").as_deref(),
             Some("ann@example.com - inactive")
         )?;
         be::eq!(
-            both("<@U036D7P16HE> look, <#C1|ops> and <!here>").0.as_deref(),
+            title("<@U036D7P16HE> look, <#C1|ops> and <!here>").as_deref(),
             Some("@U036D7P16HE look, #ops and @here")
         )?;
         be::eq!(
-            both("run `./build.sh &amp;&amp; ./run.sh` if a &lt; b").0.as_deref(),
+            title("run `./build.sh &amp;&amp; ./run.sh` if a &lt; b").as_deref(),
             Some("run `./build.sh && ./run.sh` if a < b")
         )?;
-        be::eq!(both("the text &amp;lt; stays").0.as_deref(), Some("the text &lt; stays"))?;
-        be::eq!(both("a < b with no closing bracket").0.as_deref(), Some("a < b with no closing bracket"))?;
+        be::eq!(title("the text &amp;lt; stays").as_deref(), Some("the text &lt; stays"))?;
+        be::eq!(title("a < b with no closing bracket").as_deref(), Some("a < b with no closing bracket"))?;
         Ok(())
     }
 
-    /// The title is the first line with text; the whole text is the description only when the title does not say
-    /// it all. Mutations: a description that repeats a one-line title, a title of several lines, a fence of
-    /// backticks taken as the title, a cut in the middle of a character.
+    /// The title is the first line with text, and the whole cleaned text comes with it. Mutations: a title of several
+    /// lines, a fence of backticks taken as the title, a cut in the middle of a character, the text cut to the title,
+    /// a quote mark kept in the title or dropped from the text, a text of only blanks and fences taken as text.
     #[test]
-    fn the_title_is_one_line_and_the_rest_is_the_description() -> erris::Result<()> {
-        be::eq!(both("Call Bob"), (Some("Call Bob".to_owned()), None))?;
-        be::eq!(
-            both("\n```\nfirst\nsecond\n```"),
-            (Some("first".to_owned()), Some("```\nfirst\nsecond\n```".to_owned()))
-        )?;
+    fn the_title_is_one_line_and_the_text_is_all_of_it() -> erris::Result<()> {
+        let pair = |title: &str, text: &str| Some((title.to_owned(), text.to_owned()));
+        be::eq!(both("Call Bob"), pair("Call Bob", "Call Bob"))?;
+        be::eq!(both("\n```\nfirst\nsecond\n```"), pair("first", "```\nfirst\nsecond\n```"))?;
         let long = "я".repeat(250);
-        let (title, description) = both(&long);
-        be::eq!(title.as_ref().map(|title| title.chars().count()), Some(201))?;
-        be::eq!(title.as_deref().and_then(|title| title.chars().last()), Some('…'))?;
-        be::eq!(description, Some(long))?;
-        be::eq!(both("  \n ``` \n"), (None, None))?;
-        be::eq!(both("&gt; Hi Ann"), (Some("Hi Ann".to_owned()), Some("> Hi Ann".to_owned())))?;
+        let (title, text) = be::some!(both(&long))?;
+        be::eq!(title.chars().count(), 201)?;
+        be::eq!(title.chars().last(), Some('…'))?;
+        be::eq!(text, long)?;
+        be::eq!(both("  \n ``` \n"), None)?;
+        be::eq!(both("&gt; Hi Ann"), pair("Hi Ann", "> Hi Ann"))?;
         Ok(())
     }
 }

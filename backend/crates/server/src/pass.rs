@@ -89,6 +89,7 @@ impl Sides {
         let todos = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
         let mentioned = todos.iter().flat_map(|todo| sync::mentioned_users(&todo.title)).collect();
         let names = self.names.of(&self.slack, mentioned).await;
+        let sources = BTreeMap::new();
         let ctx = Context {
             tz: &self.zone.tz,
             tz_name: &self.zone.name,
@@ -97,6 +98,8 @@ impl Sides {
             names: &names,
             memory,
             team_id: &self.team_id,
+            sources: &sources,
+            app_links: true,
         };
         let plan = sync::plan(&todos, &tasks, &ctx);
         for skip in &plan.skipped {

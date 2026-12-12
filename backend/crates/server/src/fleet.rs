@@ -393,7 +393,7 @@ impl Fleet {
                 }
             })
             .collect();
-        let (names, memory) = (BTreeMap::new(), BTreeMap::new());
+        let (names, memory, sources) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let ctx = sync::Context {
             tz: &self.settings.zone.tz,
             tz_name: &self.settings.zone.name,
@@ -402,6 +402,8 @@ impl Fleet {
             names: &names,
             memory: &memory,
             team_id: &connection.slack_team_id,
+            sources: &sources,
+            app_links: true,
         };
         let changes = sync::push(&tasks, &paired, &ctx);
         // A to-do whose task no longer asks for anything was changed again since Slack refused it: whatever it asks
