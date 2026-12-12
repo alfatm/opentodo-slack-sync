@@ -231,13 +231,16 @@ async fn a_global_shortcut_is_read() -> erris::Result<()> {
     Ok(())
 }
 
-/// A button maps its first action and the `response_url`; a missing `value` or `response_url` is empty or `None`.
-/// Mutations: the last action taken, `value` or `action_id` from the wrong key, a missing `value` made an `Other`,
-/// the `response_url` dropped.
+/// A message's button maps its first action, the `response_url` and the `trigger_id`, and is not on the Home tab; a
+/// missing `value`, `response_url` or `trigger_id` is empty or `None`. Mutations: the last action taken, `value` or
+/// `action_id` from the wrong key, a missing `value` made an `Other`, the `response_url` or `trigger_id` dropped, a
+/// message's container read as the Home tab, the `response_url` or `trigger_id` in `Debug`.
 #[tokio::test]
 async fn a_button_is_read_from_its_first_action() -> erris::Result<()> {
     let payload = json!({
         "type": "block_actions", "user": { "id": "U1" }, "team": { "id": "T1" },
+        "trigger_id": "1.2.secret-trigger",
+        "container": { "type": "message", "message_ts": "1700000000.000100", "channel_id": "D1" },
         "response_url": "https://hooks.slack.com/actions/T1/1/secret-hook",
         "actions": [
             { "action_id": "complete", "value": "task-7", "type": "button", "block_id": "b1" },
@@ -251,10 +254,14 @@ async fn a_button_is_read_from_its_first_action() -> erris::Result<()> {
         user_id: "U1".into(),
         team_id: "T1".into(),
         response_url: Some("https://hooks.slack.com/actions/T1/1/secret-hook".into()),
+        trigger_id: Some("1.2.secret-trigger".into()),
+        on_home: false,
     };
     be::eq!(incoming.clone(), want)?;
     let printed = format!("{incoming:?}");
-    be::sure!(!printed.contains("secret-hook"), "Debug of a button carries its response_url: {printed}")?;
+    for secret in ["secret-hook", "secret-trigger"] {
+        be::sure!(!printed.contains(secret), "Debug of a button carries {secret:?}: {printed}")?;
+    }
 
     let bare = json!({
         "type": "block_actions", "user": { "id": "U1" }, "team": { "id": "T1" },
@@ -266,8 +273,149 @@ async fn a_button_is_read_from_its_first_action() -> erris::Result<()> {
         user_id: "U1".into(),
         team_id: "T1".into(),
         response_url: None,
+        trigger_id: None,
+        on_home: false,
     };
     be::eq!(deliver("interactive", &bare).await?, want)?;
+    Ok(())
+}
+
+/// A click on the Home tab reads as a button with its `trigger_id`, `on_home` and no `response_url`, whether Slack
+/// marks it by the container of type `view` or by a `view` of type `home`. Mutations: `on_home` fixed or read from
+/// only one of the two marks, the `trigger_id` dropped.
+#[tokio::test]
+async fn a_home_tab_button_carries_its_trigger() -> erris::Result<()> {
+    let by_container = json!({
+        "type": "block_actions", "user": { "id": "U1" }, "team": { "id": "T1" },
+        "trigger_id": "1.2.home-trigger",
+        "container": { "type": "view", "view_id": "V1" },
+        "view": { "id": "V1", "type": "home", "callback_id": "" },
+        "actions": [{ "action_id": "settings", "value": "open", "type": "button", "block_id": "b1" }]
+    });
+    let want = Incoming::Button {
+        action_id: "settings".into(),
+        value: "open".into(),
+        user_id: "U1".into(),
+        team_id: "T1".into(),
+        response_url: None,
+        trigger_id: Some("1.2.home-trigger".into()),
+        on_home: true,
+    };
+    be::eq!(deliver("interactive", &by_container).await?, want.clone())?;
+
+    for (drop, keep) in [("view", "container"), ("container", "view")] {
+        let mut marked_once = by_container.clone();
+        let fields = marked_once.as_object_mut();
+        if let Some(fields) = fields {
+            fields.remove(drop);
+        }
+        be::eq!(deliver("interactive", &marked_once).await?, want.clone(), "only the {keep} marks the Home tab")?;
+    }
+    Ok(())
+}
+
+/// The Home tab opened reads as `HomeOpened` with the payload's workspace; the `messages` tab and an event without its
+/// workspace are `Other`. Mutations: the tab not compared, the user or workspace from the wrong key, the event read as
+/// `Other`.
+#[tokio::test]
+async fn the_home_tab_opened_is_read() -> erris::Result<()> {
+    let opened = |tab: &str| {
+        json!({
+            "team_id": "T1", "api_app_id": "A1", "type": "event_callback", "event_id": "Ev1",
+            "event": {
+                "type": "app_home_opened", "user": "U1", "channel": "D1", "tab": tab, "event_ts": "1700000100.000200"
+            }
+        })
+    };
+    let want = Incoming::HomeOpened { user_id: "U1".into(), team_id: "T1".into() };
+    be::eq!(deliver("events_api", &opened("home")).await?, want)?;
+    be::eq!(deliver("events_api", &opened("messages")).await?, other("events_api:app_home_opened"))?;
+
+    let mut without_team = opened("home");
+    let fields = without_team.as_object_mut();
+    if let Some(fields) = fields {
+        fields.remove("team_id");
+    }
+    be::eq!(deliver("events_api", &without_team).await?, other("events_api:app_home_opened"))?;
+    Ok(())
+}
+
+/// A submitted window with a plain text input `typed` in block `token` and an empty one in block `name`, a select in
+/// block `kind`, and metadata `meta`.
+fn view_submission(meta: Option<&str>) -> Value {
+    let mut view = json!({
+        "id": "V1", "type": "modal", "callback_id": "settings",
+        "state": {
+            "values": {
+                "token": { "token_input": { "type": "plain_text_input", "value": "typed-secret-token" } },
+                "name": { "name_input": { "type": "plain_text_input", "value": null } },
+                "kind": {
+                    "kind_select": {
+                        "type": "static_select", "selected_option": { "value": "selected-secret-option" }
+                    }
+                }
+            }
+        }
+    });
+    let fields = view.as_object_mut();
+    if let (Some(fields), Some(meta)) = (fields, meta) {
+        fields.insert("private_metadata".to_owned(), json!(meta));
+    }
+    json!({ "type": "view_submission", "user": { "id": "U1" }, "team": { "id": "T1" }, "view": view })
+}
+
+/// A submitted window maps its callback id, metadata and plain text inputs by block and action id (nothing typed as
+/// empty, a select left out, absent metadata as empty); it is not acknowledged by `next` but by `answer_view`, which
+/// closes the window without errors and keeps it open with them; `Debug` prints no typed value and no metadata.
+/// Mutations: the submission acknowledged by `next` (before or after `answer_view`), a null value dropped or made an
+/// error, a select's value read, the block and action ids swapped, the metadata from the wrong key, `answer_view`
+/// sending a payload without errors or the errors under the wrong keys, a typed value or the metadata in `Debug`.
+#[tokio::test]
+async fn a_submitted_window_waits_for_its_answer() -> erris::Result<()> {
+    let (mut socket, mut server, _) = connected().await?;
+    send(&mut server, &hello()).await?;
+    send(&mut server, &envelope("v1", "interactive", &view_submission(Some("secret-meta")))).await?;
+    let incoming = be::some!(socket.next().await?)?;
+    let values = [
+        ("token".to_owned(), [("token_input".to_owned(), "typed-secret-token".to_owned())].into()),
+        ("name".to_owned(), [("name_input".to_owned(), String::new())].into()),
+    ]
+    .into();
+    let want = Incoming::ViewSubmitted {
+        callback_id: "settings".into(),
+        user_id: "U1".into(),
+        team_id: "T1".into(),
+        private_metadata: "secret-meta".into(),
+        values,
+        envelope_id: "v1".into(),
+    };
+    be::eq!(incoming.clone(), want)?;
+    let printed = format!("{incoming:?}{incoming:#?}");
+    for secret in ["typed-secret-token", "selected-secret-option", "secret-meta"] {
+        be::sure!(!printed.contains(secret), "Debug of a submitted window carries {secret:?}: {printed}")?;
+    }
+
+    // Another envelope comes and is acknowledged first: `next` left the window's envelope alone.
+    let shortcut = json!({ "type": "shortcut", "callback_id": "c", "user": { "id": "U1" }, "team": { "id": "T1" } });
+    send(&mut server, &envelope("e2", "interactive", &shortcut)).await?;
+    be::some!(socket.next().await?)?;
+    be::eq!(received_json(&mut server).await?, json!({ "envelope_id": "e2" }))?;
+    socket.answer_view("v1", &std::collections::BTreeMap::new()).await?;
+    be::eq!(received_json(&mut server).await?, json!({ "envelope_id": "v1" }))?;
+
+    send(&mut server, &envelope("v2", "interactive", &view_submission(None))).await?;
+    let incoming = be::some!(socket.next().await?)?;
+    let Incoming::ViewSubmitted { private_metadata, envelope_id, .. } = incoming else {
+        return Err(erris::report!("a window without metadata read as {incoming:?}"));
+    };
+    be::eq!(private_metadata.as_str(), "")?;
+    let errors = [("token".to_owned(), "This token does not work".to_owned())].into();
+    socket.answer_view(&envelope_id, &errors).await?;
+    let want = json!({
+        "envelope_id": "v2",
+        "payload": { "response_action": "errors", "errors": { "token": "This token does not work" } }
+    });
+    be::eq!(received_json(&mut server).await?, want)?;
     Ok(())
 }
 
@@ -335,12 +483,12 @@ async fn a_silent_connection_ends() -> erris::Result<()> {
     Ok(())
 }
 
-/// What this build does not read is `Other`, named for the log, and acknowledged when it has an id: an unknown
-/// interactive type, a slash command, another event, a saved file, a button payload without actions, a shortcut
+/// What this build does not read is `Other`, named for the log, and acknowledged when it has an id: a submitted
+/// window without its view, a slash command, another event, a saved file, a button payload without actions, a shortcut
 /// without its `response_url`, a frame that is no JSON (no acknowledgement). A ping is answered and passed by. The
 /// socket still delivers the next envelope after all of them. Mutations: an odd payload made an error or the end of
-/// the socket, an `Other` left unacknowledged, an acknowledgement invented for a frame without an id, a saved file
-/// read as a saved message, a ping handed on.
+/// the socket, an `Other` left unacknowledged (an unread window too), an acknowledgement invented for a frame
+/// without an id, a saved file read as a saved message, a ping handed on.
 #[tokio::test]
 async fn what_is_not_read_is_acknowledged_and_named() -> erris::Result<()> {
     let (mut socket, mut server, _) = connected().await?;

@@ -201,7 +201,7 @@ impl Commands {
                     other => tracing::debug!(callback_id = other, slack_user = %user_id, "an unknown global shortcut"),
                 }
             }
-            Incoming::Button { action_id, value, user_id, team_id, response_url } => {
+            Incoming::Button { action_id, value, user_id, team_id, response_url, trigger_id: _, on_home: _ } => {
                 match action_id.as_str() {
                     TASK_DONE | TASK_REMOVE => {
                         let asker = Who { user: &user_id, team: &team_id };
@@ -215,6 +215,9 @@ impl Commands {
                 self.star_added(Who { user: &user_id, team: &team_id }).await;
             }
             Incoming::Other { kind } => tracing::debug!(%kind, "passed by"),
+            unread @ (Incoming::HomeOpened { .. } | Incoming::ViewSubmitted { .. }) => {
+                tracing::debug!(incoming = ?unread, "passed by");
+            }
         }
     }
 

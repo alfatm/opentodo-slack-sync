@@ -358,6 +358,8 @@ impl Rig {
             user_id: user.to_owned(),
             team_id: "T1".to_owned(),
             response_url: Some(self.response_url()),
+            trigger_id: None,
+            on_home: false,
         }
     }
 

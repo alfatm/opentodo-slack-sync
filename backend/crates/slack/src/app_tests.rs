@@ -579,6 +579,57 @@ async fn a_direct_message_carries_the_replys_blocks() -> erris::Result<()> {
     Ok(())
 }
 
+/// The Home tab goes as the bot to `views.publish` and a window to `views.open`, each a JSON POST of exactly the
+/// person's id or the trigger and the view; Slack's refusal (`expired_trigger_id` for a late trigger) is an error
+/// naming the method and the code; without a bot token nothing is sent. Mutations: the wrong method, the user id or
+/// trigger under the wrong key, the view altered or wrapped, a form body or bare `application/json`, no token or the
+/// user token, `ok: false` read as shown, the code dropped, the request made without a bot token.
+#[tokio::test]
+async fn the_home_tab_and_a_window_are_shown_as_the_bot() -> erris::Result<()> {
+    let (base, log) = stand_in(|seen| {
+        match seen.body.get("trigger_id").and_then(Value::as_str) {
+            Some("late-trigger") => refused("expired_trigger_id"),
+            _ => ok(json!({ "ok": true, "view": { "id": "V1" } })),
+        }
+    })
+    .await?;
+    let app = new_app(&base, Some(BOT_TOKEN))?;
+    let home = json!({ "type": "home", "blocks": [{ "type": "section", "text": { "type": "mrkdwn", "text": "Hi" } }] });
+    let modal = json!({
+        "type": "modal", "callback_id": "settings", "title": { "type": "plain_text", "text": "Settings" },
+        "blocks": [{ "type": "input", "block_id": "token", "element": { "type": "plain_text_input" } }]
+    });
+    app.publish_home("U1", &home).await?;
+    app.open_modal("1.2.trigger", &modal).await?;
+    let late = be::err!(app.open_modal("late-trigger", &modal).await)?;
+    be::contains!(late.to_string(), "views.open answered expired_trigger_id")?;
+    be::eq!(crate::refused(&late), Some("expired_trigger_id".to_owned()))?;
+    keeps_out(&late, &[BOT_TOKEN, CLIENT_SECRET])?;
+
+    let seen = requests(&log);
+    be::len!(seen, 3)?;
+    let wants = [
+        ("/api/views.publish", json!({ "user_id": "U1", "view": home })),
+        ("/api/views.open", json!({ "trigger_id": "1.2.trigger", "view": modal })),
+    ];
+    for (request, (path, body)) in seen.iter().zip(wants) {
+        be::eq!(request.method.clone(), Method::POST)?;
+        be::eq!(request.uri.as_str(), path)?;
+        be::eq!(request.authorization.clone(), Some(format!("Bearer {BOT_TOKEN}")))?;
+        be::eq!(request.content_type.as_deref(), Some("application/json; charset=utf-8"))?;
+        be::eq!(request.body.clone(), body)?;
+    }
+
+    let (base, log) = stand_in(|_| ok(json!({ "ok": true }))).await?;
+    let app = new_app(&base, None)?;
+    let without_bot = be::err!(app.publish_home("U1", &home).await)?;
+    be::contains!(without_bot.to_string(), "views.publish")?;
+    let without_bot = be::err!(app.open_modal("1.2.trigger", &modal).await)?;
+    be::contains!(without_bot.to_string(), "views.open")?;
+    be::len!(requests(&log), 0)?;
+    Ok(())
+}
+
 /// A lookup that cannot reach Slack fails without the request's address, which holds the email. Mutation: the
 /// reqwest error wrapped with its URL.
 #[tokio::test]

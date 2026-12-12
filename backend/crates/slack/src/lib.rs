@@ -1,8 +1,9 @@
 //! Slack: [`Client`] for one person's to-dos (`todos.list`, `todos.create`, `todos.update`), message links, who wrote
 //! a message and what its conversation is called, with their user token; [`App`] for what the Slack app itself does:
 //! the OAuth exchange that hands over a person's user token, and, with the bot token, finding a person, writing to
-//! them and answering what they did; [`Socket`] for what people do with the app (shortcuts, buttons, saved messages),
-//! delivered over Socket Mode instead of polled for.
+//! them, answering what they did and showing its Home tab and windows; [`Socket`] for what people do with the app
+//! (shortcuts, buttons, saved messages, the Home tab opened, windows submitted), delivered over Socket Mode instead of
+//! polled for.
 //!
 //! - The two lookups of a message's source, [`Client::message_author`] and [`Client::channel`], answer rather than
 //!   fail when Slack will not say (the message or conversation gone or hidden from the person, a scope missing:
