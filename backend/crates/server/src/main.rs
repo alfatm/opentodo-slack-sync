@@ -136,9 +136,11 @@ async fn run(env: &Env) -> erris::Result<()> {
         .allow_agent_changes
         .then(|| tokio::spawn(agents::catch_up(store.clone(), env.opentodo.url.clone(), stopped.clone())));
     let (queue, deliveries) = mpsc::channel(hooks::QUEUE_CAPACITY);
+    let pending = hooks::Pending::default();
     let hooks_server = match &hooks_path {
         Some(path) => {
-            let receiver = hooks::Receiver::new(store.clone(), queue, stopped.clone(), Arc::clone(&metrics));
+            let receiver =
+                hooks::Receiver::new(store.clone(), queue, pending.clone(), stopped.clone(), Arc::clone(&metrics));
             let listen = &env.hooks.listen;
             let listener = TcpListener::bind(listen).await.wrap_report(format_args!("binding {listen}"))?;
             let routes = hooks::router(path, receiver);
@@ -161,8 +163,14 @@ async fn run(env: &Env) -> erris::Result<()> {
         last_round,
         Clock::default(),
     ));
-    let working =
-        tokio::spawn(hooks::work(Arc::clone(&fleet), store.clone(), deliveries, stopped.clone(), DRAIN_DEADLINE));
+    let working = tokio::spawn(hooks::work(
+        Arc::clone(&fleet),
+        store.clone(),
+        pending,
+        deliveries,
+        stopped.clone(),
+        DRAIN_DEADLINE,
+    ));
     let watching = tokio::spawn(fleet::watch(
         Arc::clone(&fleet),
         store.clone(),

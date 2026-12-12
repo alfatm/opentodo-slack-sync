@@ -13,6 +13,7 @@
 //! | the connection cannot be read | 503 |
 //! | signed, but not a delivery this service reads | 400 |
 //! | an id among the last 2048 taken, an event without a task (`ping`) | 204, nothing done |
+//! | a task of the same connection already waiting to be worked | 204, nothing more done: the waiting work reads it |
 //! | the queue of 1024 deliveries is full | 503: OpenTodo retries, and the id is not remembered as taken |
 //! | anything else | 204; its task is worked behind the answer |
 //!
@@ -21,9 +22,12 @@
 //!
 //! The worker reads the delivered task again from OpenTodo rather than trusting the copy in the payload: deliveries
 //! come at least once and in no order, and an older copy worked after a newer one would send Slack a stale state.
-//! At most 8 deliveries are worked at once, each holding its person as a command does.
+//! So deliveries of one task coalesce ([`Pending`]): while its work waits, a newer delivery adds nothing; once the
+//! work starts reading, a change after that is queued again. A piece of work first waits for its person, as a command
+//! does, and only then takes one of 8 slots: a person held by a long pass holds no slot, and the others' deliveries
+//! go on.
 
-use crate::fleet::Fleet;
+use crate::fleet::{Fleet, Person};
 use crate::metrics::{Delivery, Metrics, Repair, Worked};
 use crate::web::harden;
 use axum::Router;
@@ -78,6 +82,27 @@ pub fn path_of(url: &str) -> erris::Result<String> {
     Ok(uri.path().to_owned())
 }
 
+/// The tasks, by connection id and task id, queued or waiting to be worked: shared by the listener, which takes no
+/// second delivery for one of them, and the worker, which lets each go as its work starts reading the task. Cheap to
+/// clone: clones share one set.
+#[derive(Clone, Default)]
+pub struct Pending {
+    keys: Arc<Mutex<HashSet<(i64, String)>>>,
+}
+
+impl Pending {
+    /// Adds the task `task_id` of connection `connection_id`; `false` when it is waiting already.
+    fn add(&self, connection_id: i64, task_id: &str) -> bool {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.insert((connection_id, task_id.to_owned()))
+    }
+
+    fn remove(&self, connection_id: i64, task_id: &str) {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.remove(&(connection_id, task_id.to_owned()));
+    }
+}
+
 /// What the listener needs. Cheap to clone.
 #[derive(Clone)]
 pub struct Receiver {
@@ -87,6 +112,7 @@ pub struct Receiver {
 struct ReceiverInner {
     store: Store,
     queue: mpsc::Sender<Work>,
+    pending: Pending,
     seen: Mutex<Seen>,
     /// Turns once, on stop: every delivery is then answered 503.
     stopped: watch::Receiver<bool>,
@@ -114,10 +140,16 @@ impl Seen {
 }
 
 impl Receiver {
-    /// Deliveries taken go to `queue`; once `stopped` turns, every delivery is answered 503. Each answer is counted
-    /// in `metrics`.
-    pub fn new(store: Store, queue: mpsc::Sender<Work>, stopped: watch::Receiver<bool>, metrics: Arc<Metrics>) -> Self {
-        Self { inner: Arc::new(ReceiverInner { store, queue, seen: Mutex::default(), stopped, metrics }) }
+    /// Deliveries taken go to `queue`, their tasks into `pending`, which the worker shares; once `stopped` turns,
+    /// every delivery is answered 503. Each answer is counted in `metrics`.
+    pub fn new(
+        store: Store,
+        queue: mpsc::Sender<Work>,
+        pending: Pending,
+        stopped: watch::Receiver<bool>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self { inner: Arc::new(ReceiverInner { store, queue, pending, seen: Mutex::default(), stopped, metrics }) }
     }
 }
 
@@ -176,52 +208,75 @@ async fn answer(inner: &ReceiverInner, headers: &HeaderMap, body: &Bytes) -> (De
         tracing::debug!(webhook = webhook_id, event = %delivery.event, "a delivery without a task");
         return (Delivery::Ignored, StatusCode::NO_CONTENT);
     };
-    let work = Work { connection_id: connection.id, webhook_id: webhook_id.to_owned(), task_id };
     let mut seen = inner.seen.lock().unwrap_or_else(PoisonError::into_inner);
     if seen.ids.contains(&delivery.id) {
         tracing::debug!(webhook = webhook_id, delivery = %delivery.id, "a delivery taken before");
         return (Delivery::Duplicate, StatusCode::NO_CONTENT);
     }
+    // Added before it is queued: the worker may start on it, and let it go, before `try_send` returns.
+    let added = inner.pending.add(connection.id, &task_id);
+    if !added {
+        tracing::debug!(webhook = webhook_id, task = %task_id, "the task waits to be worked already");
+        seen.remember(delivery.id);
+        return (Delivery::Duplicate, StatusCode::NO_CONTENT);
+    }
+    let work = Work { connection_id: connection.id, webhook_id: webhook_id.to_owned(), task_id };
     let queued = inner.queue.try_send(work);
-    match queued {
+    let refused = match queued {
         core::result::Result::Ok(()) => {
             seen.remember(delivery.id);
-            (Delivery::Queued, StatusCode::NO_CONTENT)
+            return (Delivery::Queued, StatusCode::NO_CONTENT);
         }
-        core::result::Result::Err(TrySendError::Full(_)) => {
+        core::result::Result::Err(TrySendError::Full(work)) => {
             tracing::warn!(webhook = webhook_id, "the queue of deliveries is full; OpenTodo sends this one again");
-            (Delivery::Busy, StatusCode::SERVICE_UNAVAILABLE)
+            work
         }
-        core::result::Result::Err(TrySendError::Closed(_)) => (Delivery::Busy, StatusCode::SERVICE_UNAVAILABLE),
-    }
+        core::result::Result::Err(TrySendError::Closed(work)) => work,
+    };
+    inner.pending.remove(refused.connection_id, &refused.task_id);
+    (Delivery::Busy, StatusCode::SERVICE_UNAVAILABLE)
 }
 
-/// Works the deliveries of `queue`, at most 8 at once, until `stop` turns; then what is queued and running gets
-/// `deadline` to finish, and what is left is dropped with one warning saying how many: the watch carries those
-/// changes over.
+/// What every piece of work of the worker shares.
+#[derive(Clone)]
+struct Shared {
+    fleet: Arc<Fleet>,
+    store: Store,
+    pending: Pending,
+    /// The slots of the deliveries worked at once.
+    slots: Arc<Semaphore>,
+}
+
+/// Works the deliveries of `queue` until `stop` turns, each once its person is free and then in one of 8 slots,
+/// letting its task go from `pending` as it starts; at most 1024 wait taken from the queue. Then what is queued and
+/// running gets `deadline` to finish, and what is left is dropped with one warning saying how many: the watch carries
+/// those changes over.
 pub async fn work(
     fleet: Arc<Fleet>,
     store: Store,
+    pending: Pending,
     mut queue: mpsc::Receiver<Work>,
     mut stop: watch::Receiver<bool>,
     deadline: Duration,
 ) {
-    let slots = Arc::new(Semaphore::new(WORKERS));
+    let shared = Shared { fleet, store, pending, slots: Arc::new(Semaphore::new(WORKERS)) };
+    // Taken from the queue, a piece of work waits for its person outside the queue's bound: this bounds it again.
+    let waiting = Arc::new(Semaphore::new(QUEUE_CAPACITY));
     let mut running = JoinSet::new();
     let mut open = true;
     while open {
         let next = async {
-            let slot = Arc::clone(&slots).acquire_owned().await.ok();
+            let admitted = Arc::clone(&waiting).acquire_owned().await.ok();
             let work = queue.recv().await;
-            (slot, work)
+            (admitted, work)
         };
         tokio::select! {
-            (slot, work) = next => match work {
+            (admitted, work) = next => match work {
                 Some(work) => {
-                    let (fleet, store) = (Arc::clone(&fleet), store.clone());
+                    let shared = shared.clone();
                     running.spawn(async move {
-                        let _slot = slot;
-                        deliver(&fleet, &store, work).await;
+                        let _admitted = admitted;
+                        deliver(&shared, work).await;
                     });
                 }
                 None => open = false,
@@ -235,12 +290,8 @@ pub async fn work(
     queue.close();
     let drained = tokio::time::timeout(deadline, async {
         while let Some(work) = queue.recv().await {
-            let slot = Arc::clone(&slots).acquire_owned().await.ok();
-            let (fleet, store) = (Arc::clone(&fleet), store.clone());
-            running.spawn(async move {
-                let _slot = slot;
-                deliver(&fleet, &store, work).await;
-            });
+            let shared = shared.clone();
+            running.spawn(async move { deliver(&shared, work).await });
         }
         while let Some(joined) = running.join_next().await {
             ended(joined);
@@ -260,17 +311,24 @@ fn ended(joined: core::result::Result<(), JoinError>) {
     }
 }
 
-/// Works one delivery and counts what it came to.
-async fn deliver(fleet: &Fleet, store: &Store, work: Work) {
-    let worked = work_one(fleet, store, work).await;
+/// Works one delivery: waits for its person, then for a slot, lets its task go from the pending ones, works it and
+/// counts what it came to.
+async fn deliver(shared: &Shared, work: Work) {
+    let Shared { fleet, store, pending, slots } = shared;
+    let mut person = fleet.person(work.connection_id).await;
+    let slot = slots.acquire().await;
+    if slot.is_err() {
+        tracing::warn!("the slots of the deliveries were shut down");
+    }
+    pending.remove(work.connection_id, &work.task_id);
+    let worked = work_one(fleet, store, &mut person, work).await;
     fleet.metrics().hook_worked(worked);
 }
 
-/// Works one delivery while holding its person: the connection is read again (one disabled or replaced since is
+/// Works one delivery while its person is held: the connection is read again (one disabled or replaced since is
 /// passed by), a task without a pair is not this service's, and a paired one is sent as the watch would send it.
-async fn work_one(fleet: &Fleet, store: &Store, work: Work) -> Worked {
+async fn work_one(fleet: &Fleet, store: &Store, person: &mut Person, work: Work) -> Worked {
     let Work { connection_id, webhook_id, task_id } = work;
-    let mut person = fleet.person(connection_id).await;
     let read = store.connection_by_webhook(&webhook_id).await;
     let connection = match read {
         Ok(Some(connection)) if connection.id == connection_id => connection,
@@ -307,7 +365,7 @@ async fn work_one(fleet: &Fleet, store: &Store, work: Work) -> Worked {
             return Worked::Failed;
         }
     };
-    fleet.push_task(store, &connection, &mut person, &pair).await
+    fleet.push_task(store, &connection, person, &pair).await
 }
 
 /// Keeps the connection's OpenTodo webhook as `hooks_url` asks, through `opentodo`, a client under the connection's

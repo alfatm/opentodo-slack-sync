@@ -1,7 +1,7 @@
 //! Tests of the webhook listener, its worker and [`crate::hooks::ensure`], against the stateful stand-ins of
 //! [`crate::test_rig`] and a store of their own (`just test-db`).
 
-use crate::hooks::{EVENTS, Receiver, Work, ensure, path_of, router, work};
+use crate::hooks::{EVENTS, Pending, Receiver, Work, ensure, path_of, router, work};
 use crate::test_rig::{Rig, UpdateAnswer, hooks_rig, rig, task};
 use crate::test_support::{browser, requests, sample, serve};
 use aws_lc_rs::hmac;
@@ -40,6 +40,7 @@ struct Hooked {
     connection: Connection,
     base: String,
     deliveries: mpsc::Receiver<Work>,
+    pending: Pending,
     _stop: watch::Sender<bool>,
     client: reqwest::Client,
 }
@@ -50,9 +51,11 @@ async fn hooked(capacity: usize) -> erris::Result<Hooked> {
     rig.store.set_webhook(connection.id, Some(&Hook { id: "w1".to_owned(), secret: SECRET.to_owned() })).await?;
     let (queue, deliveries) = mpsc::channel(capacity);
     let (stop, stopped) = watch::channel(false);
-    let receiver = Receiver::new(rig.store.clone(), queue, stopped, std::sync::Arc::clone(&rig.metrics));
+    let pending = Pending::default();
+    let receiver =
+        Receiver::new(rig.store.clone(), queue, pending.clone(), stopped, std::sync::Arc::clone(&rig.metrics));
     let base = serve(router(PATH, receiver)).await?;
-    Ok(Hooked { rig, connection, base, deliveries, _stop: stop, client: browser()? })
+    Ok(Hooked { rig, connection, base, deliveries, pending, _stop: stop, client: browser()? })
 }
 
 impl Hooked {
@@ -88,8 +91,14 @@ impl Hooked {
     async fn work_all(self) -> erris::Result<Rig> {
         let (stop, stopped) = watch::channel(false);
         let fleet = std::sync::Arc::clone(&self.rig.fleet);
-        let worker =
-            tokio::spawn(work(fleet, self.rig.store.clone(), self.deliveries, stopped, Duration::from_secs(5)));
+        let worker = tokio::spawn(work(
+            fleet,
+            self.rig.store.clone(),
+            self.pending,
+            self.deliveries,
+            stopped,
+            Duration::from_secs(5),
+        ));
         stop.send_replace(true);
         worker.await?;
         Ok(self.rig)
@@ -318,6 +327,87 @@ async fn deliveries_without_a_pair_or_a_live_connection_do_nothing() -> erris::R
     be::empty!(updates(&rig))?;
     be::eq!(gets(&rig, "/api/v1/tasks/k1"), 0)?;
     be::eq!(counted(&rig, "hook_work", "result", "dropped")?, some("1"))?;
+    Ok(())
+}
+
+/// Delivers `task.completed` of `task_id` for the webhook `w1` to the listener at `base`, now: the status.
+async fn post_delivery(base: &str, id: &str, task_id: &str) -> erris::Result<u16> {
+    let delivery = body(id, "task.completed", task_id);
+    let timestamp = Timestamp::now().as_second().to_string();
+    let answer = browser()?
+        .post(format!("{base}{PATH}"))
+        .header("x-opentodo-webhook", "w1")
+        .header("x-opentodo-timestamp", &timestamp)
+        .header("x-opentodo-signature", sign(SECRET, &timestamp, &delivery))
+        .body(delivery)
+        .send()
+        .await?;
+    Ok(answer.status().as_u16())
+}
+
+/// The worker of `hooked` running, until the returned sender turns.
+fn start_worker(hooked: Hooked) -> (Rig, String, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let Hooked { rig, base, deliveries, pending, .. } = hooked;
+    let (stop, stopped) = watch::channel(false);
+    let fleet = std::sync::Arc::clone(&rig.fleet);
+    let worker = tokio::spawn(work(fleet, rig.store.clone(), pending, deliveries, stopped, Duration::from_secs(5)));
+    (rig, base, stop, worker)
+}
+
+/// With one person held (a pass in flight) and ten deliveries of theirs taken, a delivery for a second person is
+/// worked at once; the first person's are worked once they are free. Mutation: a slot taken before the person, so the
+/// first person's deliveries fill all eight slots waiting for them and nobody else's is worked.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_held_person_does_not_stall_the_others_deliveries() -> erris::Result<()> {
+    let hooked = hooked(64).await?;
+    let first = hooked.connection.id;
+    let second = hooked.rig.connect("U2", "O2").await?;
+    hooked.rig.store.set_webhook(second.id, Some(&Hook { id: "w2".to_owned(), secret: SECRET.to_owned() })).await?;
+    for n in 1..=10 {
+        hooked.rig.world().tasks.push(task(&format!("k{n}"), "Call Bob", &format!("T{n}"), Some(5)));
+        hooked.rig.store.remember_pair(first, &format!("T{n}"), &format!("k{n}"), PENDING).await?;
+    }
+    hooked.rig.world().tasks.push(task("k20", "Call Ann", "T20", Some(5)));
+    hooked.rig.store.remember_pair(second.id, "T20", "k20", PENDING).await?;
+    let held = hooked.rig.fleet.person(first).await;
+    for n in 1..=10 {
+        be::eq!(hooked.deliver(&format!("d{n}"), "task.completed", &format!("k{n}")).await?, 204)?;
+    }
+    let now = Timestamp::now().as_second();
+    be::eq!(hooked.post("w2", SECRET, now, &body("d20", "task.completed", "k20")).await?.0, 204)?;
+    let (rig, _base, stop, worker) = start_worker(hooked);
+    let worked = crate::test_rig::until(|| updates(&rig) == vec![update("T20", "completed")]).await;
+    be::sure!(worked, "the second person's delivery waited for the first person")?;
+    drop(held);
+    be::sure!(crate::test_rig::until(|| updates(&rig).len() == 11).await, "the held person's deliveries were lost")?;
+    stop.send_replace(true);
+    worker.await?;
+    Ok(())
+}
+
+/// Two deliveries for one task while its work waits for the person: the second is answered 204 and counted
+/// `duplicate`, and the task is read once and Slack called once. Mutations: no coalescing (two reads, two calls), the
+/// task let go when its work is taken from the queue rather than when it starts reading.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn deliveries_of_one_waiting_task_coalesce() -> erris::Result<()> {
+    let hooked = hooked(16).await?;
+    let id = hooked.connection.id;
+    hooked.rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
+    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    let held = hooked.rig.fleet.person(id).await;
+    let (rig, base, stop, worker) = start_worker(hooked);
+    be::eq!(post_delivery(&base, "d1", "k1").await?, 204)?;
+    // The worker takes it from the queue and waits for the person.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    be::eq!(post_delivery(&base, "d2", "k1").await?, 204)?;
+    be::eq!(counted(&rig, "hook_deliveries", "result", "duplicate")?, some("1"))?;
+    drop(held);
+    stop.send_replace(true);
+    worker.await?;
+    be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
+    be::eq!(updates(&rig), vec![update("T1", "completed")])?;
     Ok(())
 }
 

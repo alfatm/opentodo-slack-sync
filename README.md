@@ -298,7 +298,7 @@ below, never a person, a task, a channel or any text, and every value of a close
 | `todosync_todos_updated_total` | | Slack to-dos changed by passes, the watch and webhook deliveries |
 | `todosync_postponed_total` | | to-dos put off by the lookup budget or Slack's limit |
 | `todosync_failures_total` | `what`: `task_create`, `task_update`, `todo_update`, `rewrite` | single sends that failed |
-| `todosync_hook_deliveries_total` | `result`: `queued`, `duplicate`, `ignored` (no task: `ping`), `unauthorized`, `bad_request`, `busy` (503) | what the webhook receiver answered |
+| `todosync_hook_deliveries_total` | `result`: `queued`, `duplicate` (an id taken before, or a task already waiting), `ignored` (no task: `ping`), `unauthorized`, `bad_request`, `busy` (503) | what the webhook receiver answered |
 | `todosync_hook_work_total` | `result`: `pushed` (Slack was told something), `nothing` (no pair, or nothing to tell), `dropped` (connection gone), `failed` | what the worker did with a queued delivery |
 | `todosync_webhook_repairs_total` | `action`: `created`, `enabled`, `replaced`, `removed`, `failed` | what keeping a person's webhook did, at connecting and in the watch |
 | `todosync_connections_disabled_total` | `reason`: `Slack token no longer works`, `OpenTodo token no longer works` | connections disabled after three dead-token verdicts in a row |
@@ -328,6 +328,7 @@ How a delivery is taken:
 | a signature not made with that webhook's secret, a timestamp more than 5 minutes off | 401, empty |
 | signed, but not a delivery the service reads | 400 |
 | a delivery id among the last 2048 taken, or an event without a task (`ping`) | 204, nothing done |
+| a task whose earlier delivery waits to be worked | 204, nothing more done: the waiting work reads the task as it is then |
 | more than 1024 deliveries waiting, the database away, or the service stopping | 503: OpenTodo sends it again |
 | anything else | 204 at once; the task is worked behind the answer |
 
@@ -337,6 +338,8 @@ window and the remembered ids keep a captured delivery from being played again.
 - **The task is read again.** OpenTodo delivers at least once and in no order: the copy of the task in a delivery
   may be older than one already worked. So the service reads the task from OpenTodo as it is now and sends Slack
   what that asks for, exactly as the watch would; a task without a to-do of this service costs nothing more.
+- **One person never holds up the others.** A delivery's work first waits for its person, then takes one of 8
+  slots: a person whose full pass runs for minutes (a re-import sends one delivery per rewritten task) holds none.
 - **The watch is the safety net.** A delivery lost on the way (the service restarting, OpenTodo giving up after its
   retries, a webhook switched off) is caught by the next round, which reads every paired task as before. With
   webhooks it runs every 15 minutes; set `OPENTODO_POLL_SECONDS` to change that.
