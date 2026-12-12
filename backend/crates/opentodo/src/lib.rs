@@ -200,7 +200,8 @@ struct PatchWire<'a> {
     due: Option<Option<&'a Due>>,
 }
 
-/// The body of `PATCH /tasks/{id}` that rewrites a task: every member is sent, the two `None`s as `null` (the Inbox).
+/// The body of `PATCH /tasks/{id}` that rewrites a task: every member is sent, the two `None`s as `null` (the Inbox),
+/// except `origin`, which is left out when the task keeps its own.
 #[derive(Serialize)]
 struct RewriteWire<'a> {
     title: &'a str,
@@ -208,6 +209,9 @@ struct RewriteWire<'a> {
     description: &'a str,
     project_id: Option<&'a str>,
     section_id: Option<&'a str>,
+    /// Replaces the whole origin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<&'a Origin>,
 }
 
 /// `GET /me`.
@@ -608,15 +612,17 @@ impl Client {
     }
 
     /// Rewrites the task's title and description and moves it to the Inbox (out of its project and section), and
-    /// answers the task as it now is. An absent description clears the one the task has.
+    /// answers the task as it now is. An absent description clears the one the task has; an absent origin leaves the
+    /// task's own.
     pub async fn rewrite_task(&self, id: &str, rewrite: &Rewrite) -> erris::Result<Task> {
         checked_id(id)?;
-        let Rewrite { title, description } = rewrite;
+        let Rewrite { title, description, origin } = rewrite;
         let body = RewriteWire {
             title,
             description: description.as_deref().unwrap_or(""),
             project_id: None,
             section_id: None,
+            origin: origin.as_ref(),
         };
         let (request, what) = self.request(Method::PATCH, &["tasks", id], None)?;
         let rewritten: TaskWire = self.send(request.json(&body), &what).await?;

@@ -67,7 +67,7 @@ A full pass, run by **Sync**, **Sync all** and a saved message, for the person w
 
 | Situation | Result |
 |---|---|
-| A pending or snoozed to-do without a task | a task in the person's Inbox, with the due time, worded as in [How a task is worded](#how-a-task-is-worded); a task of a saved message has the message's web address as its origin. When Slack limits the lookups, the to-do of a message waits for the next pass |
+| A pending or snoozed to-do without a task | a task in the person's Inbox, with the due time, worded as in [How a task is worded](#how-a-task-is-worded); a task of a saved message carries, as its origin, a link that opens the message in the Slack app when the person's OpenTodo allows such links (see [the link](#how-a-task-is-worded)), else the message's web address. When Slack limits the lookups, the to-do of a message waits for the next pass |
 | A completed to-do without a task | nothing |
 | Completed or reopened in Slack | the task follows |
 | Completed or reopened in OpenTodo | the to-do follows |
@@ -183,7 +183,7 @@ The link **Open in Slack**:
 The answer is kept with the connection; the person allowing or removing `slack` by hand later is not seen until
 they connect again.
 
-Tasks made by earlier versions keep the link text of the version that made them until the person
+Tasks made by earlier versions keep the link text and the origin of the version that made them until the person
 [re-imports](#re-import) them.
 
 **When there are many new messages.** A new task of a message asks Slack for the history of its conversation (or
@@ -204,7 +204,7 @@ Slack's dialog, gives the person's tasks of this service today's wording and mov
 
 | The task | What the re-import does |
 |---|---|
-| open, its to-do still in Slack | its title and description become what a new task of that to-do would get now (the person's template, the message's author and channel, the link as OpenTodo opens it), and it moves to the Inbox; one that already reads so and is in the Inbox is left alone |
+| open, its to-do still in Slack | its title and description become what a new task of that to-do would get now (the person's template, the message's author and channel, the link as OpenTodo opens it), its origin takes the form a new task's would (one that names the to-do rather than the message keeps its origin: what an origin names is never changed, so no pair is lost), and it moves to the Inbox; one that already reads so and is in the Inbox is left alone |
 | completed | nothing |
 | in the Trash | nothing |
 | its to-do gone from Slack | nothing |

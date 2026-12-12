@@ -15,6 +15,8 @@ use crate::{
     Source,
     Template,
     Wording,
+    address_message,
+    app_address,
     message_key,
     open_pairs,
     plan,
@@ -278,10 +280,9 @@ fn a_new_pending_todo_gets_a_task_and_a_completed_one_nothing() -> erris::Result
 }
 
 /// A saved message's task starts with a link that opens the message in the Slack app, then the message's date and
-/// the full text; a manual to-do, or a message to-do missing its channel or its timestamp, gets no link and no date;
-/// the origin keeps the https permalink. Mutations: the link left out or put after the text, no blank line between
-/// the blocks, the team, channel or message taken from the wrong value, a link made from half the address, the
-/// permalink replaced by the app link, a date on a to-do without a message.
+/// the full text; a manual to-do, or a message to-do missing its channel or its timestamp, gets no link and no date.
+/// Mutations: the link left out or put after the text, no blank line between the blocks, the team, channel or message
+/// taken from the wrong value, a link made from half the address, a date on a to-do without a message.
 #[test]
 fn a_saved_message_links_into_the_slack_app() -> erris::Result<()> {
     let tz = zone()?;
@@ -293,7 +294,6 @@ fn a_saved_message_links_into_the_slack_app() -> erris::Result<()> {
     let one_line = made(message("Call Bob"))?;
     be::eq!(one_line.title, format!("{DATE}: Call Bob"))?;
     be::eq!(one_line.description, Some(format!("{APP_LINK}\n\n{DATE}\n\nCall Bob")))?;
-    be::eq!(one_line.origin.url.as_deref(), Some(PERMALINK))?;
 
     let multi_line = made(message("Call Bob\nabout the &lt;budget&gt;"))?;
     be::eq!(multi_line.description, Some(format!("{APP_LINK}\n\n{DATE}\n\nCall Bob\nabout the <budget>")))?;
@@ -943,6 +943,8 @@ const CHANNEL: &str = "C024BE91L";
 const TS: &str = "1700000000.000100";
 const PERMALINK: &str = "https://acme.slack.com/archives/C024BE91L/p1700000000000100";
 const APP_LINK: &str = "[Open in Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=1700000000.000100)";
+/// The address that opens the message of [`message`] in the Slack app.
+const APP_URL: &str = "slack://channel?team=T0TEAM&id=C024BE91L&message=1700000000.000100";
 /// When the message of [`message`] was written, in Berlin.
 const DATE: &str = "2023.11.14";
 
@@ -954,6 +956,11 @@ fn origin_at(id: &str, url: Option<&str>) -> Option<Origin> {
         id: Some(id.into()),
         url: url.map(str::to_owned),
     })
+}
+
+/// The origin that opens the message of [`message`] in the Slack app, without an id.
+fn app_origin() -> Origin {
+    Origin { kind: "url".into(), provider: Some("slack".into()), id: None, url: Some(APP_URL.into()) }
 }
 
 /// A live, open task made for the message of [`message`] under its key.
@@ -1003,13 +1010,14 @@ fn a_todo_of_a_message_pairs_by_the_message_key() -> erris::Result<()> {
     Ok(())
 }
 
-/// A new task of a message to-do is made under the message's key, one of a manual to-do under the to-do's id, and
-/// both pair with their to-do on the next pass. Mutations: the to-do's id kept for a message, the key used for a
-/// manual to-do.
+/// A new import task of a message to-do is made under the message's key, one of a manual to-do under the to-do's id,
+/// and both pair with their to-do on the next pass, also when the task of the message opens it in the Slack app.
+/// Mutations: the to-do's id kept for a message, the key used for a manual to-do.
 #[test]
 fn a_new_task_of_a_message_is_made_under_its_key() -> erris::Result<()> {
     let tz = zone()?;
-    let got = plan(&[message("Call Bob"), todo("T2", TodoStatus::Pending, None)], &[], &ctx(&tz, &NO_MEMORY));
+    let without_app = Context { app_links: false, ..ctx(&tz, &NO_MEMORY) };
+    let got = plan(&[message("Call Bob"), todo("T2", TodoStatus::Pending, None)], &[], &without_app);
     let ids: Vec<Option<String>> = got.create.into_iter().map(|made| made.task.origin.id).collect();
     be::eq!(ids, vec![Some(message_key(CHANNEL, TS)), Some("T2".to_owned())])?;
     converges("a message", vec![message("Call Bob")], Vec::new(), BTreeMap::new())?;
@@ -1044,10 +1052,9 @@ fn worded(message: &SavedMessage, wording: &Wording<'_>) -> (String, Option<Stri
 }
 
 /// The task of a message is worded exactly like the task [`plan`] makes for a to-do of that message, with the same
-/// source: header, short text, link and full text, mentions by name, `Slack to-do` for no text; its origin is the key
-/// and the permalink, and it has no due. Mutations: the two paths worded apart (the source, the zone, the names or
-/// the link choice not handed to one of them), the plan's source looked up by another key, the key or the permalink
-/// left out of the origin.
+/// source: header, short text, link and full text, mentions by name, `Slack to-do` for no text; its origin is the same,
+/// and it has no due. Mutations: the two paths worded apart (the source, the zone, the names or the link choice not
+/// handed to one of them), the plan's source looked up by another key, the origin made apart.
 #[test]
 fn the_task_of_a_message_reads_like_the_task_of_its_todo() -> erris::Result<()> {
     let tz = zone()?;
@@ -1076,7 +1083,7 @@ fn the_task_of_a_message_reads_like_the_task_of_its_todo() -> erris::Result<()> 
         title: format!("{DATE} · #general · Ann: @Ann call Bob"),
         description: Some(format!("{APP_LINK}\n\n{DATE} · #general · Ann\n\n@Ann call Bob")),
         due: None,
-        origin: be::some!(origin_at(&message_key(CHANNEL, TS), Some(PERMALINK)))?,
+        origin: app_origin(),
     };
     be::eq!(got, want)?;
     let (title, _) = worded(&saved("", None, Source::default()), &wording(&tz, true));
@@ -1223,6 +1230,92 @@ fn the_task_of_a_message_is_found_by_key_or_permalink() -> erris::Result<()> {
     Ok(())
 }
 
+/// A new task of a message carries, for a person whose OpenTodo opens links into the Slack app, an origin of kind
+/// `url` with the app address and no id; otherwise the import origin under the message's key with the permalink. The
+/// task of a saved message gets the same. Mutations: the link choice ignored or inverted, the id kept on the `url`
+/// origin (OpenTodo would show it as the label), the permalink put into the `url` origin, one path choosing apart.
+#[test]
+fn a_new_task_of_a_message_opens_it_in_the_slack_app_when_opentodo_does() -> erris::Result<()> {
+    let tz = zone()?;
+    let import = be::some!(origin_at(&message_key(CHANNEL, TS), Some(PERMALINK)))?;
+    for (app_links, want) in [(true, app_origin()), (false, import)] {
+        let with = Context { app_links, ..ctx(&tz, &NO_MEMORY) };
+        let made = be::some!(plan(&[message("Call Bob")], &[], &with).create.into_iter().next())?;
+        be::eq!(&made.task.origin, &want, "plan, app links {app_links}")?;
+        let saved_task =
+            task_for_message(&saved("Call Bob", Some(PERMALINK), Source::default()), &wording(&tz, app_links));
+        be::eq!(&saved_task.origin, &want, "saved message, app links {app_links}")?;
+    }
+    Ok(())
+}
+
+/// A to-do typed by hand, or one of a message Slack gave no timestamp for, keeps the import origin under the to-do's
+/// id even when OpenTodo opens links into the Slack app: there is no message to open. Mutations: the `url` origin made
+/// without a message, the to-do's id dropped.
+#[test]
+fn a_todo_without_a_message_keeps_the_import_origin() -> erris::Result<()> {
+    let tz = zone()?;
+    let by_hand = SlackTodo { permalink: Some(PERMALINK.into()), ..todo("T2", TodoStatus::Pending, None) };
+    let no_ts = SlackTodo { id: "T3".into(), message_ts: None, ..message("Call Bob") };
+    let got: Vec<Origin> =
+        plan(&[by_hand, no_ts], &[], &ctx(&tz, &NO_MEMORY)).create.into_iter().map(|made| made.task.origin).collect();
+    let want = vec![be::some!(origin_at("T2", Some(PERMALINK)))?, be::some!(origin_at("T3", Some(PERMALINK)))?];
+    be::eq!(got, want)?;
+    Ok(())
+}
+
+/// The address of the Slack app reads back as the channel and timestamp it was made of, values that needed escaping
+/// included; any other address reads as nothing. Mutations: a value not decoded, a member read by position whatever
+/// its name, a missing or extra member accepted, a broken or truncated escape read as text, an empty value accepted,
+/// the https permalink read as an app address.
+#[test]
+fn an_app_address_reads_back_as_its_message() -> erris::Result<()> {
+    be::eq!(address_message(&app_address(TEAM, CHANNEL, TS)), Some((CHANNEL.to_owned(), TS.to_owned())))?;
+    be::eq!(address_message(APP_URL), Some((CHANNEL.to_owned(), TS.to_owned())))?;
+    let (team, channel, ts) = ("T-._~ /ü", "C1?&id=x", "1700000000.000100&message=1%");
+    be::eq!(address_message(&app_address(team, channel, ts)), Some((channel.to_owned(), ts.to_owned())))?;
+    let refused = [
+        PERMALINK,
+        "slack://user?team=T0TEAM&id=C1&message=1",
+        "slack://channel?team=T0TEAM&id=C1",
+        "slack://channel?team=T0TEAM&id=C1&message=1&extra=2",
+        "slack://channel?team=T0TEAM&message=1&id=C1",
+        "slack://channel?team=T0TEAM&id=C1%2&message=1",
+        "slack://channel?team=T0TEAM&id=C1%zz&message=1",
+        "slack://channel?team=T0TEAM&id=C1%FF&message=1",
+        "slack://channel?team=T0TEAM&id=&message=1",
+        "slack://channel?team=&id=C1&message=1",
+    ];
+    for address in refused {
+        be::eq!(address_message(address), None, "{address}")?;
+    }
+    Ok(())
+}
+
+/// A task whose origin opens its message in the Slack app pairs with the to-do of that message, under either link
+/// choice, and is the message's task when asked without a permalink; one of another message is gone, reported under
+/// that message's key. Mutations: the pair read from the origin id alone (a second task made for the message), the
+/// `url` kind not taken as this service's, the gone skip without its key.
+#[test]
+fn a_task_opening_its_message_in_the_slack_app_is_its_pair() -> erris::Result<()> {
+    let tz = zone()?;
+    let memory = remembers(pending(None));
+    let linked = Task { origin: Some(app_origin()), ..task("k1", "unused") };
+    for app_links in [true, false] {
+        let with = Context { app_links, ..ctx(&tz, &memory) };
+        be::eq!(plan(&[message("Call Bob")], std::slice::from_ref(&linked), &with), empty(), "app links {app_links}")?;
+    }
+    let found = task_of_message(std::slice::from_ref(&linked), CHANNEL, TS, None).map(|task| task.id.as_str());
+    be::eq!(found, Some("k1"))?;
+
+    let other_ts = "1700000000.000999";
+    let elsewhere = Origin { url: Some(app_address(TEAM, CHANNEL, other_ts)), ..app_origin() };
+    let other = Task { origin: Some(elsewhere), ..task("k9", "unused") };
+    let got = plan(&[message("Call Bob")], &[linked, other], &ctx(&tz, &memory));
+    be::eq!(got, only_skips(vec![skip(&message_key(CHANNEL, other_ts), "k9", SkipReason::TodoGone)]))?;
+    Ok(())
+}
+
 fn paired(todo_id: &str, task_id: &str, memory: Memory) -> Paired {
     Paired { todo_id: todo_id.into(), task_id: task_id.into(), memory }
 }
@@ -1366,18 +1459,83 @@ fn a_reimport_words_the_task_as_a_new_one_and_moves_it_to_the_inbox() -> erris::
     let want = Rewrite {
         title: format!("{DATE} · #general · Ann: @Ann call Bob"),
         description: Some(format!("{APP_LINK}\n\n{DATE} · #general · Ann\n\n@Ann call Bob")),
+        origin: Some(app_origin()),
     };
     let made = be::some!(plan(&todos, &[], &with).create.into_iter().next())?.task;
-    be::eq!(Rewrite { title: made.title, description: made.description }, want.clone())?;
+    be::eq!(Rewrite { title: made.title, description: made.description, origin: Some(made.origin) }, want.clone())?;
 
     let old = Task { title: "Call Bob".into(), description: Some("old text".into()), ..keyed("k1", 1) };
     be::eq!(rewords(&todos, std::slice::from_ref(&old), &with), vec![reword("T1", "k1", &want)])?;
-    let right = Task { title: want.title.clone(), description: want.description.clone(), project_id: None, ..old };
+    let right = Task {
+        title: want.title.clone(),
+        description: want.description.clone(),
+        project_id: None,
+        origin: want.origin.clone(),
+        ..old
+    };
     be::empty!(rewords(&todos, std::slice::from_ref(&right), &with))?;
+    let unchanged = Rewrite { origin: None, ..want };
     let in_project = Task { project_id: Some("project-1".into()), ..right.clone() };
-    be::eq!(rewords(&todos, &[in_project], &with), vec![reword("T1", "k1", &want)])?;
+    be::eq!(rewords(&todos, &[in_project], &with), vec![reword("T1", "k1", &unchanged)])?;
     let other_description = Task { description: None, ..right };
-    be::eq!(rewords(&todos, &[other_description], &with), vec![reword("T1", "k1", &want)])?;
+    be::eq!(rewords(&todos, &[other_description], &with), vec![reword("T1", "k1", &unchanged)])?;
+    Ok(())
+}
+
+/// A re-import brings the origin of a task to the one a new task of its to-do carries today, in both directions of
+/// the link choice, when both name the same message; once brought, it asks nothing more. Mutations: the origin not
+/// compared (a task kept on the old form), the origin rewritten on every pass, the link choice not followed back to
+/// the import form, the permalink or key left out of it.
+#[test]
+fn a_reimport_brings_the_origin_to_todays_form() -> erris::Result<()> {
+    let tz = zone()?;
+    let todos = [message("Call Bob")];
+    let cases = [
+        (true, keyed("k1", 1).origin, Some(app_origin())),
+        (false, Some(app_origin()), origin_at(&message_key(CHANNEL, TS), Some(PERMALINK))),
+    ];
+    for (app_links, before, after) in cases {
+        let with = Context { app_links, ..ctx(&tz, &NO_MEMORY) };
+        let made = be::some!(plan(&todos, &[], &with).create.into_iter().next())?.task;
+        let old = Task {
+            title: made.title.clone(),
+            description: made.description.clone(),
+            project_id: None,
+            origin: before,
+            ..task("k1", "unused")
+        };
+        let want = Rewrite { title: made.title, description: made.description, origin: after.clone() };
+        let got = rewords(&todos, std::slice::from_ref(&old), &with);
+        be::eq!(got, vec![reword("T1", "k1", &want)], "app links {app_links}")?;
+        let brought = Task { origin: after, ..old };
+        be::empty!(rewords(&todos, &[brought], &with), "app links {app_links}")?;
+    }
+    Ok(())
+}
+
+/// A task whose origin names the to-do's opaque id, not its message's key, keeps its origin on a re-import: the new
+/// form would name another key. Right in words and in the Inbox, it is not listed at all; in a project, it is moved
+/// with its origin left alone. Mutations: the keys not compared (the to-do's id lost), a kept origin counted as wrong
+/// (a rewrite on every pass).
+#[test]
+fn a_reimport_keeps_an_origin_under_the_todo_id() -> erris::Result<()> {
+    let tz = zone()?;
+    let todos = [message("Call Bob")];
+    for app_links in [true, false] {
+        let with = Context { app_links, ..ctx(&tz, &NO_MEMORY) };
+        let made = be::some!(plan(&todos, &[], &with).create.into_iter().next())?.task;
+        let opaque = Task {
+            title: made.title.clone(),
+            description: made.description.clone(),
+            project_id: None,
+            origin: origin_at("T1", Some(PERMALINK)),
+            ..task("k1", "unused")
+        };
+        be::empty!(rewords(&todos, std::slice::from_ref(&opaque), &with), "app links {app_links}")?;
+        let in_project = Task { project_id: Some("project-1".into()), ..opaque };
+        let want = Rewrite { title: made.title, description: made.description, origin: None };
+        be::eq!(rewords(&todos, &[in_project], &with), vec![reword("T1", "k1", &want)], "app links {app_links}")?;
+    }
     Ok(())
 }
 
@@ -1400,7 +1558,7 @@ fn a_reimport_leaves_completed_trashed_and_todo_less_tasks_alone() -> erris::Res
         task("k4", "T4"),
     ];
     let got = rewords(&todos, &tasks, &ctx(&tz, &NO_MEMORY));
-    be::eq!(got, vec![reword("T4", "k4", &Rewrite { title: "Call Bob".into(), description: None })])?;
+    be::eq!(got, vec![reword("T4", "k4", &Rewrite { title: "Call Bob".into(), description: None, origin: None })])?;
     let pairs: Vec<(&str, &str)> =
         open_pairs(&todos, &tasks).into_iter().map(|(todo, task)| (todo.id.as_str(), task.id.as_str())).collect();
     be::eq!(pairs, vec![("T4", "k4")])?;
@@ -1417,7 +1575,7 @@ fn a_reimported_hand_typed_todo_gets_the_plain_wording() -> erris::Result<()> {
     let own = be::some!(Template::parse("{author}: {short-text}", "{link}\n{text}").ok())?;
     let multi_line = SlackTodo { title: "Call Bob\nabout it".into(), ..todo("T2", TodoStatus::Pending, None) };
     let old = Task { title: "Slack: Call Bob".into(), description: Some("old".into()), ..task("k2", "T2") };
-    let want = Rewrite { title: "Call Bob".into(), description: Some("Call Bob\nabout it".into()) };
+    let want = Rewrite { title: "Call Bob".into(), description: Some("Call Bob\nabout it".into()), origin: None };
     for app_links in [true, false] {
         let with = Context { sources: &sources, app_links, template: &own, ..ctx(&tz, &NO_MEMORY) };
         let got = rewords(std::slice::from_ref(&multi_line), std::slice::from_ref(&old), &with);

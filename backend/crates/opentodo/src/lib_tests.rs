@@ -872,21 +872,30 @@ async fn a_401_from_each_webhook_and_task_method_is_a_dead_token() -> erris::Res
 }
 
 /// `rewrite_task` sends the title, the description and `null` for the project and the section, every member present,
-/// and reads the task OpenTodo answers; an absent description is sent as `""`, which clears it. Mutations: a member
-/// left out (the task would keep its project or section, or its old description), `null` sent for a cleared
-/// description, the answer not read, an id put into the path unchecked.
+/// and reads the task OpenTodo answers; an absent description is sent as `""`, which clears it. An origin is sent
+/// whole when there is one, and its member left out when there is none. Mutations: a member left out (the task would
+/// keep its project or section, or its old description), `null` sent for a cleared description, the origin dropped,
+/// `null` sent for an absent origin (OpenTodo would clear it), the answer not read, an id put into the path unchecked.
 #[tokio::test]
 async fn rewrite_task_sends_every_member_and_moves_the_task_to_the_inbox() -> erris::Result<()> {
     let answer = json!({ "id": "t1", "title": "New", "description": "Body", "project_id": null, "created_at": 1 });
     let (base, requests) = stand_in(vec![("PATCH /api/v1/tasks/t1", ok(answer))]).await?;
     let client = Client::new(&base, TOKEN)?;
-    let task = client.rewrite_task("t1", &Rewrite { title: "New".into(), description: Some("Body".into()) }).await?;
+    let rewrite = Rewrite { title: "New".into(), description: Some("Body".into()), origin: None };
+    let task = client.rewrite_task("t1", &rewrite).await?;
     be::eq!(
         (task.title.as_str(), task.description.as_deref(), task.project_id.as_deref()),
         ("New", Some("Body"), None)
     )?;
-    client.rewrite_task("t1", &Rewrite { title: "Bare".into(), description: None }).await?;
-    let wrong = client.rewrite_task("../t1", &Rewrite { title: "x".into(), description: None }).await;
+    client.rewrite_task("t1", &Rewrite { title: "Bare".into(), description: None, origin: None }).await?;
+    let origin = Origin {
+        kind: "url".into(),
+        provider: Some("slack".into()),
+        id: None,
+        url: Some("slack://channel?team=T1&id=C1&message=1.2".into()),
+    };
+    client.rewrite_task("t1", &Rewrite { title: "Linked".into(), description: None, origin: Some(origin) }).await?;
+    let wrong = client.rewrite_task("../t1", &Rewrite { title: "x".into(), description: None, origin: None }).await;
     be::sure!(wrong.is_err(), "an unchecked id")?;
 
     let seen = seen(&requests).await;
@@ -895,6 +904,13 @@ async fn rewrite_task_sends_every_member_and_moves_the_task_to_the_inbox() -> er
     let want = vec![
         Some(json!({ "title": "New", "description": "Body", "project_id": null, "section_id": null })),
         Some(json!({ "title": "Bare", "description": "", "project_id": null, "section_id": null })),
+        Some(json!({
+            "title": "Linked",
+            "description": "",
+            "project_id": null,
+            "section_id": null,
+            "origin": { "kind": "url", "provider": "slack", "url": "slack://channel?team=T1&id=C1&message=1.2" },
+        })),
     ];
     be::eq!(bodies, want)?;
     Ok(())
@@ -912,7 +928,7 @@ async fn a_401_to_rewrite_task_is_a_dead_token() -> erris::Result<()> {
     ])
     .await?;
     let client = Client::new(&base, TOKEN)?;
-    let rewrite = Rewrite { title: "New".into(), description: None };
+    let rewrite = Rewrite { title: "New".into(), description: None, origin: None };
     let report = be::err!(client.rewrite_task("t1", &rewrite).await)?;
     be::sure!(dead_token(&report), "{report:?}")?;
     let report = be::err!(client.rewrite_task("t2", &rewrite).await)?;

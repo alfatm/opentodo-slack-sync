@@ -40,6 +40,10 @@ pub use text::mentioned_users;
 /// The origin `kind` and `provider` of a task this service created.
 const ORIGIN_KIND: &str = "import";
 const ORIGIN_PROVIDER: &str = "slack";
+/// The origin `kind` of a task whose origin opens its message in the Slack app.
+const LINK_KIND: &str = "url";
+/// The start of an address that opens a message in the Slack app, up to its query.
+const APP_ADDRESS: &str = "slack://channel?";
 /// The title of a task whose to-do has none.
 const UNTITLED: &str = "Slack to-do";
 /// The text of the link that opens a saved message in Slack.
@@ -209,8 +213,8 @@ pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
         }
     }
     for task in gone {
-        let todo_id = slack_origin(task).and_then(|origin| origin.id.as_deref());
-        out.skipped.push(skip(todo_id, Some(&task.id), SkipReason::TodoGone));
+        let todo_id = slack_origin(task).and_then(origin_key);
+        out.skipped.push(skip(todo_id.as_deref(), Some(&task.id), SkipReason::TodoGone));
     }
     out
 }
@@ -244,14 +248,21 @@ pub fn open_pairs<'a>(todos: &'a [SlackTodo], tasks: &'a [Task]) -> Vec<(&'a Sla
 /// task of that to-do would be worded today (`ctx.template`, `ctx.sources`, `ctx.app_links`, the names), when the task
 /// differs from that in title, description or by being outside the Inbox. A task that already reads so and is in the
 /// Inbox is left out. Decides nothing about dues, completion or memory; reads only the wording parts of `ctx`.
+///
+/// The origin is brought to the one a new task would carry only when both name the same key, so the pair is found
+/// again; a task whose origin names the to-do's opaque id keeps it.
 #[must_use]
 pub fn rewords(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Vec<Reword> {
     let mut out = Vec::new();
     for (todo, task) in open_pairs(todos, tasks) {
         let (title, description) = todo_words(todo, ctx);
-        let right = task.title == title && task.description == description && task.project_id.is_none();
+        let wanted = todo_origin(todo, ctx);
+        let same_key = task.origin.as_ref().and_then(origin_key) == origin_key(&wanted);
+        let origin = (same_key && task.origin.as_ref() != Some(&wanted)).then_some(wanted);
+        let right =
+            task.title == title && task.description == description && task.project_id.is_none() && origin.is_none();
         if !right {
-            let rewrite = Rewrite { title, description };
+            let rewrite = Rewrite { title, description, origin };
             out.push(Reword { todo_id: todo.id.clone(), task_id: task.id.clone(), rewrite });
         }
     }
@@ -278,8 +289,9 @@ enum Found<'a> {
     Nothing,
 }
 
-/// The one matching of to-dos and tasks, shared by [`plan`] and the re-import. A task belongs to a to-do when its
-/// origin names the to-do's id or, for a to-do of a message, the message's [`message_key`].
+/// The one matching of to-dos and tasks, shared by [`plan`] and the re-import. A task belongs to a to-do when the
+/// key its origin names ([`origin_key`]: its id, or the message its app address opens) is the to-do's id or, for a
+/// to-do of a message, the message's [`message_key`].
 fn matched<'a>(todos: &'a [SlackTodo], tasks: &'a [Task]) -> Matched<'a> {
     let keys: Vec<(&SlackTodo, Option<String>)> = todos.iter().map(|todo| (todo, todo_message_key(todo))).collect();
     let mut known: BTreeSet<&str> = BTreeSet::new();
@@ -289,12 +301,12 @@ fn matched<'a>(todos: &'a [SlackTodo], tasks: &'a [Task]) -> Matched<'a> {
             known.insert(key.as_str());
         }
     }
-    let mut candidates: BTreeMap<&str, Vec<&Task>> = BTreeMap::new();
+    let mut candidates: BTreeMap<String, Vec<&Task>> = BTreeMap::new();
     let mut orphans: Vec<&Task> = Vec::new();
     for task in tasks {
         let Some(origin) = slack_origin(task) else { continue };
-        match origin.id.as_deref() {
-            Some(id) if known.contains(id) => candidates.entry(id).or_default().push(task),
+        match origin_key(origin) {
+            Some(key) if known.contains(key.as_str()) => candidates.entry(key).or_default().push(task),
             _ => orphans.push(task),
         }
     }
@@ -327,11 +339,24 @@ fn matched<'a>(todos: &'a [SlackTodo], tasks: &'a [Task]) -> Matched<'a> {
     Matched { todos: out, gone }
 }
 
-/// The origin of a task this service created, whatever its to-do id.
+/// The origin of a task this service created, whatever its to-do id: an import or a link into the Slack app.
 fn slack_origin(task: &Task) -> Option<&Origin> {
-    task.origin
-        .as_ref()
-        .filter(|origin| origin.kind == ORIGIN_KIND && origin.provider.as_deref() == Some(ORIGIN_PROVIDER))
+    task.origin.as_ref().filter(|origin| {
+        (origin.kind == ORIGIN_KIND || origin.kind == LINK_KIND) && origin.provider.as_deref() == Some(ORIGIN_PROVIDER)
+    })
+}
+
+/// The to-do id or [`message_key`] an origin names: its id when it has one, else the message its app address opens.
+/// `None` when it names neither.
+fn origin_key(origin: &Origin) -> Option<String> {
+    match (&origin.id, origin.kind.as_str()) {
+        (Some(id), _) => Some(id.clone()),
+        (None, LINK_KIND) => {
+            let (channel, ts) = address_message(origin.url.as_deref()?)?;
+            Some(message_key(&channel, &ts))
+        }
+        (None, _) => None,
+    }
 }
 
 /// The older task first; the id settles a tie.
@@ -349,15 +374,13 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
         return;
     }
     let s_due = slack_due(todo);
-    let message = message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref());
     let (title, description) = todo_words(todo, ctx);
     // A due jiff cannot hold is left off the task; the memory keeps Slack's value, so later passes leave the due
     // alone instead of clearing it in Slack.
     let due = s_due.and_then(|secs| to_task(secs, ctx));
-    let origin_id = message.map_or_else(|| todo.id.clone(), |(channel, ts)| message_key(channel, ts));
     out.create.push(Creation {
         todo_id: todo.id.clone(),
-        task: NewTask { title, description, due, origin: slack_origin_of(origin_id, todo.permalink.clone()) },
+        task: NewTask { title, description, due, origin: todo_origin(todo, ctx) },
         remember: Memory { done: false, due: s_due },
     });
 }
@@ -374,25 +397,22 @@ pub struct SavedMessage {
     pub source: Source,
 }
 
-/// The task for a message, made the way [`plan`] makes one for a to-do of that message: the same title and
-/// description, an origin under [`message_key`] with the permalink as its address, and no due (a message has none).
-/// A to-do saved from the message later pairs with this task instead of making a second one.
+/// The task for a message, made the way [`plan`] makes one for a to-do of that message: the same title, description
+/// and origin (one that names the message's [`message_key`]), and no due (a message has none). A to-do saved from the
+/// message later pairs with this task instead of making a second one.
 #[must_use]
 pub fn task_for_message(message: &SavedMessage, wording: &Wording<'_>) -> NewTask {
     let linked = message_of(Some(&message.channel_id), Some(&message.message_ts));
     let (title, description) = words(&message.text, linked, message.permalink.as_deref(), &message.source, wording);
-    NewTask {
-        title,
-        description,
-        due: None,
-        origin: slack_origin_of(message_key(&message.channel_id, &message.message_ts), message.permalink.clone()),
-    }
+    let key = message_key(&message.channel_id, &message.message_ts);
+    let origin = new_origin(key, linked, message.permalink.as_deref(), wording.team_id, wording.app_links);
+    NewTask { title, description, due: None, origin }
 }
 
-/// The live task that already stands for a message, if any: one of this service's tasks whose origin id is the
-/// message's [`message_key`], or whose origin address is `permalink` (a task made from a to-do of the message
-/// before the key existed carries the to-do's opaque id but the same address). Of several, the oldest. A task in the
-/// Trash never counts.
+/// The live task that already stands for a message, if any: one of this service's tasks whose origin names the
+/// message's [`message_key`] ([`origin_key`]), or whose origin address is `permalink` (a task made from a to-do of the
+/// message before the key existed carries the to-do's opaque id but the same address). Of several, the oldest. A task
+/// in the Trash never counts.
 #[must_use]
 pub fn task_of_message<'a>(
     tasks: &'a [Task],
@@ -406,7 +426,7 @@ pub fn task_of_message<'a>(
         .filter(|task| task.deleted_at.is_none())
         .filter(|task| {
             slack_origin(task).is_some_and(|origin| {
-                origin.id.as_deref() == Some(key.as_str())
+                origin_key(origin).as_deref() == Some(key.as_str())
                     || permalink.is_some_and(|url| origin.url.as_deref() == Some(url))
             })
         })
@@ -473,9 +493,32 @@ pub fn push(tasks: &[Task], pairs: &[Paired], ctx: &Context<'_>) -> Vec<PairChan
     out
 }
 
-/// The origin of a task this service makes.
-fn slack_origin_of(id: String, url: Option<String>) -> Origin {
-    Origin { kind: ORIGIN_KIND.to_owned(), provider: Some(ORIGIN_PROVIDER.to_owned()), id: Some(id), url }
+/// The origin of a new task under `key`. A task of a message, for a person whose OpenTodo opens links into the Slack
+/// app, gets the address that opens the message there and no id: OpenTodo would show an id as the origin's label, and
+/// the address names the message anyway ([`origin_key`]). Any other gets an import origin with `key` as its id and the
+/// message's web address.
+fn new_origin(
+    key: String,
+    message: Option<(&str, &str)>,
+    permalink: Option<&str>,
+    team_id: &str,
+    app_links: bool,
+) -> Origin {
+    let provider = Some(ORIGIN_PROVIDER.to_owned());
+    match message {
+        Some((channel, ts)) if app_links => {
+            Origin { kind: LINK_KIND.to_owned(), provider, id: None, url: Some(app_address(team_id, channel, ts)) }
+        }
+        _ => Origin { kind: ORIGIN_KIND.to_owned(), provider, id: Some(key), url: permalink.map(str::to_owned) },
+    }
+}
+
+/// The origin a new task of `todo` carries, as [`create`] makes it and [`rewords`] brings a re-imported one to: under
+/// the message's [`message_key`] for a to-do of a message, else under the to-do's id.
+fn todo_origin(todo: &SlackTodo, ctx: &Context<'_>) -> Origin {
+    let message = message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref());
+    let key = message.map_or_else(|| todo.id.clone(), |(channel, ts)| message_key(channel, ts));
+    new_origin(key, message, todo.permalink.as_deref(), ctx.team_id, ctx.app_links)
 }
 
 /// The channel and timestamp of a message, when both are there.
@@ -559,8 +602,48 @@ fn message_date(message_ts: &str, tz: &TimeZone) -> Option<String> {
 /// The Markdown link that opens a message in the Slack app. The https permalink opens a browser first; this one
 /// goes straight to the app.
 fn app_link(team_id: &str, channel_id: &str, message_ts: &str) -> String {
+    format!("[{OPEN_IN_SLACK}]({})", app_address(team_id, channel_id, message_ts))
+}
+
+/// The address that opens a message in the Slack app.
+fn app_address(team_id: &str, channel_id: &str, message_ts: &str) -> String {
     let (team, channel, message) = (encode(team_id), encode(channel_id), encode(message_ts));
-    format!("[{OPEN_IN_SLACK}](slack://channel?team={team}&id={channel}&message={message})")
+    format!("{APP_ADDRESS}team={team}&id={channel}&message={message}")
+}
+
+/// The channel id and message timestamp of an address [`app_address`] wrote; `None` for any other address, a member
+/// missing or empty, or a broken escape.
+fn address_message(address: &str) -> Option<(String, String)> {
+    let query = address.strip_prefix(APP_ADDRESS)?;
+    let members: Vec<&str> = query.split('&').collect();
+    let [team, channel, message] = members.as_slice() else { return None };
+    decode(team.strip_prefix("team=")?)?;
+    let channel = decode(channel.strip_prefix("id=")?)?;
+    let message = decode(message.strip_prefix("message=")?)?;
+    Some((channel, message))
+}
+
+/// The value [`encode`] wrote; `None` when it is empty, an escape is broken or the bytes are not UTF-8.
+fn decode(value: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(value.len());
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = hex_digit(bytes.next()?)?;
+            let low = hex_digit(bytes.next()?)?;
+            out.push(high * 16 + low);
+        } else {
+            out.push(byte);
+        }
+    }
+    let text = String::from_utf8(out).ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
+/// The value of one hexadecimal digit.
+fn hex_digit(byte: u8) -> Option<u8> {
+    let digit = char::from(byte).to_digit(16)?;
+    u8::try_from(digit).ok()
 }
 
 /// The Markdown link to a message's web address. The characters that could end the link's target or the link itself

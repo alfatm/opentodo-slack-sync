@@ -66,9 +66,10 @@ pub struct Due {
     pub tz: Option<String>,
 }
 
-/// Where an OpenTodo task came from, in OpenTodo's own shape. A task of this service has `kind` `import`,
-/// `provider` `slack` and in `id` the key of its message (`message:<channel>:<ts>`) or, for a to-do of no message,
-/// the to-do's id.
+/// Where an OpenTodo task came from, in OpenTodo's own shape. A task of this service has `provider` `slack` and
+/// either `kind` `import` with, in `id`, the key of its message (`message:<channel>:<ts>`) or, for a to-do of no
+/// message, the to-do's id; or `kind` `url` with no `id` and, in `url`, the address that opens its message in the
+/// Slack app, which names the message's channel and timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub kind: String,
@@ -114,6 +115,8 @@ pub struct NewTask {
 pub struct Rewrite {
     pub title: String,
     pub description: Option<String>,
+    /// The origin to give the task; `None` leaves the one it has.
+    pub origin: Option<Origin>,
 }
 
 /// A change to one task. An outer `None` leaves the field as it is; `Some(None)` clears it.
