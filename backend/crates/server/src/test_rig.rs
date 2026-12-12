@@ -149,7 +149,9 @@ fn slack_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
     if seen.path.starts_with("/hooks/") {
         return (StatusCode::OK, json!({ "ok": true }));
     }
-    if world.slack_dead && method != "chat.postMessage" {
+    // The bot's own methods: a dead user token does not touch the bot token.
+    let as_bot = matches!(method, "chat.postMessage" | "views.publish" | "views.open");
+    if world.slack_dead && !as_bot {
         return revoked;
     }
     match method {
@@ -184,6 +186,7 @@ fn slack_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
             }
         }
         "chat.postMessage" => (StatusCode::OK, json!({ "ok": true, "channel": "D1", "ts": "1.2" })),
+        "views.publish" | "views.open" => (StatusCode::OK, json!({ "ok": true, "view": { "id": "V1" } })),
         _ => (StatusCode::NOT_FOUND, json!({ "ok": false, "error": "unknown_method" })),
     }
 }
@@ -413,6 +416,30 @@ impl Rig {
             trigger_id: None,
             on_home: false,
         }
+    }
+
+    /// A click on the Home tab: no reply address; `trigger` is the click's `trigger_id`.
+    pub fn home_button(&self, action_id: &str, user: &str, value: &str, trigger: Option<&str>) -> Incoming {
+        Incoming::Button {
+            action_id: action_id.to_owned(),
+            value: value.to_owned(),
+            user_id: user.to_owned(),
+            team_id: "T1".to_owned(),
+            response_url: None,
+            trigger_id: trigger.map(str::to_owned),
+            on_home: true,
+        }
+    }
+
+    /// The Home tabs published, as `(user, view)`, in order.
+    pub fn published(&self) -> Vec<(String, Value)> {
+        self.slack_calls("views.publish")
+            .into_iter()
+            .map(|seen| {
+                let user = seen.body.get("user_id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                (user, seen.body.get("view").cloned().unwrap_or(Value::Null))
+            })
+            .collect()
     }
 
     /// Requests to Slack's Web API method `method`.

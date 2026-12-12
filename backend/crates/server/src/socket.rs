@@ -7,6 +7,8 @@
 
 use crate::commands::Commands;
 use erris::prelude::*;
+use slack::Incoming;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -71,23 +73,63 @@ pub async fn run(commands: Commands, api_url: String, app_token: String, mut sto
 async fn serve(mut socket: slack::Socket, commands: &Commands, stop: &mut watch::Receiver<bool>) -> Ended {
     let mut ended = None;
     while ended.is_none() {
-        tokio::select! {
-            next = socket.next() => match next {
-                Ok(Some(incoming)) => {
-                    tracing::debug!(?incoming, "received");
-                    commands.start(incoming);
+        let next = tokio::select! {
+            next = socket.next() => Some(next),
+            _ = stop.changed() => None,
+        };
+        ended = match next {
+            None => Some(Ended::Stopped),
+            Some(Ok(Some(incoming))) => {
+                tracing::debug!(?incoming, "received");
+                let handed = dispatch(incoming, commands, &mut socket).await;
+                match handed {
+                    Ok(()) => None,
+                    Err(report) => {
+                        tracing::warn!(error = ?report, "Socket Mode failed; reconnecting");
+                        Some(Ended::Failed)
+                    }
                 }
-                Ok(None) => {
-                    tracing::info!("Socket Mode closed; reconnecting");
-                    ended = Some(Ended::Closed);
-                }
-                Err(report) => {
-                    tracing::warn!(error = ?report, "Socket Mode failed; reconnecting");
-                    ended = Some(Ended::Failed);
-                }
-            },
-            _ = stop.changed() => ended = Some(Ended::Stopped),
-        }
+            }
+            Some(Ok(None)) => {
+                tracing::info!("Socket Mode closed; reconnecting");
+                Some(Ended::Closed)
+            }
+            Some(Err(report)) => {
+                tracing::warn!(error = ?report, "Socket Mode failed; reconnecting");
+                Some(Ended::Failed)
+            }
+        };
     }
     ended.unwrap_or(Ended::Stopped)
+}
+
+/// What answers a submitted window: the Socket Mode connection, or a stand-in in tests.
+pub(crate) trait AnswerView {
+    /// Acknowledges the envelope `envelope_id` with `errors` by input `block_id`; an error is the connection failing.
+    async fn answer_view(&mut self, envelope_id: &str, errors: &BTreeMap<String, String>) -> erris::Result<()>;
+}
+
+impl AnswerView for slack::Socket {
+    async fn answer_view(&mut self, envelope_id: &str, errors: &BTreeMap<String, String>) -> erris::Result<()> {
+        slack::Socket::answer_view(self, envelope_id, errors).await
+    }
+}
+
+/// Hands `incoming` to `commands` on a task of its own. A submitted window is first answered through `socket`, within
+/// Slack's three seconds, with [`Commands::view_errors`]; one answered with errors stores nothing and goes no further.
+/// An error is the answer failing to go out, and the item is then dropped: Slack shows the person the window failed.
+pub(crate) async fn dispatch(
+    incoming: Incoming,
+    commands: &Commands,
+    socket: &mut impl AnswerView,
+) -> erris::Result<()> {
+    if let Incoming::ViewSubmitted { callback_id, values, envelope_id, .. } = &incoming {
+        let errors = Commands::view_errors(callback_id, values);
+        socket.answer_view(envelope_id, &errors).await?;
+        if !errors.is_empty() {
+            return Ok(());
+        }
+    }
+    commands.start(incoming);
+    Ok(())
 }

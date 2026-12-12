@@ -12,10 +12,42 @@ use model::SlackTodo;
 use slack::{Author, Channel, Lookup};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, PoisonError};
+use store::Store;
 use sync::{Context, Memory, PairChange, Plan, Source, Template};
 
-/// The wording every task of a message is made with.
+/// The standard wording, for a context that words no task of a message: the watch reads only its zone.
 pub static TEMPLATE: LazyLock<Template> = LazyLock::new(Template::standard);
+
+/// How the person `slack_user_id` of the workspace `slack_team_id` has a task of a message worded: their stored
+/// template, or the standard one when they have none. Read from the store each time, so a template saved a moment ago
+/// words the very next task. A stored template that no longer parses (it was checked when saved: a bug or a hand
+/// edit) is one warning and the standard wording.
+///
+/// # Errors
+/// The store could not be read: the caller makes no task rather than one worded the way the person did not ask.
+pub async fn template_of(store: &Store, slack_team_id: &str, slack_user_id: &str) -> erris::Result<Template> {
+    let stored = store.template(slack_team_id, slack_user_id).await.wrap_report("reading the task template")?;
+    Ok(worded_by(stored.as_ref(), slack_team_id, slack_user_id))
+}
+
+/// The wording of `stored`, the person's template as the store keeps it: the standard one for none, and for one that
+/// does not parse, with one warning.
+pub fn worded_by(stored: Option<&store::Template>, slack_team_id: &str, slack_user_id: &str) -> Template {
+    let Some(stored) = stored else { return Template::standard() };
+    let parsed = Template::parse(&stored.title, &stored.description);
+    match parsed {
+        core::result::Result::Ok(template) => template,
+        // The error names a word of the person's text: it stays out of the log.
+        core::result::Result::Err(_) => {
+            tracing::warn!(
+                slack_user = %slack_user_id,
+                team = %slack_team_id,
+                "the stored task template does not parse; the standard wording is used",
+            );
+            Template::standard()
+        }
+    }
+}
 
 pub struct Sides {
     pub slack: slack::Client,
@@ -132,7 +164,8 @@ pub struct Remembered {
 }
 
 impl Sides {
-    /// One pass with `memory`, what Slack said on the last pass by to-do id. Gives back what was done, and adds to
+    /// One pass with `memory`, what Slack said on the last pass by to-do id; a new task of a message is worded by
+    /// `template`. Gives back what was done, and adds to
     /// `remembered` the memory to store: only what the sends it belongs to made true, nothing for a send that failed
     /// and nothing in a dry run. A to-do missing from it keeps the memory it had.
     ///
@@ -146,6 +179,7 @@ impl Sides {
     pub async fn pass(
         &self,
         memory: &BTreeMap<String, Memory>,
+        template: &Template,
         remembered: &mut Vec<Remembered>,
     ) -> erris::Result<Outcome> {
         // OpenTodo is read first, so a pass whose two tokens are both dead is told apart by OpenTodo's refusal.
@@ -156,12 +190,12 @@ impl Sides {
         let now_ms = Timestamp::now().as_millisecond();
         let unknown = BTreeMap::new();
         // The first plan only tells which to-dos get a task, so that only their messages are looked up.
-        let first = sync::plan(&todos, &tasks, &self.context(&names, memory, &unknown, now_ms));
+        let first = sync::plan(&todos, &tasks, &self.context(&names, memory, &unknown, now_ms, template));
         let (sources, postponed) = self.sources_of(&todos, &first).await;
         let mut plan = if sources.is_empty() {
             first
         } else {
-            sync::plan(&todos, &tasks, &self.context(&names, memory, &sources, now_ms))
+            sync::plan(&todos, &tasks, &self.context(&names, memory, &sources, now_ms, template))
         };
         plan.create.retain(|creation| !postponed.contains(&creation.todo_id));
         for skip in &plan.skipped {
@@ -178,6 +212,7 @@ impl Sides {
         memory: &'a BTreeMap<String, Memory>,
         sources: &'a BTreeMap<String, Source>,
         now_ms: i64,
+        template: &'a Template,
     ) -> Context<'a> {
         Context {
             tz: &self.zone.tz,
@@ -189,7 +224,7 @@ impl Sides {
             team_id: &self.team_id,
             sources,
             app_links: self.app_links,
-            template: &TEMPLATE,
+            template,
         }
     }
 

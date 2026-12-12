@@ -13,6 +13,10 @@ features:
   bot_user:
     display_name: OpenTodo Sync
     always_online: false
+  # The Home tab shows the connection, the last tasks and the person's task template. The messages tab is left as it
+  # was.
+  app_home:
+    home_tab_enabled: true
   # The callback ids are what the service answers to.
   shortcuts:
     - name: Добавить в OpenTodo
@@ -60,6 +64,9 @@ settings:
   event_subscriptions:
     user_events:
       - star_added
+    # The Home tab is published when a person opens it.
+    bot_events:
+      - app_home_opened
   interactivity:
     is_enabled: true
   org_deploy_enabled: false

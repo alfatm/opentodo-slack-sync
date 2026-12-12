@@ -5,6 +5,7 @@
 mod commands;
 mod config;
 mod fleet;
+mod home;
 mod hooks;
 mod invite;
 mod pass;
@@ -17,6 +18,8 @@ mod commands_tests;
 mod config_tests;
 #[cfg(test)]
 mod fleet_tests;
+#[cfg(test)]
+mod home_tests;
 #[cfg(test)]
 mod hooks_tests;
 #[cfg(test)]
