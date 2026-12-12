@@ -200,7 +200,7 @@ impl App {
                 }
             ]
         });
-        self.post_message(authorization, &message).await
+        self.call_as_bot(METHOD, authorization, &message).await
     }
 
     /// POSTs `reply` to a `response_url` from Slack as a message only the person sees, or, with `replace_original`,
@@ -244,24 +244,49 @@ impl App {
             "text": reply.text,
             "blocks": reply.blocks(),
         });
-        self.post_message(authorization, &message).await
+        self.call_as_bot(METHOD, authorization, &message).await
     }
 
-    /// Sends `chat.postMessage` with `message` as its JSON arguments; Slack's refusal is an [`answered`] error.
-    async fn post_message(&self, authorization: &HeaderValue, message: &serde_json::Value) -> erris::Result<()> {
-        const METHOD: &str = "chat.postMessage";
-        let body = serde_json::to_vec(message).wrap_report(format_args!("writing the arguments of {METHOD}"))?;
+    /// Shows `view` (a Block Kit view of type `home`, as JSON) as the Home tab of `slack_user_id` (`views.publish`, as
+    /// the bot), in place of whatever the tab showed before. Without a bot token this is an error and no request is
+    /// made; Slack's refusal is an error naming the method and its code.
+    pub async fn publish_home(&self, slack_user_id: &str, view: &serde_json::Value) -> erris::Result<()> {
+        const METHOD: &str = "views.publish";
+        let authorization = self.bot(METHOD)?;
+        let arguments = serde_json::json!({ "user_id": slack_user_id, "view": view });
+        self.call_as_bot(METHOD, authorization, &arguments).await
+    }
+
+    /// Opens `view` (a Block Kit view of type `modal`, as JSON) as a window for the person whose click carried
+    /// `trigger_id` (`views.open`, as the bot). Slack takes a trigger for three seconds after the click: a later one is
+    /// refused with `expired_trigger_id`, an error like any other refusal, naming the method and its code. Without a
+    /// bot token this is an error and no request is made.
+    pub async fn open_modal(&self, trigger_id: &str, view: &serde_json::Value) -> erris::Result<()> {
+        const METHOD: &str = "views.open";
+        let authorization = self.bot(METHOD)?;
+        let arguments = serde_json::json!({ "trigger_id": trigger_id, "view": view });
+        self.call_as_bot(METHOD, authorization, &arguments).await
+    }
+
+    /// POSTs `arguments` as JSON to the bot's `method`; Slack's refusal is an [`answered`] error.
+    async fn call_as_bot(
+        &self,
+        method: &'static str,
+        authorization: &HeaderValue,
+        arguments: &serde_json::Value,
+    ) -> erris::Result<()> {
+        let body = serde_json::to_vec(arguments).wrap_report(format_args!("writing the arguments of {method}"))?;
         let request = self
             .http
-            .post(self.url(METHOD))
+            .post(self.url(method))
             .header(AUTHORIZATION, authorization.clone())
             .header(CONTENT_TYPE, JSON_UTF8)
             .body(body);
-        let body = send(METHOD, request).await?;
+        let body = send(method, request).await?;
         let verdict: Verdict =
-            serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {METHOD} answer"))?;
+            serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {method} answer"))?;
         if !verdict.ok {
-            return Err(answered(METHOD, verdict.error));
+            return Err(answered(method, verdict.error));
         }
         Ok(())
     }
