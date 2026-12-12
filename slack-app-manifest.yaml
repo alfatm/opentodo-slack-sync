@@ -31,13 +31,23 @@ oauth_config:
   redirect_urls:
     - https://todo.example.com/api/slack-sync/slack/callback
   scopes:
-    # What a person allows: their own to-dos, and names for the mentions in them.
+    # What a person allows: their own to-dos, names for the mentions in them, and who wrote a saved message and where.
     user:
       - todos:read
       - todos:write
       - users:read
       # The event of a saved message is sent only for people who allowed this.
       - stars:read
+      # Who wrote a saved message, for the task's title: its conversation's history, or the thread of a reply.
+      - channels:history
+      - groups:history
+      - im:history
+      - mpim:history
+      # What the message's conversation is called (#general, or @Ann for a direct one).
+      - channels:read
+      - groups:read
+      - im:read
+      - mpim:read
     # What the bot does: finds a person by the email of their OpenTodo account, writes them the invitation and
     # the summary of Sync all; `commands` is what shortcuts need.
     bot:

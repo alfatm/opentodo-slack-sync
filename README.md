@@ -62,7 +62,7 @@ A full pass, run by **Sync**, **Sync all** and a saved message, for the person w
 
 | Situation | Result |
 |---|---|
-| A pending or snoozed to-do without a task | a task in the person's Inbox, with the due time and a link to the message. Its title is the first line of the message, at most 200 characters, with Slack's link and mention markup read as text; a longer message is the task's description in full. A task of a saved message starts its description with a link that opens the message in the Slack app, and its origin is the message's web address |
+| A pending or snoozed to-do without a task | a task in the person's Inbox, with the due time, worded as in [How a task is worded](#how-a-task-is-worded); a task of a saved message has the message's web address as its origin. When Slack limits the lookups, the to-do of a message waits for the next pass |
 | A completed to-do without a task | nothing |
 | Completed or reopened in Slack | the task follows |
 | Completed or reopened in OpenTodo | the to-do follows |
@@ -76,10 +76,8 @@ A full pass, run by **Sync**, **Sync all** and a saved message, for the person w
 
 Limits:
 
-- A title and a description are written once, when the task is made.
-- The link into the Slack app (`slack://…`) opens only for a person who allowed the scheme `slack` in OpenTodo:
-  Settings → Integrations → Links to other apps. Until then it reads as text; the origin's web address works for
-  everybody.
+- A title and a description are written once, when the task is made: tasks made by an earlier version are not
+  reworded.
 - A reconnect starts without memory; its pairs are merged as above, so whatever was reopened on one side on
   purpose while the other stayed done is completed again, a to-do and a task alike.
 - Between two syncs a due changed on both sides ends as OpenTodo's: the watch sends the task's due without
@@ -100,6 +98,62 @@ Limits:
 - A token OpenTodo made for a connection that was later replaced stays in the person's API tokens until they
   delete it.
 
+## How a task is worded
+
+A task made from a message (**Добавить в OpenTodo**, **Sync**, a saved message, any to-do of a message):
+
+| Part | What it holds |
+|---|---|
+| Title | `{date} · {channel} · {author}: {first line}`, e.g. `14.11.2023 22:13 · #general · Анна: Позвонить Бобу` |
+| `{date}` | when the message was written, `DD.MM.YYYY HH:MM` in the service's `TIMEZONE` |
+| `{channel}` | `#name` for a channel; `@` and the other person's name for a direct conversation, so its two people see each other's name |
+| `{author}` | the name Slack shows for the person, or the name a bot or an integration posted under |
+| `{first line}` | the message's first line, at most 200 characters, with Slack's link and mention markup read as text |
+| Description | three paragraphs: the link **Открыть в Slack**, the header `{date} · {channel} · {author}`, the message's full text |
+
+A part Slack does not give is left out with its separator:
+
+| Missing | When | Title |
+|---|---|---|
+| `{author}` | the message was deleted or is hidden from the person, the person lacks the `*:history` scope of its conversation, or the lookup failed | `14.11.2023 22:13 · #general: Позвонить Бобу` |
+| `{channel}` | the conversation is hidden from the person, they lack its `*:read` scope, the other person of a direct conversation has no name, or the lookup failed | `14.11.2023 22:13 · Анна: Позвонить Бобу` |
+| both | a person connected before these scopes existed, until they connect again | `14.11.2023 22:13: Позвонить Бобу` |
+
+A to-do typed by hand in Slack has no message: its title is its first line, and a longer text is the description, as
+before.
+
+The link **Открыть в Slack**:
+
+| The person's OpenTodo | The link opens |
+|---|---|
+| opens links of the scheme `slack`: the service puts it on their list (Settings → Integrations → Links to other apps) when they connect | the message in the Slack app (`slack://…`); OpenTodo still asks once per device, on the first click |
+| refused to keep it (an encrypted account, a full list of 20 schemes) or could not be asked at connecting | the message's web address, which opens a browser first |
+
+The answer is kept with the connection; the person allowing or removing `slack` by hand later is not seen until
+they connect again.
+
+**When Slack limits the lookups.** A new task of a message asks Slack for the history of its conversation (or its
+thread, for a reply) to learn the author, and for the names of the author and of the conversation, each name once
+per person while the service runs. When Slack rate-limits these in a full pass, that to-do and every later new to-do
+of a message get no task in this pass and are not remembered; the summary of **Sync all** says how many were put off
+and to run it again in a minute, and the next pass makes them. A task's text is written once, so one made without
+its header would stay without it. A hand-typed to-do needs no lookup and is never put off. A task asked for by
+**Добавить в OpenTodo** or **Sync** is made at once, without the parts Slack did not give.
+
+## What a person allows in Slack
+
+| User scope | Why |
+|---|---|
+| `todos:read`, `todos:write` | their to-dos; a connection without both is refused |
+| `users:read` | the names of mentioned people and of a message's author; without it they read as user ids or are left out |
+| `stars:read` | the event of a saved message |
+| `channels:history`, `groups:history`, `im:history`, `mpim:history` | to read who wrote a saved message, in a channel, a private channel, a direct conversation or a group conversation |
+| `channels:read`, `groups:read`, `im:read`, `mpim:read` | to name the saved message's conversation |
+
+Slack hands a user token only the scopes the person allowed when they connected. A person connected before the
+eight `*:history` and `*:read` scopes were added keeps working, but their new tasks carry only the date until they
+connect again from the connect page.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -114,7 +168,7 @@ Limits:
 | `INVITE_SECONDS` | `300` | seconds between invitation rounds, at least 60; a round invites at most 20 people |
 | `SLACK_API_URL` | `https://slack.com/api` | |
 | `SLACK_AUTHORIZE_URL` | `https://slack.com/oauth/v2/authorize` | |
-| `TIMEZONE` | `UTC` | the IANA zone a Slack due time is written in on a task |
+| `TIMEZONE` | `UTC` | the IANA zone a Slack due time is written in on a task, and a message's time in its title |
 | `DEFAULT_DUE_TIME` | `09:00` | the wall time a date-only task due stands for in Slack |
 | `SLACK_APP_TOKEN` | required | the app-level token (`xapp-…`, scope `connections:write`) of Socket Mode |
 | `OPENTODO_POLL_SECONDS` | `60` | seconds between two looks at OpenTodo, at least 10 |
