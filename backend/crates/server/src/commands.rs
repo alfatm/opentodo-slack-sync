@@ -33,7 +33,7 @@ use slack::{Incoming, Reply, ReplyButton};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use store::{Connection, Store};
-use sync::SavedMessage;
+use sync::{SavedMessage, Source, Wording};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 
@@ -488,8 +488,11 @@ impl Commands {
             message_ts: message.message_ts.clone(),
             text: message.text.clone(),
             permalink: permalink.clone(),
+            source: Source::default(),
         };
-        let new = sync::task_for_message(&saved, &connection.slack_team_id, &names);
+        let wording =
+            Wording { team_id: &connection.slack_team_id, names: &names, tz: &sides.zone.tz, app_links: true };
+        let new = sync::task_for_message(&saved, &wording);
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         if fleet.dry_run() {
             tracing::info!(%slack_user, %opentodo_user, %channel, message = %ts, "dry run: would create a task");

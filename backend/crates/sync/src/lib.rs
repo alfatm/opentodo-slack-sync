@@ -33,8 +33,10 @@ const ORIGIN_KIND: &str = "import";
 const ORIGIN_PROVIDER: &str = "slack";
 /// The title of a task whose to-do has none.
 const UNTITLED: &str = "Slack to-do";
-/// The text of the link that opens a saved message in the Slack app.
+/// The text of the link that opens a saved message in Slack.
 const OPEN_IN_SLACK: &str = "Открыть в Slack";
+/// The source of a message Slack told nothing about.
+static NO_SOURCE: Source = Source { author: None, channel: None };
 
 /// What Slack said about a to-do on the last pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,32 @@ pub struct Context<'a> {
     pub memory: &'a BTreeMap<String, Memory>,
     /// The Slack workspace of the person, for links into the Slack app.
     pub team_id: &'a str,
+    /// What Slack told about each message beyond its text, by [`message_key`]; a message that is not here has
+    /// [`Source::default`].
+    pub sources: &'a BTreeMap<String, Source>,
+    /// Whether OpenTodo opens this person's links into the Slack app; otherwise a task links to the message's web
+    /// address.
+    pub app_links: bool,
+}
+
+/// What Slack told about the message a task is made from, beyond its text. A `None` is a part Slack did not give;
+/// the task is made without it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Source {
+    /// The author's name as people see it.
+    pub author: Option<String>,
+    /// The conversation with its sign: `#general` for a channel, `@Ann` for a direct conversation.
+    pub channel: Option<String>,
+}
+
+/// What the text of a task needs besides the message itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Wording<'a> {
+    pub team_id: &'a str,
+    pub names: &'a BTreeMap<String, String>,
+    /// The zone the message's time is written in.
+    pub tz: &'a TimeZone,
+    pub app_links: bool,
 }
 
 /// The changes of one pass and what it left alone on doubt.
@@ -234,7 +262,9 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
     }
     let s_due = slack_due(todo);
     let message = message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref());
-    let (title, description) = title_and_description(&todo.title, message, ctx.team_id, ctx.names);
+    let source = message.and_then(|(channel, ts)| ctx.sources.get(&message_key(channel, ts))).unwrap_or(&NO_SOURCE);
+    let wording = Wording { team_id: ctx.team_id, names: ctx.names, tz: ctx.tz, app_links: ctx.app_links };
+    let (title, description) = words(&todo.title, message, todo.permalink.as_deref(), source, &wording);
     // A due jiff cannot hold is left off the task; the memory keeps Slack's value, so later passes leave the due
     // alone instead of clearing it in Slack.
     let due = s_due.and_then(|secs| to_task(secs, ctx));
@@ -255,15 +285,16 @@ pub struct SavedMessage {
     pub text: String,
     /// Its web address, when Slack gave one.
     pub permalink: Option<String>,
+    pub source: Source,
 }
 
 /// The task for a message, made the way [`plan`] makes one for a to-do of that message: the same title and
 /// description, an origin under [`message_key`] with the permalink as its address, and no due (a message has none).
 /// A to-do saved from the message later pairs with this task instead of making a second one.
 #[must_use]
-pub fn task_for_message(message: &SavedMessage, team_id: &str, names: &BTreeMap<String, String>) -> NewTask {
+pub fn task_for_message(message: &SavedMessage, wording: &Wording<'_>) -> NewTask {
     let linked = message_of(Some(&message.channel_id), Some(&message.message_ts));
-    let (title, description) = title_and_description(&message.text, linked, team_id, names);
+    let (title, description) = words(&message.text, linked, message.permalink.as_deref(), &message.source, wording);
     NewTask {
         title,
         description,
@@ -373,24 +404,52 @@ fn todo_message_key(todo: &SlackTodo) -> Option<String> {
     message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref()).map(|(channel, ts)| message_key(channel, ts))
 }
 
-/// A task's title and description from Slack's raw text: the cleaned first line (`Slack to-do` when there is no
-/// text), and a description that starts with the link into the Slack app for a message, followed by the full text
-/// when the title does not say it all.
-fn title_and_description(
+/// A task's title and description from Slack's raw text. The short text is the cleaned first line (`Slack to-do`
+/// when there is no text).
+///
+/// For a to-do typed by hand (`message` is `None`) the title is the short text and the description the full text
+/// when the title does not say it all. For a message the title is `{header}: {short text}` and the description the
+/// link, the header and the full text, each that exists, apart by an empty line; the header is the message's date,
+/// channel and author, each that exists, joined by ` · `.
+fn words(
     raw: &str,
     message: Option<(&str, &str)>,
-    team_id: &str,
-    names: &BTreeMap<String, String>,
+    permalink: Option<&str>,
+    source: &Source,
+    wording: &Wording<'_>,
 ) -> (String, Option<String>) {
-    let (title, text) = text::title_and_description(raw, names);
-    let title = title.unwrap_or_else(|| UNTITLED.to_owned());
-    let link = message.map(|(channel, ts)| app_link(team_id, channel, ts));
-    let description = match (link, text) {
-        (Some(link), Some(text)) => Some(format!("{link}\n\n{text}")),
-        (Some(link), None) => Some(link),
-        (None, text) => text,
+    let cleaned = text::title_and_text(raw, wording.names);
+    let short = cleaned.as_ref().map_or(UNTITLED, |(title, _)| title.as_str());
+    let full = cleaned.as_ref().map(|(_, text)| text.as_str());
+    let Some((channel_id, message_ts)) = message else {
+        let description = full.filter(|text| *text != short).map(str::to_owned);
+        return (short.to_owned(), description);
     };
-    (title, description)
+    let date = message_date(message_ts, wording.tz);
+    let parts = [date.as_deref(), present(source.channel.as_deref()), present(source.author.as_deref())];
+    let header = parts.into_iter().flatten().collect::<Vec<&str>>().join(" · ");
+    let title = if header.is_empty() { short.to_owned() } else { format!("{header}: {short}") };
+    let link = if wording.app_links {
+        Some(app_link(wording.team_id, channel_id, message_ts))
+    } else {
+        permalink.map(web_link)
+    };
+    let blocks = [link.as_deref(), Some(header.as_str()).filter(|header| !header.is_empty()), full];
+    let description = blocks.into_iter().flatten().collect::<Vec<&str>>().join("\n\n");
+    (title, Some(description).filter(|description| !description.is_empty()))
+}
+
+/// A part of a message's source that says something.
+fn present(part: Option<&str>) -> Option<&str> {
+    part.map(str::trim).filter(|part| !part.is_empty())
+}
+
+/// When a message was written, as `DD.MM.YYYY HH:MM` in `tz`; `None` when its timestamp does not read.
+fn message_date(message_ts: &str, tz: &TimeZone) -> Option<String> {
+    let seconds = message_ts.split_once('.').map_or(message_ts, |(seconds, _)| seconds);
+    let at = Timestamp::from_second(seconds.parse().ok()?).ok()?;
+    let wall = tz.to_datetime(at);
+    Some(format!("{:02}.{:02}.{:04} {:02}:{:02}", wall.day(), wall.month(), wall.year(), wall.hour(), wall.minute()))
 }
 
 /// The Markdown link that opens a message in the Slack app. The https permalink opens a browser first; this one
@@ -398,6 +457,23 @@ fn title_and_description(
 fn app_link(team_id: &str, channel_id: &str, message_ts: &str) -> String {
     let (team, channel, message) = (encode(team_id), encode(channel_id), encode(message_ts));
     format!("[{OPEN_IN_SLACK}](slack://channel?team={team}&id={channel}&message={message})")
+}
+
+/// The Markdown link to a message's web address. The characters that could end the link's target or the link itself
+/// are percent-encoded.
+fn web_link(permalink: &str) -> String {
+    let mut target = String::with_capacity(permalink.len());
+    for ch in permalink.chars() {
+        match ch {
+            '(' => target.push_str("%28"),
+            ')' => target.push_str("%29"),
+            ' ' => target.push_str("%20"),
+            '<' => target.push_str("%3C"),
+            '>' => target.push_str("%3E"),
+            _ => target.push(ch),
+        }
+    }
+    format!("[{OPEN_IN_SLACK}]({target})")
 }
 
 /// `value` percent-encoded for a query: the unreserved characters of RFC 3986 pass, every other byte is `%XX`.
