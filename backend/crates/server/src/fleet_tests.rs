@@ -859,6 +859,37 @@ async fn a_reimport_given_up_unread_names_no_count() -> erris::Result<()> {
     Ok(())
 }
 
+/// A re-import whose passes only wait behind new tasks (the lookup of a new message's author is limited, so the
+/// re-import gets none) keeps its mark through three of them in a row with no message, and a pass that has the lookups
+/// rewrites its task. Mutation: a pass that never gave the re-import a lookup counted as idle (the re-import of a
+/// person with many new saved messages given up).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn passes_that_wait_behind_new_tasks_are_not_idle() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    old_message_tasks(&rig, 1);
+    {
+        let mut world = rig.world();
+        let ts = stamp(100);
+        world.todos.push(todo("N1", "pending", "Call Ann", Some(("C1", &ts))));
+        world.authors.insert(ts.clone(), json!({ "username": "Jira" }));
+        world.limited.insert(ts);
+    }
+    rig.ask_reimport("U1").await;
+    rig.commands.handle(sync_all("U1")).await;
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(rig.histories(), vec![stamp(100); 3])?;
+    be::empty!(rig.rewrites())?;
+    be::sure!(rig.fleet.person(connection.id).await.reimport.is_some(), "waiting passes gave the re-import up")?;
+    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("Переимпорт")), "told it was given up")?;
+
+    rig.world().limited.clear();
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(rig.rewrites(), vec![rewrite_of("k1", &stamp(1))])?;
+    Ok(())
+}
+
 /// Sync all pressed while a re-import's next pass waits: that pass then finds the cooldown running, and waits for its
 /// end instead of ending, so the re-import still finishes by itself. Mutation: the delayed pass ending on a running
 /// cooldown, while Sync all's own pass could not schedule one because it was scheduled already.

@@ -230,6 +230,9 @@ pub struct Reimport {
     /// Full passes in a row in which the re-import made no progress: nothing rewritten and nothing newly found right.
     /// At [`STALLED_PASSES`] the re-import is given up.
     pub idle: u32,
+    /// The last pass put the re-import off without a lookup of its own, the new tasks having spent the lookups or met
+    /// Slack's limit first: it only waited, and does not count as idle.
+    pub waited: bool,
     /// The tasks the last pass left as they were: put off, or their rewrite failed. `None` when that pass did not reach
     /// the re-import (it failed before): how many are left is then not known.
     pub left: Option<usize>,
@@ -244,15 +247,17 @@ impl Reimport {
     /// [`Reimport::handled`] for [`Reimport::count_pass`].
     pub fn start_pass(&mut self) -> usize {
         self.left = None;
+        self.waited = false;
         self.handled.len()
     }
 
     /// Counts one full pass that ran with this re-import, `handled_before` being [`Reimport::handled`]'s size before
-    /// it: a pass that handled anything new starts the count of idle passes over.
+    /// it: a pass that handled anything new starts the count of idle passes over, and one that only
+    /// [`Reimport::waited`] behind new tasks leaves it as it is.
     pub fn count_pass(&mut self, handled_before: usize) {
         if self.handled.len() > handled_before {
             self.idle = 0;
-        } else {
+        } else if !self.waited {
             self.idle = self.idle.saturating_add(1);
         }
     }
@@ -330,7 +335,8 @@ impl Sides {
             .filter(|(_, task)| !reimport.handled.contains(&task.id) && !completed.contains(task.id.as_str()))
             .collect();
         // Creations came first: what they spent of the lookups, and a limit Slack set them, holds here too.
-        let (ready, put_off) = self.reimport_sources(&candidates, &mut sources, !postponed.is_empty()).await;
+        let (ready, put_off, looked) = self.reimport_sources(&candidates, &mut sources, !postponed.is_empty()).await;
+        reimport.waited = put_off > 0 && looked == 0;
         let rewords = sync::rewords(&todos, &tasks, &self.context(&names, memory, &sources, now_ms, template));
         let handled_before = reimport.handled.len();
         let failed = self.rewrite(&rewords, &ready, reimport, &mut outcome).await;
@@ -340,7 +346,8 @@ impl Sides {
         Ok(outcome)
     }
 
-    /// The candidates of a re-import whose wording is complete, by task id in order, and how many were put off. A
+    /// The candidates of a re-import whose wording is complete, by task id in order, how many were put off, and how
+    /// many lookups the re-import made itself (none, with some put off: the creations left it none). A
     /// hand-typed to-do needs no lookup; a message already in `sources` (looked up for a creation) needs no second
     /// one. The others are looked up, into `sources`, while the pass's [`LOOKUPS_PER_PASS`] last (`sources` counts
     /// them, creations included, and the lookups that failed count too) and Slack does not limit one; from then on,
@@ -352,10 +359,11 @@ impl Sides {
         candidates: &[(&SlackTodo, &'t model::Task)],
         sources: &mut BTreeMap<String, Source>,
         mut stopped: bool,
-    ) -> (Vec<&'t str>, usize) {
+    ) -> (Vec<&'t str>, usize, usize) {
         let mut ready = Vec::new();
         let mut put_off = 0_usize;
         let mut failures = 0_usize;
+        let mut looked = 0_usize;
         for (todo, task) in candidates {
             let Some((channel_id, message_ts)) = message_of(todo) else {
                 ready.push(task.id.as_str());
@@ -370,6 +378,7 @@ impl Sides {
                 put_off += 1;
                 continue;
             }
+            looked += 1;
             let found = self.complete_source_of(channel_id, message_ts).await;
             match found {
                 Looked::Found(source) => {
@@ -396,7 +405,7 @@ impl Sides {
                 }
             }
         }
-        (ready, put_off)
+        (ready, put_off, looked)
     }
 
     /// The re-import's sends: for each task of `ready`, its rewrite from `rewords`, or nothing when it already reads
