@@ -216,7 +216,8 @@ Slack's dialog, gives the person's tasks of this service today's wording and mov
   the budget of a pass (at most 40, new tasks first). What does not fit, or what Slack limits, waits: the summary
   says how many were put off, and the service runs the next pass itself a minute later, until none is left. A task
   already rewritten, or found right, in this re-import is not looked up again. A message Slack no longer gives the
-  author or channel of (deleted, hidden) is reworded without them, as a new task would be.
+  author or channel of (deleted, hidden) is reworded without them, as a new task would be; one whose lookup failed
+  (Slack unreachable, a server error) keeps its text and waits for the next pass, counted as put off.
 - **The summary** of the passes counts the rewritten tasks («переписано — N»); a rewrite OpenTodo refused counts as
   failed and is tried again on the next pass.
 - **Kept in memory.** A restart forgets a re-import that was still running; asking again is safe: what was rewritten

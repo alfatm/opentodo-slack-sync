@@ -51,6 +51,8 @@ pub struct World {
     pub limited: BTreeSet<String>,
     /// The timestamps whose `conversations.history` Slack answers `internal_error`.
     pub failing: BTreeSet<String>,
+    /// The timestamps whose `conversations.history` Slack answers with HTTP 500.
+    pub broken: BTreeSet<String>,
     /// The conversations `conversations.info` names, by id, as Slack sends them (`{"name": "general"}`); one with
     /// `members` is a direct conversation, answered with the member who is not the asker. Any other is
     /// `channel_not_found`.
@@ -122,6 +124,9 @@ fn messages_answer(world: &World, seen: &Seen, method: &str) -> (StatusCode, Val
     let ts = seen.param("latest").unwrap_or_default();
     if method == "conversations.history" && world.limited.contains(&ts) {
         return (StatusCode::TOO_MANY_REQUESTS, json!({ "ok": false }));
+    }
+    if method == "conversations.history" && world.broken.contains(&ts) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false }));
     }
     if method == "conversations.history" && world.failing.contains(&ts) {
         return (StatusCode::OK, json!({ "ok": false, "error": "internal_error" }));
@@ -372,6 +377,7 @@ async fn built_rig(
         authors: BTreeMap::new(),
         limited: BTreeSet::new(),
         failing: BTreeSet::new(),
+        broken: BTreeSet::new(),
         channels: BTreeMap::new(),
         users: BTreeMap::new(),
         app_link_schemes: String::new(),

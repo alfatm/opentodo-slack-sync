@@ -97,17 +97,36 @@ impl Names {
         known.iter().filter_map(|(id, name)| name.clone().map(|name| (id.clone(), name))).collect()
     }
 
-    /// The name of `id`, asked of Slack the first time; `None` when Slack could not name it.
-    pub async fn one(&self, slack: &slack::Client, id: &str) -> Option<String> {
+    /// Slack's answer about `id`, asked the first time: `Some(None)` when it knows no such user, `None` when the
+    /// lookup failed (one warning).
+    async fn answer(&self, slack: &slack::Client, id: &str) -> Option<Option<String>> {
         let mut known = self.known.lock().await;
         if let Some(name) = known.get(id) {
-            return name.clone();
+            return Some(name.clone());
         }
         let asked = ask_name(slack, id, &mut false).await;
         let name = asked?;
         known.insert(id.to_owned(), name.clone());
-        name
+        Some(name)
     }
+}
+
+/// What Slack answered about one part of a message's source.
+enum Answer {
+    Found(String),
+    /// Slack will not say: the message deleted or hidden, a scope missing, no such user.
+    Unknown,
+    /// Slack limited the lookup.
+    Limited,
+    /// The lookup failed (network, a 5xx); already a warning.
+    Failed,
+}
+
+/// The source of a message as a re-import needs it: complete as far as Slack will say, or not at all.
+enum Looked {
+    Found(Source),
+    Limited,
+    Failed,
 }
 
 /// Slack's answer about `id`: the name it shows, or `Some(None)` when it knows no such user. `None` when the lookup
@@ -283,8 +302,10 @@ impl Sides {
     /// The candidates of a re-import whose wording is complete, by task id in order, and how many were put off. A
     /// hand-typed to-do needs no lookup; a message already in `sources` (looked up for a creation) needs no second
     /// one. The others are looked up, into `sources`, while the pass's [`LOOKUPS_PER_PASS`] last (`sources` counts
-    /// them, creations included) and Slack does not limit one; from then on, or from the start when `stopped` (the
-    /// creations' lookups were already cut short), each is put off.
+    /// them, creations included, and the lookups that failed count too) and Slack does not limit one; from then on,
+    /// or from the start when `stopped` (the creations' lookups were already cut short), each is put off. A message
+    /// whose lookup failed is put off alone: rewritten without the part Slack would have given, its task would read
+    /// poorer for good.
     async fn reimport_sources<'t>(
         &self,
         candidates: &[(&SlackTodo, &'t model::Task)],
@@ -293,6 +314,7 @@ impl Sides {
     ) -> (Vec<&'t str>, usize) {
         let mut ready = Vec::new();
         let mut put_off = 0_usize;
+        let mut failures = 0_usize;
         for (todo, task) in candidates {
             let Some((channel_id, message_ts)) = message_of(todo) else {
                 ready.push(task.id.as_str());
@@ -303,17 +325,26 @@ impl Sides {
                 ready.push(task.id.as_str());
                 continue;
             }
-            if stopped || sources.len() >= LOOKUPS_PER_PASS {
+            if stopped || sources.len().saturating_add(failures) >= LOOKUPS_PER_PASS {
                 put_off += 1;
                 continue;
             }
-            let found = self.source_of(channel_id, message_ts).await;
+            let found = self.complete_source_of(channel_id, message_ts).await;
             match found {
-                Some(source) => {
+                Looked::Found(source) => {
                     sources.insert(key, source);
                     ready.push(task.id.as_str());
                 }
-                None => {
+                Looked::Failed => {
+                    tracing::info!(
+                        slack_user = %self.slack_user_id,
+                        task = %task.id,
+                        "a lookup of the re-import failed; that task waits for the next pass",
+                    );
+                    failures += 1;
+                    put_off += 1;
+                }
+                Looked::Limited => {
                     tracing::info!(
                         slack_user = %self.slack_user_id,
                         task = %task.id,
@@ -440,54 +471,95 @@ impl Sides {
     /// give, or whose lookup failed (one warning), is `None`. `None` as a whole when Slack limited either lookup: the
     /// caller decides whether to wait or to go without.
     pub async fn source_of(&self, channel_id: &str, message_ts: &str) -> Option<Source> {
-        let asked = self.slack.message_author(channel_id, message_ts).await;
+        let asked = self.author_of(channel_id, message_ts).await;
         let author = match asked {
-            Ok(Lookup::Found(Author::User(id))) => self.names.one(&self.slack, &id).await,
-            Ok(Lookup::Found(Author::Named(name))) => Some(name),
-            Ok(Lookup::Unknown) => None,
-            Ok(Lookup::Limited) => return None,
-            Err(report) => {
-                let slack_user = &self.slack_user_id;
-                let channel = channel_id;
-                tracing::warn!(%slack_user, %channel, error = ?report, "a message's author could not be read");
-                None
-            }
+            Answer::Found(author) => Some(author),
+            Answer::Unknown | Answer::Failed => None,
+            Answer::Limited => return None,
         };
         let labelled = self.label(channel_id).await;
         let channel = match labelled {
-            Lookup::Found(label) => Some(label),
-            Lookup::Unknown => None,
-            Lookup::Limited => return None,
+            Answer::Found(label) => Some(label),
+            Answer::Unknown | Answer::Failed => None,
+            Answer::Limited => return None,
         };
         Some(Source { author, channel })
     }
 
+    /// [`Sides::source_of`] for a re-import, which rewrites a task that already has a text: a part Slack will not
+    /// give is left out as for a new task, but a lookup that failed or was limited gives no source at all, so the task
+    /// keeps its text until a later pass learns the whole of it.
+    async fn complete_source_of(&self, channel_id: &str, message_ts: &str) -> Looked {
+        let asked = self.author_of(channel_id, message_ts).await;
+        let author = match asked {
+            Answer::Found(author) => Some(author),
+            Answer::Unknown => None,
+            Answer::Limited => return Looked::Limited,
+            Answer::Failed => return Looked::Failed,
+        };
+        let labelled = self.label(channel_id).await;
+        let channel = match labelled {
+            Answer::Found(label) => Some(label),
+            Answer::Unknown => None,
+            Answer::Limited => return Looked::Limited,
+            Answer::Failed => return Looked::Failed,
+        };
+        Looked::Found(Source { author, channel })
+    }
+
+    /// Who wrote the message `message_ts` of `channel_id`, by the name Slack shows; a failure is one warning.
+    async fn author_of(&self, channel_id: &str, message_ts: &str) -> Answer {
+        let asked = self.slack.message_author(channel_id, message_ts).await;
+        match asked {
+            Ok(Lookup::Found(Author::User(id))) => {
+                let named = self.names.answer(&self.slack, &id).await;
+                match named {
+                    Some(Some(name)) => Answer::Found(name),
+                    Some(None) => Answer::Unknown,
+                    None => Answer::Failed,
+                }
+            }
+            Ok(Lookup::Found(Author::Named(name))) => Answer::Found(name),
+            Ok(Lookup::Unknown) => Answer::Unknown,
+            Ok(Lookup::Limited) => Answer::Limited,
+            Err(report) => {
+                let slack_user = &self.slack_user_id;
+                let channel = channel_id;
+                tracing::warn!(%slack_user, %channel, error = ?report, "a message's author could not be read");
+                Answer::Failed
+            }
+        }
+    }
+
     /// What the person calls the conversation `channel_id`: `#name`, or `@` and the other person's name for a direct
-    /// one. `Unknown` when Slack does not say, cannot name the other person, or the lookup failed (one warning).
-    async fn label(&self, channel_id: &str) -> Lookup<String> {
+    /// one. `Unknown` when Slack does not say or knows no such other person; a failure is one warning.
+    async fn label(&self, channel_id: &str) -> Answer {
         let key = (self.slack_user_id.clone(), channel_id.to_owned());
         let cached = self.labels.known.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
         if let Some(label) = cached {
-            return Lookup::Found(label);
+            return Answer::Found(label);
         }
         let asked = self.slack.channel(channel_id).await;
         let label = match asked {
             Ok(Lookup::Found(Channel::Named(name))) => group_label(&name).unwrap_or_else(|| format!("#{name}")),
             Ok(Lookup::Found(Channel::Direct(user))) => {
-                let named = self.names.one(&self.slack, &user).await;
-                let Some(name) = named else { return Lookup::Unknown };
-                format!("@{name}")
+                let named = self.names.answer(&self.slack, &user).await;
+                match named {
+                    Some(Some(name)) => format!("@{name}"),
+                    Some(None) => return Answer::Unknown,
+                    None => return Answer::Failed,
+                }
             }
-            Ok(Lookup::Unknown) => return Lookup::Unknown,
-            Ok(Lookup::Limited) => return Lookup::Limited,
+            Ok(Lookup::Unknown) => return Answer::Unknown,
+            Ok(Lookup::Limited) => return Answer::Limited,
             Err(report) => {
                 let slack_user = &self.slack_user_id;
                 tracing::warn!(%slack_user, channel = %channel_id, error = ?report, "a channel could not be named");
-                return Lookup::Unknown;
+                return Answer::Failed;
             }
         };
         self.labels.known.lock().unwrap_or_else(PoisonError::into_inner).insert(key, label.clone());
-        Lookup::Found(label)
+        Answer::Found(label)
     }
 
     async fn send(&self, plan: &Plan, remembered: &mut Vec<Remembered>) -> Outcome {

@@ -682,6 +682,32 @@ async fn a_failed_rewrite_is_tried_again_in_the_next_pass() -> erris::Result<()>
     Ok(())
 }
 
+/// A re-import whose lookup of one message's author fails (HTTP 500) rewrites the others, leaves that task's title and
+/// description as they were, counts it put off, and rewrites it in a later pass once Slack answers. Mutations: a failed
+/// lookup taken as "Slack will not say" (the task rewritten without its author and marked handled), a failure that
+/// stops the rest of the re-import like a rate limit, the task not counted as put off.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_failed_lookup_leaves_the_task_to_a_later_reimport_pass() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    old_message_tasks(&rig, 3);
+    rig.world().broken.insert(stamp(2));
+    rig.ask_reimport("U1").await;
+    be::eq!(rig.rewrites(), vec![rewrite_of("k1", &stamp(1)), rewrite_of("k3", &stamp(3))])?;
+    let kept = rig.world().tasks.iter().find(|task| task.get("id") == Some(&json!("k2"))).cloned();
+    let kept = be::some!(kept)?;
+    be::eq!(kept.get("title"), Some(&json!("Slack: Call Bob")))?;
+    be::eq!(kept.get("description"), Some(&json!("from Slack")))?;
+    let summary = dm_texts(&rig).last().cloned().unwrap_or_default();
+    be::contains!(summary, "переписано — 2. Отложено сообщений — 1")?;
+
+    rig.world().broken.clear();
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(rig.rewrites().get(2..).map(<[(String, Value)]>::to_vec), Some(vec![rewrite_of("k2", &stamp(2))]))?;
+    Ok(())
+}
+
 /// A saved message of `user` in the workspace `T1`: a quiet full pass.
 fn star_added(user: &str) -> Incoming {
     Incoming::StarAdded {
