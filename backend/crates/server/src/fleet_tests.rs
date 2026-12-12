@@ -807,3 +807,68 @@ async fn sync_all_during_the_wait_does_not_break_the_reimport() -> erris::Result
     be::eq!(rig.rewrites().last().cloned(), Some(rewrite_of("k1", &stamp(1))))?;
     Ok(())
 }
+
+/// A hand-typed to-do with an old-worded task whose rewrite OpenTodo refuses: a re-import that never moves forward.
+fn stuck_reimport(rig: &Rig) {
+    let mut world = rig.world();
+    world.todos.push(todo("T1", "pending", "Call Bob", None));
+    world.tasks.push(old_task("k1", "Call Bob", "T1"));
+    world.task_refusal = Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// Whether the person of connection `id` is free now and `check` holds of them.
+fn person_is(rig: &Rig, id: i64, check: impl Fn(&crate::fleet::Person) -> bool) -> bool {
+    rig.fleet.person_now(id).is_some_and(|person| check(&person))
+}
+
+/// A re-import's delayed passes that cannot read the connection (the store fails) each count as a pass without
+/// progress and schedule the next one a continuation later, so after the pass that asked, two of them give the
+/// re-import up with the message. Mutations: returning on a failed read with the mark set and nothing scheduled (the
+/// mark left to resume days later), the failed read not counted, the next one scheduled after `Duration::ZERO`
+/// (given up at once instead of a continuation apart).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_delayed_pass_that_cannot_read_the_connection_counts_as_idle() -> erris::Result<()> {
+    let second = Duration::from_secs(1);
+    let rig = crate::test_rig::continued_rig(Duration::ZERO, second).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    stuck_reimport(&rig);
+    rig.ask_reimport("U1").await;
+    let asked = std::time::Instant::now();
+    sqlx::query("ALTER TABLE connection RENAME TO connection_away").execute(&rig.pool).await?;
+    let counted = crate::test_rig::until(|| {
+        person_is(&rig, connection.id, |person| {
+            person.delayed && person.reimport.as_ref().is_some_and(|reimport| reimport.idle == 2)
+        })
+    })
+    .await;
+    be::sure!(counted, "a delayed pass that could not read the connection was not counted or scheduled no next")?;
+    let given_up = crate::test_rig::until(|| person_is(&rig, connection.id, |person| person.reimport.is_none())).await;
+    be::sure!(given_up, "the re-import outlived three passes without progress")?;
+    be::sure!(asked.elapsed() >= Duration::from_millis(1500), "the next pass did not wait a continuation")?;
+    be::len!(rig.rewrites(), 1)?;
+    let stopped = dm_texts(&rig).into_iter().filter(|text| text.contains("Переимпорт задач остановлен")).count();
+    be::eq!(stopped, 1)?;
+    Ok(())
+}
+
+/// A re-import whose connection is replaced before its delayed pass ends there: the pass does not run and the mark of
+/// the old connection is cleared. Mutation: returning with the mark kept, to resume if that person entry ever passes.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_replaced_connection_ends_its_reimport() -> erris::Result<()> {
+    let rig = crate::test_rig::continued_rig(Duration::ZERO, Duration::from_millis(300)).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    stuck_reimport(&rig);
+    rig.ask_reimport("U1").await;
+    let replaced = rig.connect("U1", "O2").await?;
+    be::sure!(replaced.id != connection.id, "the reconnect kept the row")?;
+    let ended = crate::test_rig::until(|| {
+        person_is(&rig, connection.id, |person| !person.delayed && person.reimport.is_none())
+    })
+    .await;
+    be::sure!(ended, "the re-import of a replaced connection was kept")?;
+    be::len!(rig.rewrites(), 1)?;
+    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("Переимпорт")), "told about a reconnect")?;
+    Ok(())
+}

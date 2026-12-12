@@ -535,7 +535,8 @@ impl Commands {
     /// The one pass scheduled for the end of a person's cooldown. When another pass started meanwhile, that one
     /// already read the saved messages, and this one is not run, unless the person's re-import is still under way:
     /// then it waits for the end of the new cooldown, since the pass that started meanwhile could not schedule its
-    /// own follow-up while this one was. On stop it is dropped.
+    /// own follow-up while this one was. On stop it is dropped. A connection replaced or disabled meanwhile ends the
+    /// re-import; one that cannot be read counts as a pass of it without progress ([`Commands::unread_connection`]).
     async fn delayed_pass(self, connection_id: i64, user: String, wait: Duration, retry: Retry) {
         let mut stop = self.inner.stop.subscribe();
         let stopped = *stop.borrow_and_update();
@@ -560,10 +561,18 @@ impl Commands {
             return;
         }
         let asked = self.asker(&user, None).await;
-        // A connection replaced or disabled meanwhile is not passed: the new one starts on its own.
         let connection = match asked {
             Asker::Connected(connection) if connection.id == connection_id => connection,
-            _ => return,
+            Asker::Unknown => {
+                self.unread_connection(connection_id, &user, &mut person).await;
+                return;
+            }
+            // A connection replaced or disabled meanwhile is not passed, and its re-import ends: the new one starts on
+            // its own.
+            Asker::Connected(_) | Asker::Stranger => {
+                person.reimport = None;
+                return;
+            }
         };
         let end = self.pass(&connection, &mut person, None).await;
         tracing::debug!(slack_user = %connection.slack_user_id, ?end, "the saved messages were synced");
@@ -601,10 +610,7 @@ impl Commands {
         if fleet.dry_run() {
             return end;
         }
-        let stalled = person.reimport.take_if(|reimport| reimport.stalled());
-        if let Some(stalled) = stalled {
-            self.reimport_stopped(connection, stalled.left).await;
-        }
+        self.give_up_stalled(&connection.slack_user_id, person).await;
         // What a pass put off it picks up itself: nobody should have to press Sync all until the count is zero. A
         // re-import still marked is carried on whatever became of this pass, so the mark never outlives the request
         // and rewrites the tasks days later on some unrelated pass.
@@ -616,12 +622,33 @@ impl Commands {
         end
     }
 
+    /// A delayed pass that could not read the connection of the person, Slack user `user`: a re-import still marked
+    /// counts it as a pass without progress and, unless that gives it up, waits [`Fleet::continue_after`] for the next
+    /// (never the end of the cooldown alone, which once over would run this again at once), so the mark ends rather
+    /// than resuming on some pass days later.
+    async fn unread_connection(&self, connection_id: i64, user: &str, person: &mut Person) {
+        let Some(reimport) = person.reimport.as_mut() else { return };
+        let handled = reimport.handled.len();
+        reimport.count_pass(handled);
+        self.give_up_stalled(user, person).await;
+        if person.reimport.is_some() {
+            let at_least = self.inner.fleet.continue_after();
+            self.schedule(connection_id, user, person, Retry::Once, at_least);
+        }
+    }
+
+    /// Gives up the re-import of the person, Slack user `slack_user`, once it is [`Reimport::stalled`], and tells them.
+    async fn give_up_stalled(&self, slack_user: &str, person: &mut Person) {
+        let stalled = person.reimport.take_if(|reimport| reimport.stalled());
+        if let Some(stalled) = stalled {
+            self.reimport_stopped(slack_user, stalled.left).await;
+        }
+    }
+
     /// Tells the person their re-import was given up after passes without progress, `left` tasks left as they were.
-    async fn reimport_stopped(&self, connection: &Connection, left: usize) {
-        let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+    async fn reimport_stopped(&self, slack_user: &str, left: usize) {
         tracing::warn!(
             %slack_user,
-            %opentodo_user,
             left,
             passes = crate::pass::STALLED_PASSES,
             "a re-import made no progress in passes in a row; given up",
