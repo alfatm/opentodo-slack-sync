@@ -26,12 +26,14 @@
 //! |---|---|
 //! | `GET /healthz` | 200 while the process runs |
 //! | `GET /readyz` | 200 while a pass or a round finished within three periods and four minutes, else 503 |
+//! | `GET /metrics` | the service's series in the Prometheus text format ([`crate::metrics`]) |
 //! | `GET {BASE}/connect` | the page, with its script and its style inside it |
 //! | `GET {BASE}/status` | `{"slack": true, "slack_user": name}` for a live Slack half, else `{"slack": false}` |
 //! | `GET {BASE}/slack/start` | a redirect to Slack's authorization, with a fresh state in a cookie |
 //! | `GET {BASE}/slack/callback` | keeps the Slack half, then a redirect back to the page |
 //! | `POST {BASE}/finish` | `{"token": …}`: joins the OpenTodo token to the Slack half into a connection |
 
+use crate::metrics::{Metrics, Repair};
 use aws_lc_rs::{constant_time, digest, rand};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -166,12 +168,14 @@ struct Inner {
     hooks_url: Option<String>,
     /// `OPENTODO_ALLOW_AGENT_CHANGES`: a finished connection lets AI assistants change the person's tasks.
     allow_agent_changes: bool,
+    /// Counts what keeping the webhook of a finished connection did.
+    metrics: Arc<Metrics>,
 }
 
 impl Web {
     /// `connected` hears the Slack user id of every connection finished, for its first full pass; with `hooks_url`
-    /// a finished connection gets its OpenTodo webhook; with `allow_agent_changes` it turns on the person's switch
-    /// that lets AI assistants change their tasks.
+    /// a finished connection gets its OpenTodo webhook, counted in `metrics`; with `allow_agent_changes` it turns on
+    /// the person's switch that lets AI assistants change their tasks.
     #[expect(clippy::too_many_arguments, reason = "each is one setting of the connect flow, read once at start")]
     pub fn new(
         store: Store,
@@ -182,9 +186,19 @@ impl Web {
         connected: mpsc::UnboundedSender<String>,
         hooks_url: Option<String>,
         allow_agent_changes: bool,
+        metrics: Arc<Metrics>,
     ) -> Self {
-        let inner =
-            Inner { store, app, public, opentodo_url, slack_api_url, connected, hooks_url, allow_agent_changes };
+        let inner = Inner {
+            store,
+            app,
+            public,
+            opentodo_url,
+            slack_api_url,
+            connected,
+            hooks_url,
+            allow_agent_changes,
+            metrics,
+        };
         Self { inner: Arc::new(inner) }
     }
 
@@ -195,11 +209,12 @@ impl Web {
 }
 
 /// What `/readyz` reads: Unix seconds of the last finished sync pass or round (`0` before the first), and how old it
-/// may be.
+/// may be; and the series `/metrics` serves.
 #[derive(Clone)]
 pub struct Health {
     pub last_round: Arc<AtomicI64>,
     pub stale_after: i64,
+    pub metrics: Arc<Metrics>,
 }
 
 /// Every route of the service, each answer hardened.
@@ -221,8 +236,13 @@ fn flow(web: Web) -> Router {
         .with_state(web)
 }
 
-fn health_routes(health: Health) -> Router {
-    Router::new().route("/healthz", get(|| async { StatusCode::OK })).route("/readyz", get(ready)).with_state(health)
+/// `/healthz`, `/readyz` and `/metrics`: outside [`BASE`], so the ingress in front of OpenTodo exposes none of them.
+pub fn health_routes(health: Health) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { StatusCode::OK }))
+        .route("/readyz", get(ready))
+        .route("/metrics", get(metrics))
+        .with_state(health)
 }
 
 /// Every answer, errors and 404s included, is never cached, never sniffed and sends no referrer: the flow's answers
@@ -243,6 +263,18 @@ async fn secure_headers(mut response: Response) -> Response {
 async fn ready(State(health): State<Health>) -> StatusCode {
     let age = Timestamp::now().as_second().saturating_sub(health.last_round.load(Ordering::Relaxed));
     if age <= health.stale_after { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
+}
+
+/// Every series in the Prometheus text format; 500 when they cannot be encoded.
+async fn metrics(State(health): State<Health>) -> Response {
+    let encoded = health.metrics.encode();
+    match encoded {
+        Ok(text) => ([(CONTENT_TYPE, crate::metrics::CONTENT_TYPE)], text).into_response(),
+        Err(report) => {
+            tracing::warn!(error = ?report, "the metrics could not be encoded");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 async fn page() -> Response {
@@ -443,7 +475,8 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
                 "connected",
             );
             allow_app_links(&web.inner.store, &opentodo, &connection).await;
-            keep_hook(&web.inner.store, &opentodo, &connection, old_hook, web.inner.hooks_url.as_deref()).await;
+            let hooks_url = web.inner.hooks_url.as_deref();
+            keep_hook(&web.inner.store, &opentodo, &connection, old_hook, hooks_url, &web.inner.metrics).await;
             let asked = web.inner.connected.send(connection.slack_user_id.clone());
             if asked.is_err() {
                 tracing::warn!(slack_user = %connection.slack_user_id, "no first pass: the passes are not listening");
@@ -501,23 +534,28 @@ async fn allow_app_links(store: &Store, opentodo: &opentodo::Client, connection:
 }
 
 /// Deletes the webhook of the connection this one replaced, if any, and gives the new one its webhook as `hooks_url`
-/// asks. Nothing here fails the connection: the watch carries the changes, and its next round tries the webhook
-/// again.
+/// asks, counting both in `metrics`. Nothing here fails the connection: the watch carries the changes, and its next
+/// round tries the webhook again.
 async fn keep_hook(
     store: &Store,
     opentodo: &opentodo::Client,
     connection: &Connection,
     old_hook: Option<Hook>,
     hooks_url: Option<&str>,
+    metrics: &Metrics,
 ) {
     let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
     if let Some(old) = old_hook {
         let deleted = opentodo.delete_webhook(&old.id).await;
-        if let Err(report) = deleted {
-            tracing::warn!(%slack_user, %opentodo_user, webhook = %old.id, error = ?report, "the old webhook stays");
+        match deleted {
+            Ok(_) => metrics.webhook_repaired(Repair::Removed),
+            Err(report) => {
+                metrics.webhook_repaired(Repair::Failed);
+                tracing::warn!(%slack_user, %opentodo_user, webhook = %old.id, error = ?report, "the old webhook stays");
+            }
         }
     }
-    let kept = crate::hooks::ensure(store, opentodo, connection, hooks_url).await;
+    let kept = crate::hooks::ensure(store, opentodo, connection, hooks_url, metrics).await;
     if let Err(report) = kept {
         tracing::warn!(%slack_user, %opentodo_user, hooks_url, error = ?report, "the webhook could not be made");
     }

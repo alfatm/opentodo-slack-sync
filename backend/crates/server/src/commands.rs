@@ -36,6 +36,7 @@
 
 use crate::fleet::{Fleet, PassEnd, Person};
 use crate::home;
+use crate::metrics::Failure;
 use crate::pass::{Outcome, Reimport, template_of, worded_by};
 use crate::web::BASE;
 use erris::prelude::*;
@@ -720,7 +721,12 @@ impl Commands {
             tracing::info!(%slack_user, %opentodo_user, %channel, message = %ts, "dry run: would create a task");
             return Ok((Ensured::WouldCreate, permalink));
         }
-        let created = sides.opentodo.create_task(&new).await.wrap_report("creating the task for a message")?;
+        let made = sides.opentodo.create_task(&new).await;
+        if made.is_err() {
+            fleet.metrics().failed(Failure::TaskCreate);
+        }
+        let created = made.wrap_report("creating the task for a message")?;
+        fleet.metrics().task_created();
         let task = &created.id;
         tracing::info!(%slack_user, %opentodo_user, %task, %channel, message = %ts, "task created for a message");
         Ok((Ensured::Created(created), permalink))

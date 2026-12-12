@@ -1,5 +1,5 @@
 //! `opentodo-slack-sync`: configuration, the Socket Mode loop of what people ask, the OpenTodo watch, the invitation
-//! loop, the HTTP server of health and the connect flow, with `HOOKS_URL` the listener of OpenTodo's webhook
+//! loop, the HTTP server of health, metrics and the connect flow, with `HOOKS_URL` the listener of OpenTodo's webhook
 //! deliveries and their worker, and with `OPENTODO_ALLOW_AGENT_CHANGES` a start-up task that lets AI assistants
 //! change the tasks of people connected before.
 
@@ -10,6 +10,7 @@ mod fleet;
 mod home;
 mod hooks;
 mod invite;
+mod metrics;
 mod pass;
 mod socket;
 mod web;
@@ -29,6 +30,8 @@ mod hooks_tests;
 #[cfg(test)]
 mod invite_tests;
 #[cfg(test)]
+mod metrics_tests;
+#[cfg(test)]
 mod test_rig;
 #[cfg(test)]
 mod test_support;
@@ -41,6 +44,7 @@ use config::Env;
 use erris::prelude::*;
 use fleet::{Clock, Fleet};
 use invite::Inviter;
+use metrics::Metrics;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::Duration;
@@ -103,7 +107,8 @@ async fn run(env: &Env) -> erris::Result<()> {
     // read as a stall.
     let stale_after = i64::try_from(poll_seconds.saturating_mul(3).saturating_add(240)).unwrap_or(i64::MAX);
     let last_round = Arc::new(AtomicI64::new(0));
-    let health = web::Health { last_round: Arc::clone(&last_round), stale_after };
+    let metrics = Arc::new(Metrics::new());
+    let health = web::Health { last_round: Arc::clone(&last_round), stale_after, metrics: Arc::clone(&metrics) };
     let (connected, first_passes) = mpsc::unbounded_channel();
     let routes = web::router(
         web::Web::new(
@@ -115,6 +120,7 @@ async fn run(env: &Env) -> erris::Result<()> {
             connected,
             hooks_url.map(str::to_owned),
             env.opentodo.allow_agent_changes,
+            Arc::clone(&metrics),
         ),
         health,
     );
@@ -132,7 +138,7 @@ async fn run(env: &Env) -> erris::Result<()> {
     let (queue, deliveries) = mpsc::channel(hooks::QUEUE_CAPACITY);
     let hooks_server = match &hooks_path {
         Some(path) => {
-            let receiver = hooks::Receiver::new(store.clone(), queue, stopped.clone());
+            let receiver = hooks::Receiver::new(store.clone(), queue, stopped.clone(), Arc::clone(&metrics));
             let listen = &env.hooks.listen;
             let listener = TcpListener::bind(listen).await.wrap_report(format_args!("binding {listen}"))?;
             let routes = hooks::router(path, receiver);
@@ -149,6 +155,7 @@ async fn run(env: &Env) -> erris::Result<()> {
             dry_run: env.dry_run,
             cooldown: Duration::from_secs(env.sync_cooldown_seconds),
             hooks_url: hooks_url.map(str::to_owned),
+            metrics: Arc::clone(&metrics),
         },
         last_round,
         Clock::default(),
@@ -168,6 +175,7 @@ async fn run(env: &Env) -> erris::Result<()> {
         env.slack.api_url.clone(),
         env.slack.app_token.clone(),
         stopped.clone(),
+        metrics,
     ));
     let invite_seconds = env.invite_seconds.max(60);
     let inviting = match invitations {

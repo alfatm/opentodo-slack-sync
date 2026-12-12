@@ -1,6 +1,7 @@
 //! Tests of the HTTP side. The cookie, origin and state helpers and the static routes are pure; the flow tests need
 //! PostgreSQL (`just test-db`) and run against stand-ins for Slack and OpenTodo on loopback ports.
 
+use crate::metrics::Metrics;
 use crate::test_rig::until;
 use crate::test_support::{Log, Seen, browser, count, fresh_store, header_values, requests, serve, stand_in};
 use crate::web::{
@@ -13,6 +14,7 @@ use crate::web::{
     clear_cookie,
     cookie,
     harden,
+    health_routes,
     origin_allowed,
     pages,
     router,
@@ -169,6 +171,26 @@ async fn the_page_is_hardened() -> erris::Result<()> {
         !PAGE.csp.contains("unsafe-inline") && !PAGE.csp.contains("'self'; style"),
         "the policy lets other code in"
     )?;
+    Ok(())
+}
+
+/// `GET /metrics` answers 200 with the Prometheus text content type, hardened, and holds the build's version at 1;
+/// it is not under the ingress's prefix. Mutations: the route left out, another content type, the version label not
+/// this build's, the route moved under `BASE`.
+#[tokio::test]
+async fn metrics_are_served_beside_health() -> erris::Result<()> {
+    let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240, metrics: Arc::default() };
+    let base = serve(harden(health_routes(health))).await?;
+    let client = browser()?;
+    let answer = client.get(format!("{base}/metrics")).send().await?;
+    be::eq!(answer.status(), reqwest::StatusCode::OK)?;
+    be::eq!(header_values(answer.headers(), "content-type"), vec!["text/plain; version=0.0.4; charset=utf-8"])?;
+    assert_hardened(answer.headers())?;
+    let text = answer.text().await?;
+    let version = env!("CARGO_PKG_VERSION");
+    be::sure!(text.lines().any(|line| line == format!("todosync_build_info{{version=\"{version}\"}} 1")), "{text}")?;
+    let under_base = client.get(format!("{base}{BASE}/metrics")).send().await?;
+    be::eq!(under_base.status(), reqwest::StatusCode::NOT_FOUND)?;
     Ok(())
 }
 
@@ -329,8 +351,19 @@ async fn rig_at(public: &str) -> erris::Result<Rig> {
     let app = slack::App::new(&slack_api, AUTHORIZE, "CID", "client-secret", None)?;
     let (connected, _) = mpsc::unbounded_channel();
     let public = Public::parse(public)?;
-    let web = Web::new(store.clone(), Arc::new(app), public, opentodo_base, slack_api, connected, None, false);
-    let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240 };
+    let metrics = Arc::new(Metrics::new());
+    let web = Web::new(
+        store.clone(),
+        Arc::new(app),
+        public,
+        opentodo_base,
+        slack_api,
+        connected,
+        None,
+        false,
+        Arc::clone(&metrics),
+    );
+    let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240, metrics };
     let base = serve(router(web, health)).await?;
     Ok(Rig { base, store, pool, slack, opentodo, client: browser()? })
 }
@@ -731,8 +764,10 @@ async fn finish_with(
         connected,
         hooks_url.map(str::to_owned),
         agent_changes,
+        Arc::clone(&rig.metrics),
     );
-    let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240 };
+    let health =
+        Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240, metrics: Arc::clone(&rig.metrics) };
     let base = serve(router(web, health)).await?;
     let pending = PendingSlack {
         slack_user_id: "U7".to_owned(),

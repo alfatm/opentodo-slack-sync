@@ -1,6 +1,7 @@
 //! What the server's tests share: a loopback stand-in for Slack or OpenTodo that records each request and answers as
 //! the test scripts it, a store on a schema of its own (`just test-db`), and the service's routes on a loopback port.
 
+use crate::metrics::Metrics;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -142,6 +143,14 @@ pub async fn fresh_store() -> erris::Result<(Store, PgPool)> {
     store.migrate().await?;
     let pool = PgPoolOptions::new().max_connections(2).connect(&scoped).await?;
     Ok((store, pool))
+}
+
+/// The value of the one series `series` (its name and labels as encoded, `todosync_passes_total{end="done"}`) in
+/// `metrics`, as text; `None` when it is not there.
+pub fn sample(metrics: &Metrics, series: &str) -> erris::Result<Option<String>> {
+    let text = metrics.encode()?;
+    let prefix = format!("{series} ");
+    Ok(text.lines().find_map(|line| line.strip_prefix(prefix.as_str())).map(str::to_owned))
 }
 
 pub async fn count(pool: &PgPool, sql: &'static str) -> erris::Result<i64> {

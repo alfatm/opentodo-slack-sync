@@ -5,6 +5,7 @@
 use crate::commands::Commands;
 use crate::config::Zone;
 use crate::fleet::{Clock, Fleet, Settings};
+use crate::metrics::Metrics;
 use crate::test_support::{Log, Seen, fresh_store, paced_stand_in, requests};
 use axum::http::{Method, StatusCode};
 use erris::prelude::*;
@@ -316,6 +317,8 @@ pub struct Rig {
     pub commands: Commands,
     pub clock: Clock,
     pub progress: Arc<AtomicI64>,
+    /// What the fleet, the commands and a receiver or worker made on this rig count.
+    pub metrics: Arc<Metrics>,
     pub slack: Log,
     pub opentodo: Log,
     pub world: Shared,
@@ -379,6 +382,7 @@ async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>
     let app = Arc::new(slack::App::new(&api, &format!("{slack_base}/authorize"), "cid", "secret", Some("xoxb-bot"))?);
     let progress = Arc::new(AtomicI64::new(0));
     let clock = Clock::default();
+    let metrics = Arc::new(Metrics::new());
     let fleet = Arc::new(Fleet::new(
         Settings {
             slack_api_url: api,
@@ -387,6 +391,7 @@ async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>
             dry_run,
             cooldown,
             hooks_url,
+            metrics: Arc::clone(&metrics),
         },
         Arc::clone(&progress),
         clock.clone(),
@@ -399,6 +404,7 @@ async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>
         commands,
         clock,
         progress,
+        metrics,
         slack,
         opentodo,
         world,

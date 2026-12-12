@@ -271,10 +271,46 @@ connect again from the connect page.
 | `/api/slack-sync/slack/callback` | the redirect URL of the Slack app |
 | `/healthz` | 200 while the process runs |
 | `/readyz` | 503 before the first look at OpenTodo and once none has finished for three periods and four minutes |
+| `/metrics` | the series of [Metrics](#metrics), for Prometheus |
 
 The reverse proxy in front of OpenTodo sends `/api/slack-sync/` to this service and everything else to OpenTodo.
 
 On `HOOKS_LISTEN`, only `POST` on the path of `HOOKS_URL` is served: every other path is 404, another method 405.
+
+## Metrics
+
+Without them the operator learns the service is broken only when someone's command goes unanswered. `GET /metrics`
+on `LISTEN` answers in the Prometheus text format (0.0.4). It is outside `/api/slack-sync/`, so the reverse proxy in
+front of OpenTodo does not expose it; scrape the pod directly. A label holds only a value of the closed set named
+below, never a person, a task, a channel or any text, and every value of a closed set is there from the start at 0.
+
+| Series | Labels | Meaning |
+|---|---|---|
+| `todosync_build_info` | `version` | always 1; the running version |
+| `todosync_socket_connected` | | 1 while the Socket Mode connection to Slack is open, else 0 |
+| `todosync_connections` | | active connections, as of the last watch round |
+| `todosync_watch_last_round_timestamp_seconds` | | Unix time of the last finished watch round |
+| `todosync_passes_total` | `end`: `done`, `rate_limited`, `dead_token`, `failed` | full passes by how they ended |
+| `todosync_tasks_created_total` | | OpenTodo tasks made, by passes and message shortcuts |
+| `todosync_tasks_updated_total` | | OpenTodo tasks changed from Slack's side by a pass |
+| `todosync_tasks_reworded_total` | | tasks rewritten by a re-import |
+| `todosync_todos_updated_total` | | Slack to-dos changed by passes, the watch and webhook deliveries |
+| `todosync_postponed_total` | | to-dos put off by the lookup budget or Slack's limit |
+| `todosync_failures_total` | `what`: `task_create`, `task_update`, `todo_update`, `rewrite` | single sends that failed |
+| `todosync_hook_deliveries_total` | `result`: `queued`, `duplicate`, `ignored` (no task: `ping`), `unauthorized`, `bad_request`, `busy` (503) | what the webhook receiver answered |
+| `todosync_hook_work_total` | `result`: `pushed` (Slack was told something), `nothing` (no pair, or nothing to tell), `dropped` (connection gone), `failed` | what the worker did with a queued delivery |
+| `todosync_webhook_repairs_total` | `action`: `created`, `enabled`, `replaced`, `removed`, `failed` | what keeping a person's webhook did, at connecting and in the watch |
+| `todosync_connections_disabled_total` | `reason`: `Slack token no longer works`, `OpenTodo token no longer works` | connections disabled after three dead-token verdicts in a row |
+
+A dry run (`DRY_RUN`) counts no task or to-do as created, updated or reworded: nothing is sent.
+
+Alerts worth having, with `OPENTODO_POLL_SECONDS` as 900 (put your own period in the last one):
+
+| Alert | Expression | Meaning |
+|---|---|---|
+| not scraped | `up{job="opentodo-slack-sync"} == 0` or `absent(todosync_build_info)` | the process is down or unreachable |
+| Slack unreachable | `todosync_socket_connected == 0` for 5 minutes | people's commands reach nobody |
+| watch stalled | `time() - todosync_watch_last_round_timestamp_seconds > 3 * 900` | changes made in OpenTodo no longer reach Slack |
 
 ## OpenTodo's webhooks
 

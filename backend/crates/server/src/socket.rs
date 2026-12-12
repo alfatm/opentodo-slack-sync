@@ -6,9 +6,11 @@
 //! a connection opens.
 
 use crate::commands::Commands;
+use crate::metrics::Metrics;
 use erris::prelude::*;
 use slack::Incoming;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -27,8 +29,15 @@ enum Ended {
     Failed,
 }
 
-/// Connects, hands every incoming item to `commands`, and reconnects, until `stop` turns.
-pub async fn run(commands: Commands, api_url: String, app_token: String, mut stop: watch::Receiver<bool>) {
+/// Connects, hands every incoming item to `commands`, and reconnects, until `stop` turns. Whether a connection is
+/// open goes to `metrics`.
+pub async fn run(
+    commands: Commands,
+    api_url: String,
+    app_token: String,
+    mut stop: watch::Receiver<bool>,
+    metrics: Arc<Metrics>,
+) {
     let mut pause = FIRST_PAUSE;
     let mut running = true;
     while running {
@@ -40,8 +49,11 @@ pub async fn run(commands: Commands, api_url: String, app_token: String, mut sto
             None => Ended::Stopped,
             Some(Ok(socket)) => {
                 tracing::info!("Socket Mode connected");
+                metrics.socket_connected(true);
                 pause = FIRST_PAUSE;
-                serve(socket, &commands, &mut stop).await
+                let ended = serve(socket, &commands, &mut stop).await;
+                metrics.socket_connected(false);
+                ended
             }
             Some(Err(report)) => {
                 tracing::warn!(error = ?report, "Socket Mode could not connect");

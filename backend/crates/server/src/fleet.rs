@@ -23,6 +23,7 @@
 //!   included, so a long round does not read as a stalled loop.
 
 use crate::config::Zone;
+use crate::metrics::{Failure, Metrics, Worked};
 use crate::pass::{Labels, Names, Outcome, Reimport, Remembered, Sides, TEMPLATE, template_of};
 use erris::prelude::*;
 use jiff::Timestamp;
@@ -57,6 +58,15 @@ pub struct Settings {
     pub cooldown: Duration,
     /// `HOOKS_URL`: each watch round keeps every person's OpenTodo webhook pointed here; `None` removes them.
     pub hooks_url: Option<String>,
+    /// What the passes, the watch and the deliveries count.
+    pub metrics: Arc<Metrics>,
+}
+
+/// What a push to Slack came to: whether Slack took a change, and whether anything failed on the way.
+#[derive(Default)]
+struct Pushed {
+    told: bool,
+    failed: bool,
 }
 
 /// Which tasks a push reads from OpenTodo.
@@ -180,6 +190,10 @@ impl Fleet {
         &self.names
     }
 
+    pub fn metrics(&self) -> &Metrics {
+        &self.settings.metrics
+    }
+
     /// Waits until nothing else works for connection `id`, and holds it for the caller until the guard drops.
     pub async fn person(&self, id: i64) -> OwnedMutexGuard<Person> {
         self.entry(id).lock_owned().await
@@ -242,6 +256,7 @@ impl Fleet {
             dry_run: settings.dry_run,
             names: Arc::clone(&self.names),
             labels: Arc::clone(&self.labels),
+            metrics: Arc::clone(&settings.metrics),
         };
         Ok(Held {
             slack_token: connection.slack_token.clone(),
@@ -268,6 +283,7 @@ impl Fleet {
         person.refused.clear();
         let mut reimport = person.reimport.take();
         let (verdict, end) = self.pass_one(store, connection, person, reimport.as_mut()).await;
+        self.settings.metrics.pass_ended(end);
         person.reimport = reimport.filter(|reimport| !reimport.done);
         self.settle(store, connection, person, verdict).await;
         if let PassEnd::Done(outcome) = end {
@@ -379,6 +395,7 @@ impl Fleet {
             self.stamp();
         }
         self.stamp();
+        self.settings.metrics.watch_round_ended(connections.len(), Timestamp::now());
     }
 
     /// Drops the state of connections no longer active that nobody holds: a disabled or replaced connection.
@@ -413,7 +430,8 @@ impl Fleet {
                 return true;
             }
         };
-        let kept = crate::hooks::ensure(store, &sides.opentodo, connection, hooks_url).await;
+        let metrics = &self.settings.metrics;
+        let kept = crate::hooks::ensure(store, &sides.opentodo, connection, hooks_url, metrics).await;
         let Err(report) = kept else { return true };
         if opentodo::dead_token(&report) {
             self.settle(store, connection, person, Verdict::Dead { reason: OPENTODO_DEAD, report }).await;
@@ -453,10 +471,24 @@ impl Fleet {
     /// Sends Slack what the one task of `pair` asks for, read from OpenTodo as it is now, as the watch would for it,
     /// and settles the verdict as the watch does. The person must be held by the caller. A task OpenTodo no longer
     /// has is left alone, as the watch leaves a paired task missing from the list; an update Slack refused before
-    /// for another to-do stays refused.
-    pub async fn push_task(&self, store: &Store, connection: &Connection, person: &mut Person, pair: &StoredPair) {
+    /// for another to-do stays refused. Gives back what it came to: [`Worked::Pushed`] once Slack took a change,
+    /// else [`Worked::Failed`] when anything failed on the way, else [`Worked::Nothing`].
+    pub async fn push_task(
+        &self,
+        store: &Store,
+        connection: &Connection,
+        person: &mut Person,
+        pair: &StoredPair,
+    ) -> Worked {
         let pairs = std::slice::from_ref(pair);
-        self.push_settled(store, connection, person, pairs, Read::One(&pair.task_id)).await;
+        let pushed = self.push_settled(store, connection, person, pairs, Read::One(&pair.task_id)).await;
+        if pushed.told {
+            Worked::Pushed
+        } else if pushed.failed {
+            Worked::Failed
+        } else {
+            Worked::Nothing
+        }
     }
 
     async fn push_settled(
@@ -466,20 +498,25 @@ impl Fleet {
         person: &mut Person,
         pairs: &[StoredPair],
         read: Read<'_>,
-    ) {
+    ) -> Pushed {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let mut refused = std::mem::take(&mut person.refused);
-        let timed =
-            tokio::time::timeout(PASS_TIMEOUT, self.push(store, connection, person, pairs, read, &mut refused)).await;
+        let mut pushed = Pushed::default();
+        let pushing = self.push(store, connection, person, pairs, read, &mut refused, &mut pushed);
+        let timed = tokio::time::timeout(PASS_TIMEOUT, pushing).await;
         person.refused = refused;
         let verdict = timed.unwrap_or_else(|_| {
             tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "watch given up, too slow");
+            pushed.failed = true;
             Verdict::Other
         });
         self.settle(store, connection, person, verdict).await;
+        pushed
     }
 
-    /// Reads the tasks `read` names, then sends Slack what they ask for the pairs ([`Fleet::send`]).
+    /// Reads the tasks `read` names, then sends Slack what they ask for the pairs ([`Fleet::send`]); a failure to
+    /// read them is marked in `pushed`.
+    #[expect(clippy::too_many_arguments, reason = "the push's inputs and the two records it fills")]
     async fn push(
         &self,
         store: &Store,
@@ -488,6 +525,7 @@ impl Fleet {
         pairs: &[StoredPair],
         read: Read<'_>,
         refused: &mut BTreeMap<String, TodoUpdate>,
+        pushed: &mut Pushed,
     ) -> Verdict {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let built = self.sides(person, connection);
@@ -495,6 +533,7 @@ impl Fleet {
             Ok(sides) => sides,
             Err(report) => {
                 tracing::warn!(%slack_user, %opentodo_user, error = ?report, "the clients could not start");
+                pushed.failed = true;
                 return Verdict::Other;
             }
         };
@@ -505,6 +544,7 @@ impl Fleet {
         let tasks = match fetched {
             Ok(tasks) => tasks,
             Err(report) => {
+                pushed.failed = true;
                 if opentodo::dead_token(&report) {
                     return Verdict::Dead { reason: OPENTODO_DEAD, report };
                 }
@@ -512,14 +552,15 @@ impl Fleet {
                 return Verdict::Other;
             }
         };
-        self.send(store, connection, sides, &tasks, pairs, refused).await
+        self.send(store, connection, sides, &tasks, pairs, refused, pushed).await
     }
 
     /// Sends Slack what `tasks` ask for `pairs`, and remembers each change Slack took. A pair whose task is not in
     /// `tasks` is left alone. An update Slack refused for good goes into `refused` and is not sent again while the
     /// task asks for the same; only the entries of these pairs' to-dos are let go when their task no longer asks for
     /// it. A failure that may pass leaves that to-do to the next round, and a rate limit the rest of these changes
-    /// with it.
+    /// with it. What Slack took and whether a send failed go into `pushed`.
+    #[expect(clippy::too_many_arguments, reason = "the push's inputs and the two records it fills")]
     async fn send(
         &self,
         store: &Store,
@@ -528,7 +569,9 @@ impl Fleet {
         tasks: &[Task],
         pairs: &[StoredPair],
         refused: &mut BTreeMap<String, TodoUpdate>,
+        pushed: &mut Pushed,
     ) -> Verdict {
+        let metrics = &self.settings.metrics;
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let paired: Vec<sync::Paired> = pairs
             .iter()
@@ -575,12 +618,16 @@ impl Fleet {
             let report = match sent {
                 Ok(_) => {
                     tracing::info!(%slack_user, %opentodo_user, %todo, %task, ?update, "to-do updated");
+                    metrics.todo_updated();
+                    pushed.told = true;
                     refused.remove(todo);
                     None
                 }
                 Err(report) => Some(report),
             };
             if let Some(report) = report {
+                metrics.failed(Failure::TodoUpdate);
+                pushed.failed = true;
                 if slack::dead_token(&report) {
                     return Verdict::Dead { reason: SLACK_DEAD, report };
                 }
@@ -647,6 +694,7 @@ impl Fleet {
         let disabled = store.disable(connection.id, reason).await;
         match disabled {
             Ok(()) => {
+                self.settings.metrics.connection_disabled(reason);
                 person.held = None;
                 person.strikes = 0;
                 tracing::warn!(%slack_user, %opentodo_user, reason, error = ?report, "connection disabled");

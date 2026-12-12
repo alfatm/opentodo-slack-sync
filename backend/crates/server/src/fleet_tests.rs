@@ -2,7 +2,7 @@
 //! its own (`just test-db`).
 
 use crate::test_rig::{Rig, UpdateAnswer, old_task, rig, task, text, todo};
-use crate::test_support::requests;
+use crate::test_support::{requests, sample};
 use erris::be;
 use erris::prelude::*;
 use serde_json::{Value, json};
@@ -235,9 +235,10 @@ fn dm_texts(rig: &Rig) -> Vec<String> {
 
 /// A new to-do of a message gets a task titled with the message's date, `#channel` and the author (a user by the name
 /// Slack shows, a bot by the name it posted under), and its description holds the link to the web address and the
-/// same header; Slack is asked the name of a channel once for two to-dos in it. Mutations: the sources not looked up
-/// or not handed to the second plan, the label of a channel not cached, the author's id in place of their name, the
-/// label without its `#`, the app link while the person has none.
+/// same header; Slack is asked the name of a channel once for two to-dos in it. The pass is counted done, with its
+/// two tasks created. Mutations: the sources not looked up or not handed to the second plan, the label of a channel
+/// not cached, the author's id in place of their name, the label without its `#`, the app link while the person has
+/// none, the pass not counted or counted under another end, a created task not counted.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_new_message_todo_gets_a_task_that_says_who_wrote_it_and_where() -> erris::Result<()> {
@@ -260,6 +261,9 @@ async fn a_new_message_todo_gets_a_task_that_says_who_wrote_it_and_where() -> er
     let link = "[Открыть в Slack](https://x.slack.com/archives/C1/p1700000000000100)";
     be::eq!(description, Some(json!(format!("{link}\n\n2023.11.14 · #general · Ann\n\nCall Bob"))))?;
     be::len!(rig.slack_calls("conversations.info"), 1)?;
+    be::eq!(sample(&rig.metrics, "todosync_passes_total{end=\"done\"}")?, Some("1".to_owned()))?;
+    be::eq!(sample(&rig.metrics, "todosync_passes_total{end=\"failed\"}")?, Some("0".to_owned()))?;
+    be::eq!(sample(&rig.metrics, "todosync_tasks_created_total")?, Some("2".to_owned()))?;
     Ok(())
 }
 
@@ -586,8 +590,9 @@ async fn creations_come_first_and_a_limit_puts_the_reimport_off() -> erris::Resu
 }
 
 /// A completed task, a task in the Trash and a task whose to-do Slack no longer lists get no rewrite; a person who did
-/// not ask gets none; a dry run sends none and says what it would have done. Mutations: the completed, trashed or
-/// to-do-less filter dropped, a re-import without a click, a dry run that rewrites.
+/// not ask gets none; a dry run sends none and says what it would have done, and counts nothing as created, updated or
+/// reworded. Mutations: the completed, trashed or to-do-less filter dropped, a re-import without a click, a dry run
+/// that rewrites, a rewrite not counted, a dry run's would-be creation or rewrite counted as made.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_reimport_touches_only_open_paired_tasks_of_those_who_asked() -> erris::Result<()> {
@@ -616,16 +621,24 @@ async fn a_reimport_touches_only_open_paired_tasks_of_those_who_asked() -> erris
     rig.ask_reimport("U1").await;
     let eve = json!({ "title": "Call Eve", "description": "", "project_id": null, "section_id": null });
     be::eq!(rig.rewrites(), vec![("k4".to_owned(), eve)])?;
+    be::eq!(sample(&rig.metrics, "todosync_tasks_reworded_total")?, Some("1".to_owned()))?;
 
     let dry = crate::test_rig::dry_rig().await?;
     dry.connect("U1", "O1").await?;
     world_of(&dry);
+    // A to-do without a task: a pass that sends would make one.
+    dry.world().todos.push(todo("T5", "pending", "Call Max", None));
     dry.ask_reimport("U1").await;
     let patches = requests(&dry.opentodo).iter().filter(|seen| seen.method == reqwest::Method::PATCH).count();
     be::eq!(patches, 0)?;
     let summary = dm_texts(&dry).last().cloned().unwrap_or_default();
+    be::contains!(summary, "новых задач — 1,")?;
     be::contains!(summary, "переписано — 1.")?;
     be::contains!(summary, "Пробный запуск")?;
+    be::eq!(sample(&dry.metrics, "todosync_passes_total{end=\"done\"}")?, Some("1".to_owned()))?;
+    for series in ["tasks_created", "tasks_updated", "tasks_reworded", "todos_updated"] {
+        be::eq!(sample(&dry.metrics, &format!("todosync_{series}_total"))?, Some("0".to_owned()), "{series}")?;
+    }
     Ok(())
 }
 

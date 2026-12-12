@@ -10,6 +10,7 @@
 //! fit the same way.
 
 use crate::config::Zone;
+use crate::metrics::{Failure, Metrics};
 use erris::prelude::*;
 use jiff::Timestamp;
 use model::SlackTodo;
@@ -66,6 +67,8 @@ pub struct Sides {
     pub dry_run: bool,
     pub names: Arc<Names>,
     pub labels: Arc<Labels>,
+    /// Counts each send as it is made, a dry run's none.
+    pub metrics: Arc<Metrics>,
 }
 
 /// Slack user ids to names, looked up once per process and shared by every pass and command; `None` for an id Slack
@@ -327,11 +330,13 @@ impl Sides {
             match sent {
                 Ok(_) => {
                     tracing::info!(%todo, task = %task_id, "task rewritten by a re-import");
+                    self.metrics.task_reworded();
                     outcome.reworded += 1;
                     reimport.handled.insert((*task_id).to_owned());
                 }
                 Err(report) => {
                     tracing::warn!(%todo, task = %task_id, error = ?report, "rewriting a task failed");
+                    self.metrics.failed(Failure::Rewrite);
                     outcome.failed += 1;
                     failed += 1;
                     // Every other rewrite would be refused the same way; the next pass meets the dead token.
@@ -464,6 +469,7 @@ impl Sides {
             match created {
                 Ok(made) => {
                     tracing::info!(task = %made.id, todo = %creation.todo_id, "task created from a to-do");
+                    self.metrics.task_created();
                     outcome.created += 1;
                     remembered.push(Remembered {
                         todo_id: creation.todo_id.clone(),
@@ -473,6 +479,7 @@ impl Sides {
                 }
                 Err(report) => {
                     tracing::warn!(todo = %creation.todo_id, error = ?report, "creating a task failed");
+                    self.metrics.failed(Failure::TaskCreate);
                     outcome.failed += 1;
                 }
             }
@@ -494,6 +501,7 @@ impl Sides {
             let sent = self.slack.update(&pair.todo_id, update).await;
             if let Err(report) = sent {
                 tracing::warn!(todo = %pair.todo_id, task = %pair.task_id, error = ?report, "to-do update failed");
+                self.metrics.failed(Failure::TodoUpdate);
                 outcome.failed += 1;
                 // What Slack itself changed still reaches the task; the refused change is planned again next pass.
                 let patched = match &pair.task_if_refused {
@@ -503,6 +511,7 @@ impl Sides {
                 return pair.remember_if_refused.filter(|_| patched);
             }
             tracing::info!(todo = %pair.todo_id, task = %pair.task_id, ?update, "to-do updated");
+            self.metrics.todo_updated();
             outcome.to_slack += 1;
         }
         let patched = match &pair.task {
@@ -518,11 +527,13 @@ impl Sides {
         match sent {
             Ok(_) => {
                 tracing::info!(todo = %pair.todo_id, task = %pair.task_id, ?patch, "task updated");
+                self.metrics.task_updated();
                 outcome.to_opentodo += 1;
                 true
             }
             Err(report) => {
                 tracing::warn!(todo = %pair.todo_id, task = %pair.task_id, error = ?report, "task update failed");
+                self.metrics.failed(Failure::TaskUpdate);
                 outcome.failed += 1;
                 false
             }

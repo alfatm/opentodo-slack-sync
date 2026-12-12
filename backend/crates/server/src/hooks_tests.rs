@@ -3,7 +3,7 @@
 
 use crate::hooks::{EVENTS, Receiver, Work, ensure, path_of, router, work};
 use crate::test_rig::{Rig, UpdateAnswer, hooks_rig, rig, task};
-use crate::test_support::{browser, requests, serve};
+use crate::test_support::{browser, requests, sample, serve};
 use aws_lc_rs::hmac;
 use axum::http::StatusCode;
 use erris::be;
@@ -50,7 +50,8 @@ async fn hooked(capacity: usize) -> erris::Result<Hooked> {
     rig.store.set_webhook(connection.id, Some(&Hook { id: "w1".to_owned(), secret: SECRET.to_owned() })).await?;
     let (queue, deliveries) = mpsc::channel(capacity);
     let (stop, stopped) = watch::channel(false);
-    let base = serve(router(PATH, Receiver::new(rig.store.clone(), queue, stopped))).await?;
+    let receiver = Receiver::new(rig.store.clone(), queue, stopped, std::sync::Arc::clone(&rig.metrics));
+    let base = serve(router(PATH, receiver)).await?;
     Ok(Hooked { rig, connection, base, deliveries, _stop: stop, client: browser()? })
 }
 
@@ -121,6 +122,16 @@ fn set_field(rig: &Rig, id: &str, field: &str, value: Value) {
     }
 }
 
+/// The value of the counter `todosync_<name>_total{<label>="<value>"}` on `rig`, as encoded; `None` when it is not
+/// there.
+fn counted(rig: &Rig, name: &str, label: &str, value: &str) -> erris::Result<Option<String>> {
+    sample(&rig.metrics, &format!("todosync_{name}_total{{{label}=\"{value}\"}}"))
+}
+
+fn some(value: &str) -> Option<String> {
+    Some(value.to_owned())
+}
+
 /// The active connection of `U1` as the store has it now.
 async fn current(rig: &Rig) -> erris::Result<Connection> {
     be::some!(rig.store.connection_by_slack_user("U1").await?)
@@ -139,10 +150,11 @@ fn the_listener_serves_the_path_of_hooks_url() -> erris::Result<()> {
 }
 
 /// A missing header, an unknown webhook id, a signature made with another secret and a timestamp more than five
-/// minutes old are each 401 with an empty body and queue nothing; a signed body that is not a delivery is 400;
-/// another path is 404 and another method 405. Mutations: a header check dropped, an unknown id answered apart from
-/// a bad signature, the signature or the clock not checked, a refusal that says why in its body, an unreadable body
-/// taken, a route other than the one path.
+/// minutes old are each 401 with an empty body and queue nothing, each counted `unauthorized`; a signed body that is
+/// not a delivery is 400, counted `bad_request`; another path (`/metrics` too) is 404 and another method 405.
+/// Mutations: a header check dropped, an unknown id answered apart from a bad signature, the signature or the clock
+/// not checked, a refusal that says why in its body, an unreadable body taken, a route other than the one path, the
+/// metrics served on the hooks listener, a refusal counted under another result or not at all.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn refusals_are_401_with_an_empty_body_and_queue_nothing() -> erris::Result<()> {
@@ -164,14 +176,19 @@ async fn refusals_are_401_with_an_empty_body_and_queue_nothing() -> erris::Resul
     be::eq!(hooked.post("w1", "whsec_other", now, &delivery).await?, (401, String::new()))?;
     be::eq!(hooked.post("w1", SECRET, now - 301, &delivery).await?, (401, String::new()))?;
     be::sure!(hooked.deliveries.try_recv().is_err(), "a refused delivery was queued")?;
+    be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "unauthorized")?, some("6"))?;
 
     let (status, _) = hooked.post("w1", SECRET, now, "{\"not\": \"a delivery\"}").await?;
     be::eq!(status, 400)?;
+    be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "bad_request")?, some("1"))?;
     let (status, _) = hooked.post_to("/api/slack-sync/connect", &all, &delivery).await?;
     be::eq!(status, 404)?;
+    let metrics = hooked.client.get(format!("{}/metrics", hooked.base)).send().await?;
+    be::eq!(metrics.status(), reqwest::StatusCode::NOT_FOUND)?;
     let got = hooked.client.get(format!("{}{PATH}", hooked.base)).send().await?;
     be::eq!(got.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED)?;
     be::sure!(hooked.deliveries.try_recv().is_err(), "a refused delivery was queued")?;
+    be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "queued")?, some("0"))?;
     Ok(())
 }
 
@@ -204,8 +221,10 @@ async fn pings_and_repeats_queue_nothing_and_a_full_queue_is_sent_again() -> err
 }
 
 /// A `task.completed` delivery of a paired task completes its to-do in Slack and remembers it done, reading that one
-/// task once and never listing the tasks. Mutations: the delivery not worked, the whole list read for one task, the
-/// memory not stored.
+/// task once and never listing the tasks; it is counted `queued`, then worked as `pushed`, with one to-do updated.
+/// Mutations: the delivery not worked, the whole list read for one task, the memory not stored, a taken delivery not
+/// counted or counted under another result, a push that told Slack something counted as `nothing`, the watch's
+/// to-do update not counted.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_delivery_completes_the_todo_reading_its_task_once() -> erris::Result<()> {
@@ -214,11 +233,16 @@ async fn a_delivery_completes_the_todo_reading_its_task_once() -> erris::Result<
     hooked.rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
     hooked.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
     be::eq!(hooked.deliver("d1", "task.completed", "k1").await?, 204)?;
+    be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "queued")?, some("1"))?;
+    be::eq!(counted(&hooked.rig, "hook_work", "result", "pushed")?, some("0"))?;
     let rig = hooked.work_all().await?;
     be::eq!(updates(&rig), vec![update("T1", "completed")])?;
     be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
     be::eq!(gets(&rig, "/api/v1/tasks"), 0)?;
     be::eq!(rig.store.pair_memories(id).await?.get("T1").copied(), Some(DONE))?;
+    be::eq!(counted(&rig, "hook_work", "result", "pushed")?, some("1"))?;
+    be::eq!(counted(&rig, "hook_work", "result", "nothing")?, some("0"))?;
+    be::eq!(sample(&rig.metrics, "todosync_todos_updated_total")?, some("1"))?;
     Ok(())
 }
 
@@ -269,9 +293,10 @@ async fn a_stale_payload_is_not_trusted() -> erris::Result<()> {
     Ok(())
 }
 
-/// A delivery for a task without a pair calls neither Slack nor OpenTodo; one whose connection was disabled after it
-/// was taken is dropped. Mutations: the pair not looked up before the task is read, the connection not read again
-/// (a disabled person's to-do would still change).
+/// A delivery for a task without a pair calls neither Slack nor OpenTodo and is worked as `nothing`; one whose
+/// connection was disabled after it was taken is dropped, and counted so. Mutations: the pair not looked up before
+/// the task is read, the connection not read again (a disabled person's to-do would still change), the two told
+/// apart wrongly in the counts.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn deliveries_without_a_pair_or_a_live_connection_do_nothing() -> erris::Result<()> {
@@ -281,6 +306,7 @@ async fn deliveries_without_a_pair_or_a_live_connection_do_nothing() -> erris::R
     let rig = unpaired.work_all().await?;
     be::empty!(requests(&rig.slack))?;
     be::eq!(gets(&rig, "/api/v1/tasks/k9"), 0)?;
+    be::eq!(counted(&rig, "hook_work", "result", "nothing")?, some("1"))?;
 
     let disabled = hooked(16).await?;
     let id = disabled.connection.id;
@@ -291,6 +317,7 @@ async fn deliveries_without_a_pair_or_a_live_connection_do_nothing() -> erris::R
     let rig = disabled.work_all().await?;
     be::empty!(updates(&rig))?;
     be::eq!(gets(&rig, "/api/v1/tasks/k1"), 0)?;
+    be::eq!(counted(&rig, "hook_work", "result", "dropped")?, some("1"))?;
     Ok(())
 }
 
@@ -321,8 +348,9 @@ async fn a_delivery_keeps_the_refusal_of_another_todo() -> erris::Result<()> {
 
 /// The webhook is kept as `HOOKS_URL` asks: made and stored when there is none; switched on again when OpenTodo
 /// switched it off; made anew when OpenTodo no longer has it; replaced when its address differs; deleted and cleared
-/// once `HOOKS_URL` is unset. Mutations: a webhook made but not stored, a switched-off one left off, a gone one
-/// never made again, one pointing elsewhere kept, one left behind without `HOOKS_URL`.
+/// once `HOOKS_URL` is unset; each is counted by what it did. Mutations: a webhook made but not stored, a
+/// switched-off one left off, a gone one never made again, one pointing elsewhere kept, one left behind without
+/// `HOOKS_URL`, a repair counted under another action.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn ensure_keeps_the_webhook_as_hooks_url_asks() -> erris::Result<()> {
@@ -331,7 +359,7 @@ async fn ensure_keeps_the_webhook_as_hooks_url_asks() -> erris::Result<()> {
     let client = opentodo::Client::new(&rig.opentodo_base, "ot-secret-O1")?;
     let hook_of = |connection: &Connection| connection.webhook.clone().map(|hook| (hook.id, hook.secret));
 
-    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL)).await?;
+    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL), &rig.metrics).await?;
     let made = be::some!(hook_of(&current(&rig).await?))?;
     let webhook = be::some!(rig.world().webhooks.get(&made.0).cloned())?;
     be::eq!(webhook.get("url"), Some(&json!(HOOKS_URL)))?;
@@ -339,26 +367,29 @@ async fn ensure_keeps_the_webhook_as_hooks_url_asks() -> erris::Result<()> {
     be::eq!(made.1, format!("whsec_{}", made.0.trim_start_matches('w')))?;
 
     set_field(&rig, &made.0, "enabled", json!(false));
-    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL)).await?;
+    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL), &rig.metrics).await?;
     be::eq!(hook_of(&current(&rig).await?), Some(made.clone()))?;
     let enabled = rig.world().webhooks.get(&made.0).and_then(|webhook| webhook.get("enabled").cloned());
     be::eq!(enabled, Some(json!(true)))?;
 
     rig.world().webhooks.clear();
-    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL)).await?;
+    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL), &rig.metrics).await?;
     let anew = be::some!(hook_of(&current(&rig).await?))?;
     be::sure!(anew.0 != made.0, "a gone webhook was not made anew")?;
     be::sure!(rig.world().webhooks.contains_key(&anew.0), "the new webhook is not in OpenTodo")?;
 
     set_field(&rig, &anew.0, "url", json!("https://elsewhere.example.com/hooks"));
-    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL)).await?;
+    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL), &rig.metrics).await?;
     let replaced = be::some!(hook_of(&current(&rig).await?))?;
     be::sure!(replaced.0 != anew.0, "a webhook pointing elsewhere was kept")?;
     be::eq!(rig.world().webhooks.keys().cloned().collect::<Vec<_>>(), vec![replaced.0.clone()])?;
 
-    ensure(&rig.store, &client, &current(&rig).await?, None).await?;
+    ensure(&rig.store, &client, &current(&rig).await?, None, &rig.metrics).await?;
     be::none!(hook_of(&current(&rig).await?))?;
     be::empty!(rig.world().webhooks)?;
+    for (action, times) in [("created", "2"), ("enabled", "1"), ("replaced", "1"), ("removed", "1"), ("failed", "0")] {
+        be::eq!(counted(&rig, "webhook_repairs", "action", action)?, some(times), "{action}")?;
+    }
     Ok(())
 }
 
