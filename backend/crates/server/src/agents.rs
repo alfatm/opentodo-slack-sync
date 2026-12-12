@@ -19,8 +19,8 @@ use tokio::sync::watch;
 pub async fn allow(store: &Store, opentodo: &opentodo::Client, connection: &Connection) {
     let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
     let allowed = opentodo.allow_agent_changes().await;
-    let stored = match allowed {
-        Ok(true) => store.set_agent_changes_set(connection.id).await,
+    match allowed {
+        Ok(true) => {}
         Ok(false) => {
             tracing::info!(
                 %slack_user,
@@ -29,10 +29,6 @@ pub async fn allow(store: &Store, opentodo: &opentodo::Client, connection: &Conn
             );
             return;
         }
-        Err(report) => Err(report),
-    };
-    match stored {
-        Ok(()) => tracing::info!(%slack_user, %opentodo_user, "AI apps may change the person's tasks"),
         Err(report) => {
             tracing::warn!(
                 %slack_user,
@@ -40,6 +36,20 @@ pub async fn allow(store: &Store, opentodo: &opentodo::Client, connection: &Conn
                 dead_token = opentodo::dead_token(&report),
                 error = ?report,
                 "AI apps could not be let change the person's tasks; asked again at the next start",
+            );
+            return;
+        }
+    }
+    let stored = store.set_agent_changes_set(connection.id).await;
+    match stored {
+        Ok(()) => tracing::info!(%slack_user, %opentodo_user, "AI apps may change the person's tasks"),
+        Err(report) => {
+            tracing::warn!(
+                %slack_user,
+                %opentodo_user,
+                error = ?report,
+                "AI apps may change the person's tasks, but that could not be recorded: the next start turns the \
+                 switch on again, even if the person has switched it off in between",
             );
         }
     }
