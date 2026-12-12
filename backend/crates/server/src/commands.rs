@@ -15,6 +15,8 @@
 //!   person's is first answered that it is queued, where the person waits for an answer.
 //! - A saved message's pass that failed for any reason but a dead token is tried once more at the end of the
 //!   cooldown; a second failure is only logged.
+//! - When Slack limits the lookups of who wrote a message and where, a full pass puts the new message to-dos off
+//!   and its summary says how many; a shortcut's task is made at once, without them.
 //! - A person without an active connection, or one acting from a workspace other than their connection's, is told
 //!   to connect, with the button that opens the connect page, and nothing else is done; a message they save is
 //!   passed by.
@@ -459,7 +461,8 @@ impl Commands {
     }
 
     /// The task that stands for `message`, made when there is none, and the message's web address. Slack's to-do
-    /// list is not read.
+    /// list is not read. Only a task about to be made asks Slack who wrote the message and where; when Slack limits
+    /// that, the task is made without them.
     async fn ensure_task(
         &self,
         connection: &Connection,
@@ -483,17 +486,33 @@ impl Commands {
             return Ok((Ensured::Existing(task.clone()), permalink));
         }
         let names = fleet.names().of(&sides.slack, sync::mentioned_users(&message.text)).await;
+        let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+        let found = sides.source_of(channel, ts).await;
+        // The person asked for this one task: Slack's limit does not put it off, it goes without the header.
+        let source = found.unwrap_or_else(|| {
+            tracing::warn!(
+                %slack_user,
+                %opentodo_user,
+                %channel,
+                message = %ts,
+                "Slack limited the lookups; the task goes without its author and channel",
+            );
+            Source::default()
+        });
         let saved = SavedMessage {
             channel_id: message.channel_id.clone(),
             message_ts: message.message_ts.clone(),
             text: message.text.clone(),
             permalink: permalink.clone(),
-            source: Source::default(),
+            source,
         };
-        let wording =
-            Wording { team_id: &connection.slack_team_id, names: &names, tz: &sides.zone.tz, app_links: true };
+        let wording = Wording {
+            team_id: &connection.slack_team_id,
+            names: &names,
+            tz: &sides.zone.tz,
+            app_links: sides.app_links,
+        };
         let new = sync::task_for_message(&saved, &wording);
-        let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         if fleet.dry_run() {
             tracing::info!(%slack_user, %opentodo_user, %channel, message = %ts, "dry run: would create a task");
             return Ok((Ensured::WouldCreate, permalink));
@@ -571,7 +590,7 @@ impl Commands {
 
     /// The summary of a full pass.
     fn summary(&self, outcome: Outcome) -> String {
-        let Outcome { created, to_slack, to_opentodo, skipped: _, failed } = outcome;
+        let Outcome { created, to_slack, to_opentodo, skipped: _, failed, postponed } = outcome;
         let mut text = format!(
             "Сверено: новых задач — {created}, отправлено в Slack — {to_slack}, обновлено в OpenTodo — {to_opentodo}"
         );
@@ -579,6 +598,11 @@ impl Commands {
             text.push_str(&format!(", не удалось — {failed}"));
         }
         text.push('.');
+        if postponed > 0 {
+            text.push_str(&format!(
+                " Отложено сообщений — {postponed}: Slack просит подождать. Запустите Sync all ещё раз через минуту."
+            ));
+        }
         if self.inner.fleet.dry_run() {
             text.push_str(DRY_RUN_NOTE);
         }

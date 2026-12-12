@@ -287,8 +287,11 @@ fn slack_script(seen: &Seen) -> (StatusCode, Value) {
 }
 
 /// The stand-in for OpenTodo: `GET /api/v1/me` knows the good token, refuses the dead one with 401 and fails with
-/// 500 for the flaky one.
+/// 500 for the flaky one; the export says `slack` is on the person's list already.
 fn opentodo_script(seen: &Seen) -> (StatusCode, Value) {
+    if seen.path == "/api/v1/export" {
+        return (StatusCode::OK, json!({ "user_prefs": [{ "id": "me", "app_link_schemes": "[\"slack\"]" }] }));
+    }
     if seen.path != "/api/v1/me" {
         return (StatusCode::NOT_FOUND, json!({ "error": { "code": "not_found", "message": "no route" } }));
     }
@@ -443,9 +446,10 @@ async fn start_callback_finish_make_one_connection() -> erris::Result<()> {
     let answer: Value = finished.json().await?;
     be::eq!(answer, json!({ "ok": true, "name": "Анна" }))?;
     let asked = requests(&rig.opentodo);
+    let bearer = Some(format!("Bearer {GOOD_TOKEN}"));
     be::eq!(
-        asked.iter().map(|seen| seen.authorization.clone()).collect::<Vec<_>>(),
-        vec![Some(format!("Bearer {GOOD_TOKEN}"))]
+        asked.iter().map(|seen| (seen.path.clone(), seen.authorization.clone())).collect::<Vec<_>>(),
+        vec![("/api/v1/me".to_owned(), bearer.clone()), ("/api/v1/export".to_owned(), bearer)]
     )?;
 
     let connections = rig.store.active_connections().await?;
@@ -456,6 +460,7 @@ async fn start_callback_finish_make_one_connection() -> erris::Result<()> {
     be::eq!(connection.slack_token, SLACK_USER_TOKEN)?;
     be::eq!(connection.opentodo_user_id, "O1")?;
     be::eq!(connection.opentodo_token, GOOD_TOKEN)?;
+    be::sure!(connection.app_links, "the Slack links OpenTodo opens were not remembered")?;
     be::eq!(rig.pending_rows().await?, 0)?;
     Ok(())
 }
@@ -687,6 +692,21 @@ async fn a_local_run_keeps_the_plain_cookies() -> erris::Result<()> {
 async fn a_finished_connection_gets_its_first_pass() -> erris::Result<()> {
     let rig = crate::test_rig::rig(Duration::ZERO).await?;
     rig.connect("U1", "O1").await?;
+    be::eq!(finish_on(&rig).await?, reqwest::StatusCode::OK)?;
+    let listings = || {
+        let bearers: Vec<Option<String>> =
+            rig.slack_calls("todos.list").into_iter().map(|seen| seen.authorization).collect();
+        bearers
+    };
+    be::sure!(until(|| !listings().is_empty()).await, "no first pass")?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    be::eq!(listings(), vec![Some(format!("Bearer {SLACK_USER_TOKEN}"))])?;
+    Ok(())
+}
+
+/// The connect flow served on the stateful stand-ins of [`crate::test_rig`] with the first passes listening, and
+/// `U7` of workspace `T1` finishing it with the good token: the status of the finish answer.
+async fn finish_on(rig: &crate::test_rig::Rig) -> erris::Result<reqwest::StatusCode> {
     let (connected, first_passes) = mpsc::unbounded_channel();
     tokio::spawn(rig.commands.clone().first_passes(first_passes));
     let app = slack::App::new(&rig.slack_api, AUTHORIZE, "CID", "client-secret", None)?;
@@ -701,7 +721,6 @@ async fn a_finished_connection_gets_its_first_pass() -> erris::Result<()> {
         slack_token: SLACK_USER_TOKEN.to_owned(),
     };
     let id = rig.store.save_pending(&pending).await?;
-
     let finished = browser()?
         .post(format!("{base}{BASE}/finish"))
         .header("content-type", "application/json")
@@ -710,14 +729,41 @@ async fn a_finished_connection_gets_its_first_pass() -> erris::Result<()> {
         .body(json!({ "token": GOOD_TOKEN }).to_string())
         .send()
         .await?;
-    be::eq!(finished.status(), reqwest::StatusCode::OK)?;
-    let listings = || {
-        let bearers: Vec<Option<String>> =
-            rig.slack_calls("todos.list").into_iter().map(|seen| seen.authorization).collect();
-        bearers
-    };
-    be::sure!(until(|| !listings().is_empty()).await, "no first pass")?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    be::eq!(listings(), vec![Some(format!("Bearer {SLACK_USER_TOKEN}"))])?;
+    Ok(finished.status())
+}
+
+/// Connecting puts `slack` on the person's list of apps whose links OpenTodo opens, remembers that, and the task of
+/// the first pass links into the Slack app. When OpenTodo cannot keep it (a list it cannot read, as on an encrypted
+/// account) nothing is written or stored and the task links to the web address; when OpenTodo's export fails, the
+/// person is still connected and the first pass still runs. Mutations: the answer not stored, `true` stored for
+/// `false`, the stored flag not reaching the pass, a failed call failing the connect or skipping the first pass, the
+/// call made only after the first pass was asked for.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn connecting_allows_the_slack_links_where_opentodo_lets_it() -> erris::Result<()> {
+    let app_link = "[Открыть в Slack](slack://channel?team=T1&id=C1&message=1700000000.000100)";
+    let web_link = "[Открыть в Slack](https://x.slack.com/archives/C1/p1700000000000100)";
+    let cases = [
+        ("allowed", false, "", true, app_link, r#"["slack"]"#),
+        ("refused", false, "sealed:x", false, web_link, "sealed:x"),
+        ("failed", true, "", false, web_link, ""),
+    ];
+    for (case, export_fails, schemes, allowed, link, kept) in cases {
+        let rig = crate::test_rig::rig(Duration::ZERO).await?;
+        {
+            let mut world = rig.world();
+            world.export_fails = export_fails;
+            world.app_link_schemes = schemes.to_owned();
+            world.todos.push(crate::test_rig::todo("T1", "pending", "Call Bob", Some(("C1", "1700000000.000100"))));
+        }
+        be::eq!(finish_on(&rig).await?, reqwest::StatusCode::OK, "{case}")?;
+        be::sure!(until(|| !rig.titles().is_empty()).await, "{case}: no first pass")?;
+        let connection = be::some!(rig.store.connection_by_slack_user("U7").await?, "{case}")?;
+        be::eq!(connection.app_links, allowed, "{case}")?;
+        let description = rig.world().tasks.first().and_then(|task| task.get("description").cloned());
+        let description = description.as_ref().and_then(Value::as_str).unwrap_or_default().to_owned();
+        be::sure!(description.starts_with(link), "{case}: {description}")?;
+        be::eq!(rig.world().app_link_schemes, kept, "{case}")?;
+    }
     Ok(())
 }

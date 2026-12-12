@@ -1,11 +1,11 @@
 //! Tests of the OpenTodo watch and of the full pass against stateful stand-ins for Slack and OpenTodo and a store of
 //! its own (`just test-db`).
 
-use crate::test_rig::{Rig, UpdateAnswer, rig, task, todo};
+use crate::test_rig::{Rig, UpdateAnswer, rig, task, text, todo};
 use crate::test_support::requests;
 use erris::be;
 use erris::prelude::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 use slack::Incoming;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -225,6 +225,156 @@ async fn three_dead_token_rounds_disable_the_connection() -> erris::Result<()> {
     be::eq!(rig.reason(paired.id).await?.as_deref(), Some("Slack token no longer works"))?;
     rig.watch_rounds(1).await;
     be::eq!(rig.updates().len(), 3)?;
+    Ok(())
+}
+
+/// The texts of the direct messages the bot sent, in order.
+fn dm_texts(rig: &Rig) -> Vec<String> {
+    rig.slack_calls("chat.postMessage").iter().map(|seen| text(seen).to_owned()).collect()
+}
+
+/// A new to-do of a message gets a task titled with the message's date, `#channel` and the author (a user by the name
+/// Slack shows, a bot by the name it posted under), and its description holds the link to the web address and the
+/// same header; Slack is asked the name of a channel once for two to-dos in it. Mutations: the sources not looked up
+/// or not handed to the second plan, the label of a channel not cached, the author's id in place of their name, the
+/// label without its `#`, the app link while the person has none.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_new_message_todo_gets_a_task_that_says_who_wrote_it_and_where() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    {
+        let mut world = rig.world();
+        world.todos.extend([
+            todo("T1", "pending", "Call Bob", Some(("C1", "1700000000.000100"))),
+            todo("T2", "pending", "Call Ann", Some(("C1", "1700000060.000200"))),
+        ]);
+        world.authors.insert("1700000000.000100".to_owned(), json!({ "user": "UA" }));
+        world.authors.insert("1700000060.000200".to_owned(), json!({ "username": "Jira" }));
+        world.channels.insert("C1".to_owned(), json!({ "name": "general" }));
+        world.users.insert("UA".to_owned(), "Ann".to_owned());
+    }
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(
+        rig.titles(),
+        vec!["14.11.2023 22:13 · #general · Ann: Call Bob", "14.11.2023 22:14 · #general · Jira: Call Ann"]
+    )?;
+    let description = rig.world().tasks.first().and_then(|task| task.get("description").cloned());
+    let link = "[Открыть в Slack](https://x.slack.com/archives/C1/p1700000000000100)";
+    be::eq!(description, Some(json!(format!("{link}\n\n14.11.2023 22:13 · #general · Ann\n\nCall Bob"))))?;
+    be::len!(rig.slack_calls("conversations.info"), 1)?;
+    Ok(())
+}
+
+/// A direct conversation is called `@` and the other person's name, and each of its two people gets the other's
+/// name: the label is cached per person. Mutations: the cache keyed by the channel alone (the second person would
+/// read their own name), the user id in place of the name, the label without its `@`.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn each_person_of_a_direct_conversation_sees_the_other() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    rig.connect("U2", "O2").await?;
+    {
+        let mut world = rig.world();
+        world.todos.push(todo("T1", "pending", "Call Bob", Some(("D1", "1700000000.000100"))));
+        world.authors.insert("1700000000.000100".to_owned(), json!({ "user": "U2" }));
+        world.authors.insert("1700000060.000200".to_owned(), json!({ "user": "U1" }));
+        world.channels.insert("D1".to_owned(), json!({ "members": ["U1", "U2"] }));
+        world.users.extend([("U1".to_owned(), "Ann".to_owned()), ("U2".to_owned(), "Bob".to_owned())]);
+    }
+    rig.commands.handle(sync_all("U1")).await;
+    // The stand-ins share one list of to-dos and of tasks: the second person's to-do is another message.
+    rig.world().todos = vec![todo("T2", "pending", "Call Ann", Some(("D1", "1700000060.000200")))];
+    rig.commands.handle(sync_all("U2")).await;
+    be::eq!(rig.titles(), vec!["14.11.2023 22:13 · @Bob · Bob: Call Bob", "14.11.2023 22:14 · @Ann · Ann: Call Ann"])?;
+    be::len!(rig.slack_calls("conversations.info"), 2)?;
+    Ok(())
+}
+
+/// Slack limiting the lookup of the second of three new message to-dos: the first gets its task with its header, the
+/// second and third get no task and no memory, the third is not looked up at all, a hand-typed to-do after them still
+/// gets its task, and the summary says two were put off; the next pass, unlimited, makes them with their headers.
+/// Mutations: the limited to-do made without a header (its text is written once), the lookups going on after the
+/// limit, a later to-do of a message made, the hand-typed one put off, a postponed to-do remembered (the next pass
+/// would not find it new), the summary silent.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_limited_lookup_puts_the_rest_of_the_message_todos_off() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    let stamps = ["1700000000.000100", "1700000060.000200", "1700000120.000300"];
+    {
+        let mut world = rig.world();
+        for (index, ts) in stamps.iter().enumerate() {
+            world.todos.push(todo(&format!("T{}", index + 1), "pending", "Call Bob", Some(("C1", ts))));
+            world.authors.insert((*ts).to_owned(), json!({ "username": "Jira" }));
+        }
+        world.todos.push(todo("T4", "pending", "Write the report", None));
+        world.channels.insert("C1".to_owned(), json!({ "name": "general" }));
+        world.limited.insert(stamps[1].to_owned());
+    }
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(rig.titles(), vec!["14.11.2023 22:13 · #general · Jira: Call Bob", "Write the report"])?;
+    be::eq!(rig.histories(), vec![stamps[0].to_owned(), stamps[1].to_owned()])?;
+    be::none!(rig.memory(connection.id, "T2").await?)?;
+    be::none!(rig.memory(connection.id, "T3").await?)?;
+    be::eq!(
+        dm_texts(&rig),
+        vec![
+            "Сверено: новых задач — 2, отправлено в Slack — 0, обновлено в OpenTodo — 0. Отложено сообщений — 2: Slack \
+             просит подождать. Запустите Sync all ещё раз через минуту."
+                .to_owned()
+        ]
+    )?;
+
+    rig.world().limited.clear();
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(
+        rig.titles(),
+        vec![
+            "14.11.2023 22:13 · #general · Jira: Call Bob",
+            "Write the report",
+            "14.11.2023 22:14 · #general · Jira: Call Bob",
+            "14.11.2023 22:15 · #general · Jira: Call Bob",
+        ]
+    )?;
+    be::eq!(
+        dm_texts(&rig).last().cloned(),
+        Some("Сверено: новых задач — 2, отправлено в Slack — 0, обновлено в OpenTodo — 0.".to_owned())
+    )?;
+    Ok(())
+}
+
+/// A part Slack does not give, or whose lookup fails, is left out and the task is still made: an author whose
+/// history fails, a channel Slack does not know, a message it does not hand over. Mutations: a failed lookup
+/// stopping the task or the pass, an unknown read as limited (the to-do put off for good), the raw id in place of a
+/// part.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn an_unknown_or_failed_lookup_leaves_its_part_out() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    {
+        let mut world = rig.world();
+        world.todos.extend([
+            todo("T1", "pending", "Call Bob", Some(("C1", "1700000000.000100"))),
+            todo("T2", "pending", "Call Ann", Some(("C9", "1700000060.000200"))),
+            todo("T3", "pending", "Call Eve", Some(("C1", "1700000120.000300"))),
+        ]);
+        world.failing.insert("1700000000.000100".to_owned());
+        world.authors.insert("1700000060.000200".to_owned(), json!({ "username": "Jira" }));
+        world.channels.insert("C1".to_owned(), json!({ "name": "general" }));
+    }
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(
+        rig.titles(),
+        vec![
+            "14.11.2023 22:13 · #general: Call Bob",
+            "14.11.2023 22:14 · Jira: Call Ann",
+            "14.11.2023 22:15 · #general: Call Eve",
+        ]
+    )?;
     Ok(())
 }
 

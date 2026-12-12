@@ -128,6 +128,38 @@ async fn add_task_makes_one_task_per_message_and_answers_with_its_buttons() -> e
     Ok(())
 }
 
+/// A task made by `add_task` says who wrote the message and where, in its title and the reply; asked again for the
+/// same message, the existing task is answered without asking Slack anything about the message; a message whose
+/// lookup Slack limits still gets its task at once, without the header. Mutations: no lookup before making the task,
+/// a lookup for a task that exists, a limited lookup refusing or putting off the task.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn add_task_says_who_wrote_the_message_and_where() -> erris::Result<()> {
+    let rig = rig(LONG).await?;
+    rig.connect("U1", "O1").await?;
+    {
+        let mut world = rig.world();
+        world.authors.insert("1700000000.000100".to_owned(), json!({ "user": "UA" }));
+        world.channels.insert("C1".to_owned(), json!({ "name": "general" }));
+        world.users.insert("UA".to_owned(), "Ann".to_owned());
+        world.limited.insert("1700000060.000200".to_owned());
+    }
+    rig.commands.handle(rig.message_shortcut("add_task", "U1", "1700000000.000100", "Call Bob")).await;
+    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 14.11.2023 22:13 · #general · Ann: Call Bob")?;
+    rig.commands.handle(rig.message_shortcut("add_task", "U1", "1700000000.000100", "Call Bob")).await;
+    be::eq!(
+        text(last(&rig.replies())?),
+        "Эта задача уже есть в OpenTodo: 14.11.2023 22:13 · #general · Ann: Call Bob"
+    )?;
+    be::eq!(rig.histories(), vec!["1700000000.000100".to_owned()])?;
+    be::len!(rig.slack_calls("conversations.info"), 1)?;
+
+    rig.commands.handle(rig.message_shortcut("add_task", "U1", "1700000060.000200", "Call Ann")).await;
+    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 14.11.2023 22:14: Call Ann")?;
+    be::eq!(rig.titles(), vec!["14.11.2023 22:13 · #general · Ann: Call Bob", "14.11.2023 22:14: Call Ann"])?;
+    Ok(())
+}
+
 /// Someone without an active connection (never connected, or disabled) is told to connect, with the one button that
 /// opens the connect page: privately for a message shortcut, as a direct message for the global one; a message they
 /// save is passed by. OpenTodo is never asked, nor Slack for anything but the answer. Mutations: a stranger's

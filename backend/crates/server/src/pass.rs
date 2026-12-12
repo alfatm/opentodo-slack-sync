@@ -1,21 +1,32 @@
 //! One pass: read both sides, plan, send. A failure of one item never stops the others, and a pass that cannot
 //! read a side sends nothing. The caller keeps the memory: it hands it in and stores what the pass gives back.
+//!
+//! A task made from a message says who wrote it and where ([`Sides::source_of`]): two lookups of Slack per message,
+//! the channel's name cached. Slack limiting those lookups puts the rest of the pass's new message to-dos off to the
+//! next pass rather than making them without their header for good, since a task's text is written once.
 
 use crate::config::Zone;
 use erris::prelude::*;
 use jiff::Timestamp;
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use sync::{Context, Memory, PairChange, Plan};
+use model::SlackTodo;
+use slack::{Author, Channel, Lookup};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, PoisonError};
+use sync::{Context, Memory, PairChange, Plan, Source};
 
 pub struct Sides {
     pub slack: slack::Client,
     pub opentodo: opentodo::Client,
+    /// The person's Slack user id: what a direct conversation is called depends on who looks at it.
+    pub slack_user_id: String,
     /// The person's Slack workspace, for the links that open a saved message in the Slack app.
     pub team_id: String,
+    /// Whether OpenTodo opens the person's links into the Slack app; otherwise a task links to the web address.
+    pub app_links: bool,
     pub zone: Zone,
     pub dry_run: bool,
     pub names: Arc<Names>,
+    pub labels: Arc<Labels>,
 }
 
 /// Slack user ids to names, looked up once per process and shared by every pass and command; `None` for an id Slack
@@ -35,22 +46,47 @@ impl Names {
             if known.contains_key(&id) {
                 continue;
             }
-            let looked_up = slack.user_name(&id).await;
-            let name = match looked_up {
-                Ok(name) => name,
-                Err(report) => {
-                    // One line per call, not one per mention: without the scope every lookup fails alike.
-                    if !complained {
-                        tracing::warn!(user = %id, error = ?report, "a mentioned user could not be named");
-                        complained = true;
-                    }
-                    None
-                }
-            };
+            let name = ask_name(slack, &id, &mut complained).await;
             known.insert(id, name);
         }
         known.iter().filter_map(|(id, name)| name.clone().map(|name| (id.clone(), name))).collect()
     }
+
+    /// The name of `id`, asked of Slack the first time; `None` when Slack could not name it.
+    pub async fn one(&self, slack: &slack::Client, id: &str) -> Option<String> {
+        let mut known = self.known.lock().await;
+        if let Some(name) = known.get(id) {
+            return name.clone();
+        }
+        let name = ask_name(slack, id, &mut false).await;
+        known.insert(id.to_owned(), name.clone());
+        name
+    }
+}
+
+/// The name Slack shows for `id`; a failure is `None` and one warning per caller's batch (`complained`): without the
+/// scope every lookup fails alike.
+async fn ask_name(slack: &slack::Client, id: &str, complained: &mut bool) -> Option<String> {
+    let looked_up = slack.user_name(id).await;
+    match looked_up {
+        Ok(name) => name,
+        Err(report) => {
+            if !*complained {
+                tracing::warn!(user = %id, error = ?report, "a user could not be named");
+                *complained = true;
+            }
+            None
+        }
+    }
+}
+
+/// What conversations are called (`#general`, `@Ann`), by the Slack user id of the person looking and the channel
+/// id: a direct conversation is called after the other person, so its two people call it differently. Kept for the
+/// life of the process, and only what Slack named: an unknown channel may become known once the person grants a
+/// scope on reconnecting, and a rate limit passes.
+#[derive(Default)]
+pub struct Labels {
+    known: std::sync::Mutex<BTreeMap<(String, String), String>>,
 }
 
 /// What a pass did, for the log line and the health answer.
@@ -61,6 +97,9 @@ pub struct Outcome {
     pub to_opentodo: usize,
     pub skipped: usize,
     pub failed: usize,
+    /// New message to-dos left without a task because Slack limited the lookups of who wrote them and where; the
+    /// next full pass finds them again.
+    pub postponed: usize,
 }
 
 /// One to-do's memory to store after a pass: its paired task and what Slack said.
@@ -79,6 +118,10 @@ impl Sides {
     /// `remembered` is the caller's, filled send by send, so a pass that is cut short (a timeout drops this future)
     /// has still handed over the memory of every send it made; lost, those pairs would be merged as if never seen on
     /// the next pass and undo what the person did in OpenTodo in between.
+    ///
+    /// The to-dos of messages that are to get a task are looked up in Slack first, in order (the dry run too: it only
+    /// reads). Once Slack limits a lookup, that to-do and every later one of a message gets no task and no memory in
+    /// this pass, and counts as [`Outcome::postponed`]; a hand-typed to-do needs no lookup and is never put off.
     pub async fn pass(
         &self,
         memory: &BTreeMap<String, Memory>,
@@ -89,26 +132,133 @@ impl Sides {
         let todos = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
         let mentioned = todos.iter().flat_map(|todo| sync::mentioned_users(&todo.title)).collect();
         let names = self.names.of(&self.slack, mentioned).await;
-        let sources = BTreeMap::new();
-        let ctx = Context {
-            tz: &self.zone.tz,
-            tz_name: &self.zone.name,
-            default_time: self.zone.default_time,
-            now_ms: Timestamp::now().as_millisecond(),
-            names: &names,
-            memory,
-            team_id: &self.team_id,
-            sources: &sources,
-            app_links: true,
+        let now_ms = Timestamp::now().as_millisecond();
+        let unknown = BTreeMap::new();
+        // The first plan only tells which to-dos get a task, so that only their messages are looked up.
+        let first = sync::plan(&todos, &tasks, &self.context(&names, memory, &unknown, now_ms));
+        let (sources, postponed) = self.sources_of(&todos, &first).await;
+        let mut plan = if sources.is_empty() {
+            first
+        } else {
+            sync::plan(&todos, &tasks, &self.context(&names, memory, &sources, now_ms))
         };
-        let plan = sync::plan(&todos, &tasks, &ctx);
+        plan.create.retain(|creation| !postponed.contains(&creation.todo_id));
         for skip in &plan.skipped {
             tracing::debug!(todo = ?skip.todo_id, task = ?skip.task_id, reason = ?skip.reason, "left alone");
         }
-        if self.dry_run {
-            return Ok(describe(&plan));
+        let mut outcome = if self.dry_run { describe(&plan) } else { self.send(&plan, remembered).await };
+        outcome.postponed = postponed.len();
+        Ok(outcome)
+    }
+
+    fn context<'a>(
+        &'a self,
+        names: &'a BTreeMap<String, String>,
+        memory: &'a BTreeMap<String, Memory>,
+        sources: &'a BTreeMap<String, Source>,
+        now_ms: i64,
+    ) -> Context<'a> {
+        Context {
+            tz: &self.zone.tz,
+            tz_name: &self.zone.name,
+            default_time: self.zone.default_time,
+            now_ms,
+            names,
+            memory,
+            team_id: &self.team_id,
+            sources,
+            app_links: self.app_links,
         }
-        Ok(self.send(&plan, remembered).await)
+    }
+
+    /// The sources of the messages whose to-dos `plan` makes a task for, by [`sync::message_key`], and the to-dos
+    /// put off: the one whose lookup Slack limited and every later to-do of a message, none of which is looked up.
+    async fn sources_of(&self, todos: &[SlackTodo], plan: &Plan) -> (BTreeMap<String, Source>, BTreeSet<String>) {
+        let by_id: BTreeMap<&str, &SlackTodo> = todos.iter().map(|todo| (todo.id.as_str(), todo)).collect();
+        let mut sources = BTreeMap::new();
+        let mut postponed = BTreeSet::new();
+        for creation in &plan.create {
+            let todo = by_id.get(creation.todo_id.as_str());
+            let message = todo.and_then(|todo| Some((todo.channel_id.as_deref()?, todo.message_ts.as_deref()?)));
+            let Some((channel_id, message_ts)) = message else { continue };
+            let key = sync::message_key(channel_id, message_ts);
+            if sources.contains_key(&key) {
+                continue;
+            }
+            if !postponed.is_empty() {
+                postponed.insert(creation.todo_id.clone());
+                continue;
+            }
+            let found = self.source_of(channel_id, message_ts).await;
+            match found {
+                Some(source) => {
+                    sources.insert(key, source);
+                }
+                None => {
+                    tracing::info!(
+                        slack_user = %self.slack_user_id,
+                        todo = %creation.todo_id,
+                        "Slack limited the lookups; the new to-dos of messages wait for the next pass",
+                    );
+                    postponed.insert(creation.todo_id.clone());
+                }
+            }
+        }
+        (sources, postponed)
+    }
+
+    /// Who wrote the message `message_ts` of `channel_id` and where, as a task names them. A part Slack does not
+    /// give, or whose lookup failed (one warning), is `None`. `None` as a whole when Slack limited either lookup: the
+    /// caller decides whether to wait or to go without.
+    pub async fn source_of(&self, channel_id: &str, message_ts: &str) -> Option<Source> {
+        let asked = self.slack.message_author(channel_id, message_ts).await;
+        let author = match asked {
+            Ok(Lookup::Found(Author::User(id))) => self.names.one(&self.slack, &id).await,
+            Ok(Lookup::Found(Author::Named(name))) => Some(name),
+            Ok(Lookup::Unknown) => None,
+            Ok(Lookup::Limited) => return None,
+            Err(report) => {
+                let slack_user = &self.slack_user_id;
+                let channel = channel_id;
+                tracing::warn!(%slack_user, %channel, error = ?report, "a message's author could not be read");
+                None
+            }
+        };
+        let labelled = self.label(channel_id).await;
+        let channel = match labelled {
+            Lookup::Found(label) => Some(label),
+            Lookup::Unknown => None,
+            Lookup::Limited => return None,
+        };
+        Some(Source { author, channel })
+    }
+
+    /// What the person calls the conversation `channel_id`: `#name`, or `@` and the other person's name for a direct
+    /// one. `Unknown` when Slack does not say, cannot name the other person, or the lookup failed (one warning).
+    async fn label(&self, channel_id: &str) -> Lookup<String> {
+        let key = (self.slack_user_id.clone(), channel_id.to_owned());
+        let cached = self.labels.known.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
+        if let Some(label) = cached {
+            return Lookup::Found(label);
+        }
+        let asked = self.slack.channel(channel_id).await;
+        let label = match asked {
+            Ok(Lookup::Found(Channel::Named(name))) => format!("#{name}"),
+            Ok(Lookup::Found(Channel::Direct(user))) => {
+                let named = self.names.one(&self.slack, &user).await;
+                let Some(name) = named else { return Lookup::Unknown };
+                format!("@{name}")
+            }
+            Ok(Lookup::Unknown) => return Lookup::Unknown,
+            Ok(Lookup::Limited) => return Lookup::Limited,
+            Err(report) => {
+                let slack_user = &self.slack_user_id;
+                tracing::warn!(%slack_user, channel = %channel_id, error = ?report, "a channel could not be named");
+                return Lookup::Unknown;
+            }
+        };
+        self.labels.known.lock().unwrap_or_else(PoisonError::into_inner).insert(key, label.clone());
+        Lookup::Found(label)
     }
 
     async fn send(&self, plan: &Plan, remembered: &mut Vec<Remembered>) -> Outcome {
@@ -200,5 +350,6 @@ fn describe(plan: &Plan) -> Outcome {
         to_opentodo: plan.pairs.iter().filter(|pair| pair.task.is_some()).count(),
         skipped: plan.skipped.len(),
         failed: 0,
+        postponed: 0,
     }
 }

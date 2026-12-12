@@ -20,7 +20,7 @@
 //!   included, so a long round does not read as a stalled loop.
 
 use crate::config::Zone;
-use crate::pass::{Names, Outcome, Remembered, Sides};
+use crate::pass::{Labels, Names, Outcome, Remembered, Sides};
 use erris::prelude::*;
 use jiff::Timestamp;
 use model::TodoUpdate;
@@ -126,6 +126,7 @@ pub struct Fleet {
     /// One full pass at a time across the service.
     passes: Semaphore,
     names: Arc<Names>,
+    labels: Arc<Labels>,
     /// Unix seconds of the last finished watch of a person or round, which `/readyz` reads.
     progress: Arc<AtomicI64>,
     clock: Clock,
@@ -139,6 +140,7 @@ impl Fleet {
             people: std::sync::Mutex::default(),
             passes: Semaphore::new(1),
             names: Arc::default(),
+            labels: Arc::default(),
             progress,
             clock,
         }
@@ -191,7 +193,9 @@ impl Fleet {
     /// The connection's clients, kept from its last piece of work unless a token changed.
     pub fn sides<'p>(&self, person: &'p mut Person, connection: &Connection) -> erris::Result<&'p Sides> {
         let current = person.held.as_ref().is_some_and(|held| {
-            held.slack_token == connection.slack_token && held.opentodo_token == connection.opentodo_token
+            held.slack_token == connection.slack_token
+                && held.opentodo_token == connection.opentodo_token
+                && held.sides.app_links == connection.app_links
         });
         if !current {
             person.held = Some(self.build(connection)?);
@@ -205,10 +209,13 @@ impl Fleet {
         let sides = Sides {
             slack: slack::Client::new(&settings.slack_api_url, &connection.slack_token)?,
             opentodo: opentodo::Client::new(&settings.opentodo_url, &connection.opentodo_token)?,
+            slack_user_id: connection.slack_user_id.clone(),
             team_id: connection.slack_team_id.clone(),
+            app_links: connection.app_links,
             zone: settings.zone.clone(),
             dry_run: settings.dry_run,
             names: Arc::clone(&self.names),
+            labels: Arc::clone(&self.labels),
         };
         Ok(Held {
             slack_token: connection.slack_token.clone(),
@@ -403,7 +410,7 @@ impl Fleet {
             memory: &memory,
             team_id: &connection.slack_team_id,
             sources: &sources,
-            app_links: true,
+            app_links: connection.app_links,
         };
         let changes = sync::push(&tasks, &paired, &ctx);
         // A to-do whose task no longer asks for anything was changed again since Slack refused it: whatever it asks

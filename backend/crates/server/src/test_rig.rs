@@ -13,6 +13,7 @@ use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use slack::Incoming;
 use sqlx::PgPool;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -42,6 +43,23 @@ pub struct World {
     pub slack_dead: bool,
     /// OpenTodo refuses a `PATCH` or `DELETE` of a task with this status.
     pub task_refusal: Option<StatusCode>,
+    /// The authors of messages by timestamp, as Slack's `conversations.history` sends a message (`{"user": "UA"}`,
+    /// `{"username": "Jira"}`); a message not here is in neither the history nor a thread.
+    pub authors: BTreeMap<String, Value>,
+    /// The timestamps whose `conversations.history` Slack answers with HTTP 429.
+    pub limited: BTreeSet<String>,
+    /// The timestamps whose `conversations.history` Slack answers `internal_error`.
+    pub failing: BTreeSet<String>,
+    /// The conversations `conversations.info` names, by id, as Slack sends them (`{"name": "general"}`); one with
+    /// `members` is a direct conversation, answered with the member who is not the asker. Any other is
+    /// `channel_not_found`.
+    pub channels: BTreeMap<String, Value>,
+    /// The names `users.info` gives, by user id; any other is `user_not_found`.
+    pub users: BTreeMap<String, String>,
+    /// The person's `app_link_schemes` as OpenTodo's export holds it: a JSON array in a string, `""` for none.
+    pub app_link_schemes: String,
+    /// OpenTodo's export fails with HTTP 500.
+    pub export_fails: bool,
     created: i64,
 }
 
@@ -51,13 +69,14 @@ fn lock(world: &Shared) -> MutexGuard<'_, World> {
     world.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A to-do Slack lists; `message` is the channel and timestamp of a saved message.
+/// A to-do Slack lists; `message` is the channel and timestamp of a saved message, whose web address is that of
+/// [`permalink`].
 pub fn todo(id: &str, status: &str, title: &str, message: Option<(&str, &str)>) -> Value {
     match message {
         Some((channel, ts)) => {
             json!({
                 "id": id, "title": title, "status": status, "date_created": 1, "source_type": "message",
-                "channel_id": channel, "message_ts": ts
+                "channel_id": channel, "message_ts": ts, "permalink": permalink(channel, ts)
             })
         }
         None => json!({ "id": id, "title": title, "status": status, "date_created": 1, "source_type": "manual" }),
@@ -70,6 +89,52 @@ pub fn task(id: &str, title: &str, origin_id: &str, completed_at: Option<i64>) -
         "id": id, "title": title, "created_at": 1, "completed_at": completed_at,
         "origin": { "kind": "import", "provider": "slack", "id": origin_id }
     })
+}
+
+/// The web address Slack gives the message `ts` of `channel`.
+pub fn permalink(channel: &str, ts: &str) -> String {
+    format!("https://x.slack.com/archives/{channel}/p{}", ts.replace('.', ""))
+}
+
+/// `conversations.history` and `conversations.replies`: the message stamped `latest`, if its author is known.
+fn messages_answer(world: &World, seen: &Seen, method: &str) -> (StatusCode, Value) {
+    let ts = seen.param("latest").unwrap_or_default();
+    if method == "conversations.history" && world.limited.contains(&ts) {
+        return (StatusCode::TOO_MANY_REQUESTS, json!({ "ok": false }));
+    }
+    if method == "conversations.history" && world.failing.contains(&ts) {
+        return (StatusCode::OK, json!({ "ok": false, "error": "internal_error" }));
+    }
+    let messages: Vec<Value> = world
+        .authors
+        .get(&ts)
+        .and_then(Value::as_object)
+        .map(|author| {
+            let mut message = author.clone();
+            message.insert("ts".to_owned(), json!(ts));
+            Value::Object(message)
+        })
+        .into_iter()
+        .collect();
+    (StatusCode::OK, json!({ "ok": true, "messages": messages }))
+}
+
+/// `conversations.info`: a direct conversation is named after its member who is not the asker.
+fn channel_answer(world: &World, seen: &Seen) -> (StatusCode, Value) {
+    let id = seen.param("channel").unwrap_or_default();
+    let Some(channel) = world.channels.get(&id) else {
+        return (StatusCode::OK, json!({ "ok": false, "error": "channel_not_found" }));
+    };
+    let asker = seen.authorization.as_deref().and_then(|bearer| bearer.strip_prefix("Bearer xoxp-secret-"));
+    let members = channel.get("members").and_then(Value::as_array);
+    let answer = match members {
+        Some(members) => {
+            let other = members.iter().filter_map(Value::as_str).find(|member| Some(*member) != asker);
+            json!({ "id": id, "is_im": true, "user": other })
+        }
+        None => channel.clone(),
+    };
+    (StatusCode::OK, json!({ "ok": true, "channel": answer }))
 }
 
 fn slack_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
@@ -98,13 +163,21 @@ fn slack_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
         }
         "chat.getPermalink" => {
             let channel = seen.param("channel").unwrap_or_default();
-            let ts = seen.param("message_ts").unwrap_or_default().replace('.', "");
-            (
-                StatusCode::OK,
-                json!({ "ok": true, "permalink": format!("https://x.slack.com/archives/{channel}/p{ts}") }),
-            )
+            let ts = seen.param("message_ts").unwrap_or_default();
+            (StatusCode::OK, json!({ "ok": true, "permalink": permalink(&channel, &ts) }))
         }
-        "users.info" => (StatusCode::OK, json!({ "ok": false, "error": "user_not_found" })),
+        "conversations.history" | "conversations.replies" => messages_answer(&world, seen, method),
+        "conversations.info" => channel_answer(&world, seen),
+        "users.info" => {
+            let id = seen.param("user").unwrap_or_default();
+            match world.users.get(&id) {
+                Some(name) => {
+                    let user = json!({ "id": id, "name": "handle", "profile": { "display_name": name } });
+                    (StatusCode::OK, json!({ "ok": true, "user": user }))
+                }
+                None => (StatusCode::OK, json!({ "ok": false, "error": "user_not_found" })),
+            }
+        }
         "chat.postMessage" => (StatusCode::OK, json!({ "ok": true, "channel": "D1", "ts": "1.2" })),
         _ => (StatusCode::NOT_FOUND, json!({ "ok": false, "error": "unknown_method" })),
     }
@@ -118,6 +191,21 @@ fn opentodo_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
     }
     if seen.path == "/api/v1/me" {
         return (StatusCode::OK, json!({ "user": { "id": "O7", "email": "new@example.com", "name": "New" } }));
+    }
+    if seen.path == "/api/v1/export" {
+        if world.export_fails {
+            return (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": { "code": "internal", "message": "down" } }));
+        }
+        let prefs = json!({ "id": "me", "app_link_schemes": world.app_link_schemes });
+        return (StatusCode::OK, json!({ "user_prefs": [prefs] }));
+    }
+    if seen.path == "/api/v1/sync" {
+        let op = seen.body.get("ops").and_then(|ops| ops.get(0));
+        let value = op.and_then(|op| op.get("value")).and_then(Value::as_str);
+        if let Some(value) = value {
+            world.app_link_schemes = value.to_owned();
+        }
+        return (StatusCode::OK, json!({ "applied": 1, "rejected": [] }));
     }
     if seen.path == "/api/v1/tasks" && seen.method == Method::POST {
         world.created += 1;
@@ -180,6 +268,13 @@ pub async fn paced_rig(cooldown: Duration, pace: Duration) -> erris::Result<Rig>
         listing_limited: false,
         slack_dead: false,
         task_refusal: None,
+        authors: BTreeMap::new(),
+        limited: BTreeSet::new(),
+        failing: BTreeSet::new(),
+        channels: BTreeMap::new(),
+        users: BTreeMap::new(),
+        app_link_schemes: String::new(),
+        export_fails: false,
         created: 0,
     }));
     let slack_world = Arc::clone(&world);
@@ -270,6 +365,17 @@ impl Rig {
     pub fn slack_calls(&self, method: &str) -> Vec<Seen> {
         let path = format!("/api/{method}");
         requests(&self.slack).into_iter().filter(|seen| seen.path == path).collect()
+    }
+
+    /// The titles of the tasks OpenTodo holds, in the order they came.
+    pub fn titles(&self) -> Vec<String> {
+        let world = self.world();
+        world.tasks.iter().filter_map(|task| task.get("title").and_then(Value::as_str)).map(str::to_owned).collect()
+    }
+
+    /// The message timestamps Slack was asked the history of, in order.
+    pub fn histories(&self) -> Vec<String> {
+        self.slack_calls("conversations.history").iter().filter_map(|seen| seen.param("latest")).collect()
     }
 
     /// The replies sent to the reply address, in order.

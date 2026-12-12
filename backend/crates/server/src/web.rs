@@ -6,8 +6,9 @@
 //! `Cookie` header, token, code, state or pending id reaches a log line.
 //!
 //! Nothing finishes a connection on its own: the page shows which Slack account is about to be joined to which
-//! OpenTodo account, and only the person's click mints the OpenTodo token and finishes. A finished connection asks
-//! for its first full pass, so the person sees their to-dos without a command.
+//! OpenTodo account, and only the person's click mints the OpenTodo token and finishes. A finished connection puts
+//! `slack` on the person's list of apps whose links OpenTodo opens (a refusal or a failure only means tasks link to the
+//! web address), then asks for its first full pass, so the person sees their to-dos without a command.
 //!
 //! | `PUBLIC_URL` | Cookies | Attributes |
 //! |---|---|---|
@@ -53,7 +54,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
-use store::{NewConnection, PendingSlack, Store};
+use store::{Connection, NewConnection, PendingSlack, Store};
 use tokio::sync::mpsc;
 
 /// Where the ingress sends this service's part of OpenTodo's origin; the page, its cookies and Slack's redirect
@@ -75,6 +76,8 @@ const STATE_BYTES: usize = 32;
 const MAX_FINISH_BODY: usize = 4096;
 /// The Slack scopes a connection cannot work without; `users:read` only names mentions and may be refused.
 const REQUIRED_SCOPES: [&str; 2] = ["todos:read", "todos:write"];
+/// The scheme of the links that open a message in the Slack app, put on the person's list in OpenTodo at connecting.
+const APP_LINK_SCHEME: &str = "slack";
 
 const TEMPLATE: &str = include_str!("../static/connect.html");
 pub const SCRIPT: &str = include_str!("../static/connect.js");
@@ -381,8 +384,8 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
     };
     // Asked before the Slack half is taken: a wrong token must not spend it.
     let asked = whose_token(&web.inner.opentodo_url, &token).await;
-    let account = match asked {
-        Ok(account) => account,
+    let (account, opentodo) = match asked {
+        Ok(asked) => asked,
         Err(report) => {
             if opentodo::dead_token(&report) {
                 tracing::info!("OpenTodo refused a token handed over to finish a connection");
@@ -416,6 +419,7 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
                 opentodo_user = %connection.opentodo_user_id,
                 "connected",
             );
+            allow_app_links(&web.inner.store, &opentodo, &connection).await;
             let asked = web.inner.connected.send(connection.slack_user_id.clone());
             if asked.is_err() {
                 tracing::warn!(slack_user = %connection.slack_user_id, "no first pass: the passes are not listening");
@@ -437,8 +441,35 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
     }
 }
 
-async fn whose_token(opentodo_url: &str, token: &str) -> erris::Result<opentodo::Account> {
-    opentodo::Client::new(opentodo_url, token)?.me().await
+/// The account `token` belongs to, and a client of OpenTodo under it.
+async fn whose_token(opentodo_url: &str, token: &str) -> erris::Result<(opentodo::Account, opentodo::Client)> {
+    let client = opentodo::Client::new(opentodo_url, token)?;
+    let account = client.me().await?;
+    Ok((account, client))
+}
+
+/// Puts `slack` on the person's list of apps whose links OpenTodo opens, so their tasks link into the Slack app, and
+/// remembers whether it is there. Nothing here fails the connection: without it, tasks link to the web address.
+async fn allow_app_links(store: &Store, opentodo: &opentodo::Client, connection: &Connection) {
+    let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+    let device = format!("slack-sync:{opentodo_user}");
+    let allowed = opentodo.allow_app_link(APP_LINK_SCHEME, &device, Timestamp::now().as_millisecond()).await;
+    let stored = match allowed {
+        Ok(true) => store.set_app_links(connection.id, true).await,
+        Ok(false) => {
+            tracing::info!(%slack_user, %opentodo_user, "OpenTodo will not open Slack links; tasks link to the web");
+            return;
+        }
+        Err(report) => Err(report),
+    };
+    if let Err(report) = stored {
+        tracing::warn!(
+            %slack_user,
+            %opentodo_user,
+            error = ?report,
+            "Slack links could not be allowed in OpenTodo; tasks link to the web",
+        );
+    }
 }
 
 /// A redirect to the page with `?slack=<outcome>`, setting `cookies`.
