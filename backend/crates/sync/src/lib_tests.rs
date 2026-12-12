@@ -12,6 +12,7 @@ use crate::{
     Skip,
     SkipReason,
     Source,
+    Template,
     Wording,
     message_key,
     plan,
@@ -25,6 +26,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, civil};
 use model::{Due, NewTask, Origin, SlackTodo, Task, TaskPatch, TodoSource, TodoStatus, TodoUpdate};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 const ZONE: &str = "Europe/Berlin";
 const TEAM: &str = "T0TEAM";
@@ -42,6 +44,8 @@ static NO_NAMES: BTreeMap<String, String> = BTreeMap::new();
 static NO_MEMORY: BTreeMap<String, Memory> = BTreeMap::new();
 /// Slack told nothing about any message.
 static NO_SOURCES: BTreeMap<String, Source> = BTreeMap::new();
+/// The standard wording.
+static STANDARD: LazyLock<Template> = LazyLock::new(Template::standard);
 
 fn ctx<'a>(tz: &'a TimeZone, memory: &'a BTreeMap<String, Memory>) -> Context<'a> {
     Context {
@@ -54,6 +58,7 @@ fn ctx<'a>(tz: &'a TimeZone, memory: &'a BTreeMap<String, Memory>) -> Context<'a
         team_id: TEAM,
         sources: &NO_SOURCES,
         app_links: true,
+        template: &STANDARD,
     }
 }
 
@@ -1024,7 +1029,7 @@ fn saved(text: &str, permalink: Option<&str>, source: Source) -> SavedMessage {
 
 /// The wording of a task in `tz` for team [`TEAM`], nobody known by name.
 fn wording(tz: &TimeZone, app_links: bool) -> Wording<'_> {
-    Wording { team_id: TEAM, names: &NO_NAMES, tz, app_links }
+    Wording { team_id: TEAM, names: &NO_NAMES, tz, app_links, template: &STANDARD }
 }
 
 /// The title and description [`task_for_message`] gives.
