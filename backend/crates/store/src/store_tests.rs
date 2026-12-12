@@ -1,7 +1,7 @@
 //! Tests of [`crate::Store`]. The `Debug` ones are pure; the rest need PostgreSQL (`just test-db`), each in a
 //! schema of its own so they run in parallel.
 
-use crate::{Connection, NewConnection, PairMemory, PendingSlack, Store, StoredPair};
+use crate::{Connection, Hook, NewConnection, PairMemory, PendingSlack, Store, StoredPair, Template};
 use aws_lc_rs::rand;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -11,6 +11,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 
 const SLACK_TOKEN: &str = "xoxp-1-secret-slack-token";
 const OPENTODO_TOKEN: &str = "ot-secret-opentodo-token";
+const WEBHOOK_SECRET: &str = "wh-secret-webhook-secret";
 
 /// The server the database tests use, set by `just test-db` and by CI.
 #[expect(clippy::disallowed_methods, reason = "the database tests take their server from the environment")]
@@ -69,7 +70,17 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
 
-/// `Debug` of everything that holds a token shows the ids and none of the tokens. Mutation: a derived `Debug`.
+fn hook(id: &str, secret: &str) -> Hook {
+    Hook { id: id.to_owned(), secret: format!("{WEBHOOK_SECRET}-{secret}") }
+}
+
+fn template(title: &str, description: &str) -> Template {
+    Template { title: title.to_owned(), description: description.to_owned() }
+}
+
+/// `Debug` of everything that holds a token or a webhook secret shows the ids and none of the credentials; a
+/// connection's shows its webhook's id. Mutation: a derived `Debug` on `Connection`, `NewConnection`,
+/// `PendingSlack` or `Hook`.
 #[test]
 fn debug_shows_no_token() -> erris::Result<()> {
     let connection = Connection {
@@ -80,7 +91,9 @@ fn debug_shows_no_token() -> erris::Result<()> {
         opentodo_user_id: "O1".to_owned(),
         opentodo_token: OPENTODO_TOKEN.to_owned(),
         app_links: false,
+        webhook: Some(hook("W1", "a")),
     };
+    be::contains!(format!("{connection:?}"), "W1")?;
     let new = new_connection("U1", "O1", "a");
     let shown = [
         format!("{connection:?}"),
@@ -89,11 +102,14 @@ fn debug_shows_no_token() -> erris::Result<()> {
         format!("{new:#?}"),
         format!("{:?}", pending("U1")),
         format!("{:#?}", pending("U1")),
+        format!("U1 {:?}", hook("W1", "a")),
+        format!("U1 {:#?}", hook("W1", "a")),
     ];
     for text in shown {
         be::contains!(text, "U1")?;
         be::sure!(!text.contains(SLACK_TOKEN), "Debug shows the Slack token: {text}")?;
         be::sure!(!text.contains(OPENTODO_TOKEN), "Debug shows the OpenTodo token: {text}")?;
+        be::sure!(!text.contains(WEBHOOK_SECRET), "Debug shows the webhook secret: {text}")?;
     }
     Ok(())
 }
@@ -233,20 +249,24 @@ async fn record_invite_keeps_one_row_per_user() -> erris::Result<()> {
     Ok(())
 }
 
-/// The tokens in the tables are not the plaintext, of a connection or of a pending sign-in. Mutation: the
-/// plaintext bound in place of the sealed value.
+/// The tokens and the webhook secret in the tables are not the plaintext, of a connection or of a pending sign-in.
+/// Mutation: the plaintext bound in place of the sealed value.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn the_tables_hold_no_plaintext_token() -> erris::Result<()> {
     let store = fresh_store().await?;
-    store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let connection = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    store.set_webhook(connection.id, Some(&hook("W1", "a"))).await?;
     store.save_pending(&pending("U2")).await?;
-    let (slack, opentodo): (Vec<u8>, Vec<u8>) =
-        sqlx::query_as("SELECT slack_token, opentodo_token FROM connection").fetch_one(&store.pool).await?;
+    let (slack, opentodo, secret): (Vec<u8>, Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT slack_token, opentodo_token, webhook_secret FROM connection")
+            .fetch_one(&store.pool)
+            .await?;
     let (waiting,): (Vec<u8>,) = sqlx::query_as("SELECT slack_token FROM pending_slack").fetch_one(&store.pool).await?;
-    for raw in [&slack, &opentodo, &waiting] {
+    for raw in [&slack, &opentodo, &secret, &waiting] {
         be::sure!(!contains_bytes(raw, SLACK_TOKEN.as_bytes()), "a table holds the Slack token in the clear")?;
         be::sure!(!contains_bytes(raw, OPENTODO_TOKEN.as_bytes()), "a table holds the OpenTodo token in the clear")?;
+        be::sure!(!contains_bytes(raw, WEBHOOK_SECRET.as_bytes()), "a table holds the webhook secret in the clear")?;
     }
     Ok(())
 }
@@ -499,5 +519,151 @@ async fn app_links_start_false_read_back_and_reset_on_reconnect() -> erris::Resu
     be::sure!(!again.app_links, "a reconnect kept app links")?;
     let found = be::some!(store.connection_by_slack_user("U1").await?)?;
     be::eq!((found.id, found.app_links), (again.id, false))?;
+    Ok(())
+}
+
+/// A connection's webhook starts `None`, reads back through every reader of a connection once set, for that connection
+/// only, and clears; its secret is bound to its id; a reconnect starts without it; a webhook finds its active owner
+/// only; two connections cannot hold one webhook id. Mutations: a column left out of a read (always `None`) or of the
+/// update, the update not filtered by id, `connection_by_webhook` not filtering `disabled_at` or looking up by the
+/// wrong column, no unique index (a second holder accepted), the conflict overwriting the first holder, the secret
+/// not bound to the webhook id, the reconnect carrying the old row's webhook over.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_webhook_reads_back_finds_its_active_owner_and_resets_on_reconnect() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    let disabled = store.upsert_connection(&new_connection("U3", "O3", "c")).await?;
+    be::none!(mine.webhook)?;
+    let webhooks = |connections: Vec<Connection>| -> Vec<(String, Option<Hook>)> {
+        connections.into_iter().map(|c| (c.slack_user_id, c.webhook)).collect()
+    };
+    be::eq!(
+        webhooks(store.active_connections().await?),
+        vec![("U1".to_owned(), None), ("U2".to_owned(), None), ("U3".to_owned(), None)]
+    )?;
+
+    store.set_webhook(mine.id, Some(&hook("W1", "a"))).await?;
+    store.set_webhook(theirs.id, Some(&hook("W2", "b"))).await?;
+    store.set_webhook(disabled.id, Some(&hook("W3", "c"))).await?;
+    store.set_webhook(4242, Some(&hook("W9", "z"))).await?;
+    store.disable(disabled.id, "token_revoked").await?;
+    be::eq!(
+        webhooks(store.active_connections().await?),
+        vec![("U1".to_owned(), Some(hook("W1", "a"))), ("U2".to_owned(), Some(hook("W2", "b")))]
+    )?;
+    let found = be::some!(store.connection_by_slack_user("U1").await?)?;
+    be::eq!(found.webhook, Some(hook("W1", "a")))?;
+    let owner = be::some!(store.connection_by_webhook("W1").await?)?;
+    be::eq!((owner.id, owner.webhook), (mine.id, Some(hook("W1", "a"))))?;
+    be::eq!(owner.opentodo_token, format!("{OPENTODO_TOKEN}-a"))?;
+    let other = be::some!(store.connection_by_webhook("W2").await?)?;
+    be::eq!(other.id, theirs.id)?;
+    be::none!(store.connection_by_webhook("W3").await?)?;
+    be::none!(store.connection_by_webhook("W9").await?)?;
+    be::none!(store.connection_by_webhook("U1").await?)?;
+
+    let taken = be::err!(store.set_webhook(theirs.id, Some(&hook("W1", "x"))).await)?;
+    be::contains!(format!("{taken:?}"), "another connection holds it")?;
+    let other = be::some!(store.connection_by_slack_user("U2").await?)?;
+    be::eq!(other.webhook, Some(hook("W2", "b")))?;
+    let owner = be::some!(store.connection_by_webhook("W1").await?)?;
+    be::eq!((owner.id, owner.webhook), (mine.id, Some(hook("W1", "a"))))?;
+
+    sqlx::query("UPDATE connection SET webhook_id = 'W5' WHERE id = $1").bind(theirs.id).execute(&store.pool).await?;
+    let moved = be::err!(store.connection_by_webhook("W5").await)?;
+    let said = format!("{moved:?}");
+    be::contains!(said, &format!("connection {}", theirs.id))?;
+    be::sure!(!said.contains(WEBHOOK_SECRET), "the error shows the webhook secret: {said}")?;
+
+    store.set_webhook(theirs.id, None).await?;
+    let other = be::some!(store.connection_by_slack_user("U2").await?)?;
+    be::none!(other.webhook)?;
+    be::none!(store.connection_by_webhook("W5").await?)?;
+    be::eq!(count(&store, "SELECT count(*) FROM connection WHERE webhook_secret IS NOT NULL").await?, 2)?;
+
+    let again = store.upsert_connection(&new_connection("U1", "O1", "d")).await?;
+    be::none!(again.webhook)?;
+    let found = be::some!(store.connection_by_slack_user("U1").await?)?;
+    be::eq!((found.id, found.webhook), (again.id, None))?;
+    be::none!(store.connection_by_webhook("W1").await?)?;
+    Ok(())
+}
+
+/// A person's template is none at first, reads back once set, is replaced in place and removed; it survives a
+/// reconnect; it is keyed by team and user together, so neither another person nor the same user id in another team
+/// sees it. Mutations: a plain insert (a conflict error on replace), a column left out of the update on conflict, the
+/// read or the delete not filtered by both keys, the template tied to the connection row (gone with a reconnect).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_template_belongs_to_its_person_and_survives_a_reconnect() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    be::none!(store.template("T1", "U1").await?)?;
+
+    store.set_template("T1", "U1", Some(&template("Mine {title}", "From {link}"))).await?;
+    store.set_template("T1", "U2", Some(&template("Theirs", "Theirs too"))).await?;
+    be::eq!(store.template("T1", "U1").await?, Some(template("Mine {title}", "From {link}")))?;
+    be::none!(store.template("T2", "U1").await?)?;
+
+    store.set_template("T1", "U1", Some(&template("Renamed", "Reworded"))).await?;
+    be::eq!(store.template("T1", "U1").await?, Some(template("Renamed", "Reworded")))?;
+    be::eq!(count(&store, "SELECT count(*) FROM task_template").await?, 2)?;
+
+    store.upsert_connection(&new_connection("U1", "O1", "b")).await?;
+    be::eq!(store.template("T1", "U1").await?, Some(template("Renamed", "Reworded")))?;
+
+    store.set_template("T2", "U1", None).await?;
+    be::eq!(store.template("T1", "U1").await?, Some(template("Renamed", "Reworded")))?;
+    store.set_template("T1", "U1", None).await?;
+    store.set_template("T1", "U1", None).await?;
+    be::none!(store.template("T1", "U1").await?)?;
+    be::eq!(store.template("T1", "U2").await?, Some(template("Theirs", "Theirs too")))?;
+    Ok(())
+}
+
+/// A task's pair is found within its connection only; an unknown task or connection is `None`; a task paired with
+/// two to-dos is an error naming it; forgetting the pairs of a connection removes those only and counts them.
+/// Mutations: the lookup not filtered by connection or by task, the to-do id read in place of the task id, the
+/// ambiguity resolved by picking one, the delete not filtered by connection, the count not returned (always 0).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_pair_is_found_by_its_task_and_pairs_are_forgotten_per_connection() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(60) }).await?;
+    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }).await?;
+    store.remember_pair(theirs.id, "Td9", "task-1", PairMemory { done: true, due: Some(120) }).await?;
+
+    let pair = |todo: &str, task: &str, memory: PairMemory| {
+        StoredPair { todo_id: todo.to_owned(), task_id: task.to_owned(), memory }
+    };
+    be::eq!(
+        store.pair_by_task(mine.id, "task-1").await?,
+        Some(pair("Td1", "task-1", PairMemory { done: false, due: Some(60) }))
+    )?;
+    be::eq!(
+        store.pair_by_task(mine.id, "task-2").await?,
+        Some(pair("Td2", "task-2", PairMemory { done: true, due: None }))
+    )?;
+    be::eq!(
+        store.pair_by_task(theirs.id, "task-1").await?,
+        Some(pair("Td9", "task-1", PairMemory { done: true, due: Some(120) }))
+    )?;
+    be::none!(store.pair_by_task(theirs.id, "task-2").await?)?;
+    be::none!(store.pair_by_task(mine.id, "Td1").await?)?;
+    be::none!(store.pair_by_task(4242, "task-1").await?)?;
+
+    store.remember_pair(mine.id, "Td3", "task-1", PairMemory { done: false, due: None }).await?;
+    let twice = be::err!(store.pair_by_task(mine.id, "task-1").await)?;
+    be::contains!(format!("{twice:?}"), &format!("task task-1 of connection {}", mine.id))?;
+
+    be::eq!(store.forget_pairs(mine.id).await?, 3)?;
+    be::empty!(store.pairs(mine.id).await?)?;
+    be::eq!(store.pairs(theirs.id).await?, vec![pair("Td9", "task-1", PairMemory { done: true, due: Some(120) })])?;
+    be::eq!(store.forget_pairs(mine.id).await?, 0)?;
+    be::eq!(store.forget_pairs(4242).await?, 0)?;
     Ok(())
 }

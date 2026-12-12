@@ -10,6 +10,10 @@
 //! - What Slack said about each to-do on the last pass belongs to its connection: a replaced connection takes its
 //!   pairs with it, so a reconnect starts with no memory and the sync merges each pair as if it had never seen it.
 //!   Whether the person's links open in the Slack app is forgotten alike: a reconnect starts without.
+//! - A connection owns at most one OpenTodo webhook, and one webhook belongs to one connection at most. Its secret is
+//!   sealed like the tokens, bound to the webhook's id. A reconnect starts without a webhook.
+//! - A person's task template belongs to the person (Slack team and user), not to a connection row: a reconnect
+//!   keeps it.
 
 mod seal;
 #[cfg(test)]
@@ -40,10 +44,11 @@ const MAX_REASON_CHARS: usize = 500;
 const CONNECTION_SLACK_TOKEN: &str = "connection.slack_token";
 const CONNECTION_OPENTODO_TOKEN: &str = "connection.opentodo_token";
 const PENDING_SLACK_TOKEN: &str = "pending_slack.slack_token";
+const CONNECTION_WEBHOOK_SECRET: &str = "connection.webhook_secret";
 
 /// A `connection` row as read: id, Slack user, Slack team, sealed Slack token, OpenTodo user, sealed OpenTodo token,
-/// whether app links open.
-type ConnectionRow = (i64, String, String, Vec<u8>, String, Vec<u8>, bool);
+/// whether app links open, webhook id, sealed webhook secret.
+type ConnectionRow = (i64, String, String, Vec<u8>, String, Vec<u8>, bool, Option<String>, Option<Vec<u8>>);
 
 /// One person's connection, with both tokens opened for the caller.
 pub struct Connection {
@@ -56,9 +61,12 @@ pub struct Connection {
     /// Whether OpenTodo opens this person's links into the Slack app. A new connection, a reconnect too, starts
     /// without.
     pub app_links: bool,
+    /// The connection's OpenTodo webhook, its secret opened. A new connection, a reconnect too, starts without.
+    pub webhook: Option<Hook>,
 }
 
-/// Shows the ids only: the tokens stay out of every log line and error that prints a connection.
+/// Shows the ids only: the tokens and the webhook's secret stay out of every log line and error that prints a
+/// connection.
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection")
@@ -66,8 +74,31 @@ impl std::fmt::Debug for Connection {
             .field("slack_user_id", &self.slack_user_id)
             .field("slack_team_id", &self.slack_team_id)
             .field("opentodo_user_id", &self.opentodo_user_id)
+            .field("webhook", &self.webhook)
             .finish_non_exhaustive()
     }
+}
+
+/// The OpenTodo webhook of a connection. `Debug` shows the id only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Hook {
+    pub id: String,
+    /// A credential: sealed in the table, bound to the webhook's id.
+    pub secret: String,
+}
+
+/// Shows the id only: the secret stays out of every log line and error that prints it.
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hook").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+/// A person's own wording of their tasks, in place of the standard one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Template {
+    pub title: String,
+    pub description: String,
 }
 
 /// A connection to keep: both halves of a finished sign-in.
@@ -272,6 +303,7 @@ impl Store {
             opentodo_user_id: new.opentodo_user_id.clone(),
             opentodo_token: new.opentodo_token.clone(),
             app_links,
+            webhook: None,
         })
     }
 
@@ -280,8 +312,8 @@ impl Store {
     /// stays in the table, untouched, for ops to repair.
     pub async fn active_connections(&self) -> erris::Result<Vec<Connection>> {
         let rows: Vec<ConnectionRow> = sqlx::query_as(
-            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links \
-             FROM connection WHERE disabled_at IS NULL ORDER BY created_at, id",
+            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links, \
+             webhook_id, webhook_secret FROM connection WHERE disabled_at IS NULL ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await
@@ -311,8 +343,8 @@ impl Store {
     /// not that they never connected.
     pub async fn connection_by_slack_user(&self, slack_user_id: &str) -> erris::Result<Option<Connection>> {
         let row: Option<ConnectionRow> = sqlx::query_as(
-            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links \
-             FROM connection WHERE slack_user_id = $1 AND disabled_at IS NULL",
+            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links, \
+             webhook_id, webhook_secret FROM connection WHERE slack_user_id = $1 AND disabled_at IS NULL",
         )
         .bind(slack_user_id)
         .fetch_optional(&self.pool)
@@ -324,9 +356,38 @@ impl Store {
         }
     }
 
-    /// A `connection` row with both tokens opened; the error names the row and the column, never a token.
+    /// The active connection that owns an OpenTodo webhook, tokens and secret opened; `None` when no connection owns
+    /// it or its owner is disabled. A row whose token or secret does not open is an error naming the row, never a
+    /// credential.
+    pub async fn connection_by_webhook(&self, webhook_id: &str) -> erris::Result<Option<Connection>> {
+        let row: Option<ConnectionRow> = sqlx::query_as(
+            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links, \
+             webhook_id, webhook_secret FROM connection WHERE webhook_id = $1 AND disabled_at IS NULL",
+        )
+        .bind(webhook_id)
+        .fetch_optional(&self.pool)
+        .await
+        .wrap_report(format_args!("reading the connection of webhook {webhook_id}"))?;
+        match row {
+            Some(row) => self.open_connection(row).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// A `connection` row with both tokens and the webhook's secret opened; the error names the row and the column,
+    /// never a credential. The webhook is `Some` only when both its id and its secret are set.
     fn open_connection(&self, row: ConnectionRow) -> erris::Result<Connection> {
-        let (id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links) = row;
+        let (
+            id,
+            slack_user_id,
+            slack_team_id,
+            slack_token,
+            opentodo_user_id,
+            opentodo_token,
+            app_links,
+            webhook_id,
+            webhook_secret,
+        ) = row;
         let slack_token = self
             .sealer
             .open(&aad(CONNECTION_SLACK_TOKEN, &slack_user_id), &slack_token)
@@ -335,7 +396,26 @@ impl Store {
             .sealer
             .open(&aad(CONNECTION_OPENTODO_TOKEN, &opentodo_user_id), &opentodo_token)
             .wrap_report(format_args!("connection {id}: opentodo_token"))?;
-        Ok(Connection { id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links })
+        let webhook = match (webhook_id, webhook_secret) {
+            (Some(hook_id), Some(sealed)) => {
+                let secret = self
+                    .sealer
+                    .open(&aad(CONNECTION_WEBHOOK_SECRET, &hook_id), &sealed)
+                    .wrap_report(format_args!("connection {id}: webhook_secret"))?;
+                Some(Hook { id: hook_id, secret })
+            }
+            _ => None,
+        };
+        Ok(Connection {
+            id,
+            slack_user_id,
+            slack_team_id,
+            slack_token,
+            opentodo_user_id,
+            opentodo_token,
+            app_links,
+            webhook,
+        })
     }
 
     /// Stops syncing a connection and keeps why (e.g. a revoked token), cut to 500 characters. The first reason
@@ -362,6 +442,92 @@ impl Store {
             .execute(&self.pool)
             .await
             .wrap_report(format_args!("remembering whether app links open for connection {connection_id}"))?;
+        Ok(())
+    }
+
+    /// Stores the connection's OpenTodo webhook, its secret sealed, in place of any it had; `None` clears it. An
+    /// unknown connection id changes nothing and is not an error. A webhook id another connection already holds is an
+    /// error saying so, and nothing is written.
+    pub async fn set_webhook(&self, connection_id: i64, hook: Option<&Hook>) -> erris::Result<()> {
+        let (webhook_id, webhook_secret) = match hook {
+            Some(hook) => {
+                let sealed = self.sealer.seal(&aad(CONNECTION_WEBHOOK_SECRET, &hook.id), &hook.secret)?;
+                (Some(hook.id.as_str()), Some(sealed))
+            }
+            None => (None, None),
+        };
+        let written = sqlx::query("UPDATE connection SET webhook_id = $2, webhook_secret = $3 WHERE id = $1")
+            .bind(connection_id)
+            .bind(webhook_id)
+            .bind(webhook_secret)
+            .execute(&self.pool)
+            .await;
+        let held_elsewhere = written
+            .as_ref()
+            .err()
+            .and_then(sqlx::Error::as_database_error)
+            .is_some_and(|error| error.is_unique_violation());
+        let context = match webhook_id {
+            Some(webhook_id) if held_elsewhere => {
+                format!("storing webhook {webhook_id} of connection {connection_id}: another connection holds it")
+            }
+            Some(webhook_id) => format!("storing webhook {webhook_id} of connection {connection_id}"),
+            None => format!("clearing the webhook of connection {connection_id}"),
+        };
+        written.wrap_report(context)?;
+        Ok(())
+    }
+
+    /// The person's own wording of their tasks; `None` when they keep the standard one.
+    pub async fn template(&self, slack_team_id: &str, slack_user_id: &str) -> erris::Result<Option<Template>> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT title, description FROM task_template WHERE slack_team_id = $1 AND slack_user_id = $2",
+        )
+        .bind(slack_team_id)
+        .bind(slack_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .wrap_report(format_args!("reading the task template of Slack user {slack_user_id} of team {slack_team_id}"))?;
+        Ok(row.map(|(title, description)| Template { title, description }))
+    }
+
+    /// Stores (insert or replace) the person's template; `None` removes it (back to the standard wording). Removing
+    /// a template the person does not have changes nothing and is not an error.
+    pub async fn set_template(
+        &self,
+        slack_team_id: &str,
+        slack_user_id: &str,
+        template: Option<&Template>,
+    ) -> erris::Result<()> {
+        match template {
+            Some(template) => {
+                sqlx::query(
+                    "INSERT INTO task_template (slack_team_id, slack_user_id, title, description) \
+                     VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (slack_team_id, slack_user_id) DO UPDATE SET title = EXCLUDED.title, \
+                     description = EXCLUDED.description, updated_at = now()",
+                )
+                .bind(slack_team_id)
+                .bind(slack_user_id)
+                .bind(&template.title)
+                .bind(&template.description)
+                .execute(&self.pool)
+                .await
+                .wrap_report(format_args!(
+                    "storing the task template of Slack user {slack_user_id} of team {slack_team_id}"
+                ))?;
+            }
+            None => {
+                sqlx::query("DELETE FROM task_template WHERE slack_team_id = $1 AND slack_user_id = $2")
+                    .bind(slack_team_id)
+                    .bind(slack_user_id)
+                    .execute(&self.pool)
+                    .await
+                    .wrap_report(format_args!(
+                        "removing the task template of Slack user {slack_user_id} of team {slack_team_id}"
+                    ))?;
+            }
+        }
         Ok(())
     }
 
@@ -425,6 +591,42 @@ impl Store {
             .map(|(todo_id, task_id, done, due)| StoredPair { todo_id, task_id, memory: PairMemory { done, due } })
             .collect();
         Ok(pairs)
+    }
+
+    /// The remembered pair of one task of a connection; `None` when the connection has none for it or does not exist.
+    /// A task paired with more than one to-do of the connection is an error naming the task and the connection: the
+    /// caller cannot tell which to-do it stands for.
+    pub async fn pair_by_task(&self, connection_id: i64, task_id: &str) -> erris::Result<Option<StoredPair>> {
+        let rows: Vec<(String, String, bool, Option<i64>)> = sqlx::query_as(
+            "SELECT todo_id, task_id, slack_done, slack_due FROM pair WHERE connection_id = $1 AND task_id = $2 \
+             ORDER BY todo_id LIMIT 2",
+        )
+        .bind(connection_id)
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await
+        .wrap_report(format_args!("reading the pair of task {task_id} of connection {connection_id}"))?;
+        if rows.len() > 1 {
+            return Err(erris::report!(
+                "task {task_id} of connection {connection_id} is paired with more than one to-do"
+            ));
+        }
+        let pair = rows
+            .into_iter()
+            .next()
+            .map(|(todo_id, task_id, done, due)| StoredPair { todo_id, task_id, memory: PairMemory { done, due } });
+        Ok(pair)
+    }
+
+    /// Forgets every remembered pair of a connection and answers how many there were; zero for a connection that has
+    /// none or does not exist. The tasks and to-dos themselves are untouched.
+    pub async fn forget_pairs(&self, connection_id: i64) -> erris::Result<u64> {
+        let deleted = sqlx::query("DELETE FROM pair WHERE connection_id = $1")
+            .bind(connection_id)
+            .execute(&self.pool)
+            .await
+            .wrap_report(format_args!("forgetting the pairs of connection {connection_id}"))?;
+        Ok(deleted.rows_affected())
     }
 
     /// Remembers what Slack said about a to-do and which task it is paired with; a second call for the same to-do of
