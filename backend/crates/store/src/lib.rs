@@ -672,17 +672,6 @@ impl Store {
         Ok(pair)
     }
 
-    /// Forgets every remembered pair of a connection and answers how many there were; zero for a connection that has
-    /// none or does not exist. The tasks and to-dos themselves are untouched.
-    pub async fn forget_pairs(&self, connection_id: i64) -> erris::Result<u64> {
-        let deleted = sqlx::query("DELETE FROM pair WHERE connection_id = $1")
-            .bind(connection_id)
-            .execute(&self.pool)
-            .await
-            .wrap_report(format_args!("forgetting the pairs of connection {connection_id}"))?;
-        Ok(deleted.rows_affected())
-    }
-
     /// Remembers what Slack said about a to-do and which task it is paired with; a second call for the same to-do of
     /// the same connection replaces the first (the task id too). A connection id that does not exist is an error
     /// saying so, and nothing is written: a pair never outlives or precedes its connection.

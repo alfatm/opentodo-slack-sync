@@ -693,12 +693,11 @@ async fn a_template_belongs_to_its_person_and_survives_a_reconnect() -> erris::R
 }
 
 /// A task's pair is found within its connection only; an unknown task or connection is `None`; a task paired with
-/// two to-dos is an error naming it; forgetting the pairs of a connection removes those only and counts them.
-/// Mutations: the lookup not filtered by connection or by task, the to-do id read in place of the task id, the
-/// ambiguity resolved by picking one, the delete not filtered by connection, the count not returned (always 0).
+/// two to-dos is an error naming it. Mutations: the lookup not filtered by connection or by task, the to-do id read in
+/// place of the task id, the ambiguity resolved by picking one.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
-async fn a_pair_is_found_by_its_task_and_pairs_are_forgotten_per_connection() -> erris::Result<()> {
+async fn a_pair_is_found_by_its_task_within_its_connection() -> erris::Result<()> {
     let store = fresh_store().await?;
     let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
     let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
@@ -728,11 +727,5 @@ async fn a_pair_is_found_by_its_task_and_pairs_are_forgotten_per_connection() ->
     store.remember_pair(mine.id, "Td3", "task-1", PairMemory { done: false, due: None }).await?;
     let twice = be::err!(store.pair_by_task(mine.id, "task-1").await)?;
     be::contains!(format!("{twice:?}"), &format!("task task-1 of connection {}", mine.id))?;
-
-    be::eq!(store.forget_pairs(mine.id).await?, 3)?;
-    be::empty!(store.pairs(mine.id).await?)?;
-    be::eq!(store.pairs(theirs.id).await?, vec![pair("Td9", "task-1", PairMemory { done: true, due: Some(120) })])?;
-    be::eq!(store.forget_pairs(mine.id).await?, 0)?;
-    be::eq!(store.forget_pairs(4242).await?, 0)?;
     Ok(())
 }
