@@ -6,6 +6,9 @@
 //! - A full pass lists the person's Slack to-dos, and Slack counts that listing against the whole app, not the
 //!   person: one person's passes start at least the cooldown apart, and the whole service runs one full pass at a
 //!   time; the others queue. A pass that takes longer than 3 minutes is given up.
+//! - With webhooks on, a delivery of OpenTodo sends Slack what its one task asks for, read as it is now
+//!   ([`Fleet::push_task`]), and the watch is the safety net: each round first keeps every person's webhook as
+//!   `HOOKS_URL` asks, so one OpenTodo switched off or the person deleted comes back within a round.
 //! - The watch never lists Slack: it reads OpenTodo, which is cheap, and sends Slack only what people changed on
 //!   tasks it remembers a to-do for. A person with nothing remembered costs no request.
 //! - The memory of a pair is written only for what Slack took: remembered after a refusal, the next full pass would
@@ -23,7 +26,7 @@ use crate::config::Zone;
 use crate::pass::{Labels, Names, Outcome, Remembered, Sides, TEMPLATE};
 use erris::prelude::*;
 use jiff::Timestamp;
-use model::TodoUpdate;
+use model::{Task, TodoUpdate};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
@@ -52,6 +55,17 @@ pub struct Settings {
     pub dry_run: bool,
     /// The shortest time between the starts of two full passes of one person.
     pub cooldown: Duration,
+    /// `HOOKS_URL`: each watch round keeps every person's OpenTodo webhook pointed here; `None` removes them.
+    pub hooks_url: Option<String>,
+}
+
+/// Which tasks a push reads from OpenTodo.
+#[derive(Clone, Copy)]
+enum Read<'a> {
+    /// Every task of the person: the watch.
+    All,
+    /// The one task a webhook delivery named, as it is now.
+    One(&'a str),
 }
 
 /// The monotonic time the cooldown is read on. Tests move it forward instead of waiting.
@@ -313,10 +327,16 @@ impl Fleet {
             }
         };
         self.forget_all_but(&connections);
+        let mut private_target_said = false;
         for connection in &connections {
             let held = self.person_now(connection.id);
             match held {
-                Some(mut person) => self.watch_one(store, connection, &mut person).await,
+                Some(mut person) => {
+                    let kept = self.keep_hook(store, connection, &mut person, &mut private_target_said).await;
+                    if kept {
+                        self.watch_one(store, connection, &mut person).await;
+                    }
+                }
                 None => {
                     let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
                     tracing::debug!(%slack_user, %opentodo_user, "busy with other work; watched next round");
@@ -335,6 +355,51 @@ impl Fleet {
         });
     }
 
+    /// Keeps the person's OpenTodo webhook as `HOOKS_URL` asks, before their watch. `false` when OpenTodo refused the
+    /// token as dead: that is counted, and the watch of this round is skipped, so one round counts once. Any other
+    /// failure is a warning and the watch goes on; OpenTodo refusing `HOOKS_URL` as a private address is said once
+    /// per round, `private_target_said` keeping count.
+    async fn keep_hook(
+        &self,
+        store: &Store,
+        connection: &Connection,
+        person: &mut Person,
+        private_target_said: &mut bool,
+    ) -> bool {
+        let hooks_url = self.settings.hooks_url.as_deref();
+        if hooks_url.is_none() && connection.webhook.is_none() {
+            return true;
+        }
+        let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+        let built = self.sides(person, connection);
+        let sides = match built {
+            Ok(sides) => sides,
+            Err(report) => {
+                tracing::warn!(%slack_user, %opentodo_user, error = ?report, "the clients could not start");
+                return true;
+            }
+        };
+        let kept = crate::hooks::ensure(store, &sides.opentodo, connection, hooks_url).await;
+        let Err(report) = kept else { return true };
+        if opentodo::dead_token(&report) {
+            self.settle(store, connection, person, Verdict::Dead { reason: OPENTODO_DEAD, report }).await;
+            return false;
+        }
+        if crate::hooks::private_target(&report) {
+            if !*private_target_said {
+                *private_target_said = true;
+                tracing::warn!(
+                    hooks_url,
+                    error = ?report,
+                    "OpenTodo refuses HOOKS_URL as a private address; the watch carries the changes meanwhile",
+                );
+            }
+            return true;
+        }
+        tracing::warn!(%slack_user, %opentodo_user, error = ?report, "the webhook could not be kept; tried next round");
+        true
+    }
+
     async fn watch_one(&self, store: &Store, connection: &Connection, person: &mut Person) {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let loaded = store.pairs(connection.id).await;
@@ -348,9 +413,30 @@ impl Fleet {
         if pairs.is_empty() {
             return;
         }
+        self.push_settled(store, connection, person, &pairs, Read::All).await;
+    }
+
+    /// Sends Slack what the one task of `pair` asks for, read from OpenTodo as it is now, as the watch would for it,
+    /// and settles the verdict as the watch does. The person must be held by the caller. A task OpenTodo no longer
+    /// has is left alone, as the watch leaves a paired task missing from the list; an update Slack refused before
+    /// for another to-do stays refused.
+    pub async fn push_task(&self, store: &Store, connection: &Connection, person: &mut Person, pair: &StoredPair) {
+        let pairs = std::slice::from_ref(pair);
+        self.push_settled(store, connection, person, pairs, Read::One(&pair.task_id)).await;
+    }
+
+    async fn push_settled(
+        &self,
+        store: &Store,
+        connection: &Connection,
+        person: &mut Person,
+        pairs: &[StoredPair],
+        read: Read<'_>,
+    ) {
+        let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let mut refused = std::mem::take(&mut person.refused);
         let timed =
-            tokio::time::timeout(PASS_TIMEOUT, self.push(store, connection, person, &pairs, &mut refused)).await;
+            tokio::time::timeout(PASS_TIMEOUT, self.push(store, connection, person, pairs, read, &mut refused)).await;
         person.refused = refused;
         let verdict = timed.unwrap_or_else(|_| {
             tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "watch given up, too slow");
@@ -359,15 +445,14 @@ impl Fleet {
         self.settle(store, connection, person, verdict).await;
     }
 
-    /// Sends Slack what the person changed on remembered tasks, and remembers each change Slack took. An update Slack
-    /// refused for good goes into `refused` and is not sent again while the task asks for the same; a failure that
-    /// may pass leaves that to-do to the next round, and a rate limit the rest of this person's changes with it.
+    /// Reads the tasks `read` names, then sends Slack what they ask for the pairs ([`Fleet::send`]).
     async fn push(
         &self,
         store: &Store,
         connection: &Connection,
         person: &mut Person,
         pairs: &[StoredPair],
+        read: Read<'_>,
         refused: &mut BTreeMap<String, TodoUpdate>,
     ) -> Verdict {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
@@ -379,17 +464,38 @@ impl Fleet {
                 return Verdict::Other;
             }
         };
-        let listed = sides.opentodo.list_tasks().await;
-        let tasks = match listed {
+        let fetched = match read {
+            Read::All => sides.opentodo.list_tasks().await,
+            Read::One(task_id) => sides.opentodo.task(task_id).await.map(|task| task.into_iter().collect()),
+        };
+        let tasks = match fetched {
             Ok(tasks) => tasks,
             Err(report) => {
                 if opentodo::dead_token(&report) {
                     return Verdict::Dead { reason: OPENTODO_DEAD, report };
                 }
-                tracing::warn!(%slack_user, %opentodo_user, error = ?report, "listing the tasks failed; no watch");
+                tracing::warn!(%slack_user, %opentodo_user, error = ?report, "reading the tasks failed; nothing sent");
                 return Verdict::Other;
             }
         };
+        self.send(store, connection, sides, &tasks, pairs, refused).await
+    }
+
+    /// Sends Slack what `tasks` ask for `pairs`, and remembers each change Slack took. A pair whose task is not in
+    /// `tasks` is left alone. An update Slack refused for good goes into `refused` and is not sent again while the
+    /// task asks for the same; only the entries of these pairs' to-dos are let go when their task no longer asks for
+    /// it. A failure that may pass leaves that to-do to the next round, and a rate limit the rest of these changes
+    /// with it.
+    async fn send(
+        &self,
+        store: &Store,
+        connection: &Connection,
+        sides: &Sides,
+        tasks: &[Task],
+        pairs: &[StoredPair],
+        refused: &mut BTreeMap<String, TodoUpdate>,
+    ) -> Verdict {
+        let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let paired: Vec<sync::Paired> = pairs
             .iter()
             .map(|pair| {
@@ -413,10 +519,13 @@ impl Fleet {
             app_links: connection.app_links,
             template: &TEMPLATE,
         };
-        let changes = sync::push(&tasks, &paired, &ctx);
+        let changes = sync::push(tasks, &paired, &ctx);
         // A to-do whose task no longer asks for anything was changed again since Slack refused it: whatever it asks
-        // for next is sent.
-        refused.retain(|todo, _| changes.iter().any(|change| change.todo_id == *todo));
+        // for next is sent. The to-dos of other pairs were not looked at, and keep theirs.
+        refused.retain(|todo, _| {
+            let looked_at = pairs.iter().any(|pair| pair.todo_id == *todo);
+            !looked_at || changes.iter().any(|change| change.todo_id == *todo)
+        });
         for change in changes {
             let (todo, task) = (&change.todo_id, &change.task_id);
             let Some(update) = &change.slack else { continue };

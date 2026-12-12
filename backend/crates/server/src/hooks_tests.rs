@@ -1,0 +1,363 @@
+//! Tests of the webhook listener, its worker and [`crate::hooks::ensure`], against the stateful stand-ins of
+//! [`crate::test_rig`] and a store of their own (`just test-db`).
+
+use crate::hooks::{EVENTS, Receiver, Work, ensure, path_of, router, work};
+use crate::test_rig::{Rig, UpdateAnswer, hooks_rig, rig, task};
+use crate::test_support::{browser, requests, serve};
+use aws_lc_rs::hmac;
+use axum::http::StatusCode;
+use erris::be;
+use erris::prelude::*;
+use jiff::Timestamp;
+use serde_json::{Value, json};
+use std::time::Duration;
+use store::{Connection, Hook, PairMemory};
+use tokio::sync::{mpsc, watch};
+
+const PATH: &str = "/api/slack-sync/hooks/opentodo";
+const HOOKS_URL: &str = "https://todo.example.com/api/slack-sync/hooks/opentodo";
+const SECRET: &str = "whsec_test-secret";
+const PENDING: PairMemory = PairMemory { done: false, due: None };
+const DONE: PairMemory = PairMemory { done: true, due: None };
+
+/// `v1=` and the lower-case hex of HMAC-SHA256 with `secret` over `"{timestamp}.{body}"`, as OpenTodo signs.
+fn sign(secret: &str, timestamp: &str, body: &str) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = hmac::sign(&key, format!("{timestamp}.{body}").as_bytes());
+    let hex: String = tag.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("v1={hex}")
+}
+
+/// A delivery's body: `event` about `task_id`, the task's copy in the payload completed.
+fn body(id: &str, event: &str, task_id: &str) -> String {
+    let data = json!({ "task": { "id": task_id, "completed_at": 5 } });
+    json!({ "version": 1, "id": id, "event": event, "data": data }).to_string()
+}
+
+/// The listener of a connection `U1`–`O1` that owns the webhook `w1`, its queue held by the test.
+struct Hooked {
+    rig: Rig,
+    connection: Connection,
+    base: String,
+    deliveries: mpsc::Receiver<Work>,
+    _stop: watch::Sender<bool>,
+    client: reqwest::Client,
+}
+
+async fn hooked(capacity: usize) -> erris::Result<Hooked> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    rig.store.set_webhook(connection.id, Some(&Hook { id: "w1".to_owned(), secret: SECRET.to_owned() })).await?;
+    let (queue, deliveries) = mpsc::channel(capacity);
+    let (stop, stopped) = watch::channel(false);
+    let base = serve(router(PATH, Receiver::new(rig.store.clone(), queue, stopped))).await?;
+    Ok(Hooked { rig, connection, base, deliveries, _stop: stop, client: browser()? })
+}
+
+impl Hooked {
+    /// Posts `body` to `path` with `headers`: the status and the body of the answer.
+    async fn post_to(&self, path: &str, headers: &[(&str, String)], body: &str) -> erris::Result<(u16, String)> {
+        let mut request = self.client.post(format!("{}{path}", self.base)).body(body.to_owned());
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let answer = request.send().await?;
+        let status = answer.status().as_u16();
+        Ok((status, answer.text().await?))
+    }
+
+    /// Posts `body` signed with `secret` at `timestamp` for the webhook `webhook`.
+    async fn post(&self, webhook: &str, secret: &str, timestamp: i64, body: &str) -> erris::Result<(u16, String)> {
+        let timestamp = timestamp.to_string();
+        let headers = [
+            ("x-opentodo-webhook", webhook.to_owned()),
+            ("x-opentodo-timestamp", timestamp.clone()),
+            ("x-opentodo-signature", sign(secret, &timestamp, body)),
+        ];
+        self.post_to(PATH, &headers, body).await
+    }
+
+    /// Delivers `event` of `task_id` as OpenTodo would, now: the status of the answer.
+    async fn deliver(&self, id: &str, event: &str, task_id: &str) -> erris::Result<u16> {
+        let (status, _) = self.post("w1", SECRET, Timestamp::now().as_second(), &body(id, event, task_id)).await?;
+        Ok(status)
+    }
+
+    /// Works every delivery queued to the end, through the worker as the service runs it.
+    async fn work_all(self) -> erris::Result<Rig> {
+        let (stop, stopped) = watch::channel(false);
+        let fleet = std::sync::Arc::clone(&self.rig.fleet);
+        let worker =
+            tokio::spawn(work(fleet, self.rig.store.clone(), self.deliveries, stopped, Duration::from_secs(5)));
+        stop.send_replace(true);
+        worker.await?;
+        Ok(self.rig)
+    }
+}
+
+/// The requests OpenTodo received for `path` with `GET`.
+fn gets(rig: &Rig, path: &str) -> usize {
+    requests(&rig.opentodo).iter().filter(|seen| seen.method == reqwest::Method::GET && seen.path == path).count()
+}
+
+/// The `(todo_id, status)` of every `todos.update` Slack received, in order.
+fn updates(rig: &Rig) -> Vec<(String, String)> {
+    let field = |seen: &crate::test_support::Seen, name: &str| {
+        seen.body.get(name).and_then(Value::as_str).unwrap_or_default().to_owned()
+    };
+    rig.slack_calls("todos.update").iter().map(|seen| (field(seen, "todo_id"), field(seen, "status"))).collect()
+}
+
+fn update(todo_id: &str, status: &str) -> (String, String) {
+    (todo_id.to_owned(), status.to_owned())
+}
+
+/// Sets `field` of the webhook `id` OpenTodo holds.
+fn set_field(rig: &Rig, id: &str, field: &str, value: Value) {
+    let mut world = rig.world();
+    let webhook = world.webhooks.get_mut(id).and_then(Value::as_object_mut);
+    if let Some(webhook) = webhook {
+        webhook.insert(field.to_owned(), value);
+    }
+}
+
+/// The active connection of `U1` as the store has it now.
+async fn current(rig: &Rig) -> erris::Result<Connection> {
+    be::some!(rig.store.connection_by_slack_user("U1").await?)
+}
+
+/// The path served is that of `HOOKS_URL`; an address that is not http or https, or carries a query, is refused at
+/// boot. Mutations: the whole address used as the path, a query let through.
+#[test]
+fn the_listener_serves_the_path_of_hooks_url() -> erris::Result<()> {
+    be::eq!(path_of(HOOKS_URL)?, PATH)?;
+    for wrong in ["todo.example.com/hooks", "ftp://todo.example.com/hooks", "https://todo.example.com/hooks?x=1"] {
+        let refused = be::err!(path_of(wrong))?;
+        be::contains!(refused.to_string(), "HOOKS_URL")?;
+    }
+    Ok(())
+}
+
+/// A missing header, an unknown webhook id, a signature made with another secret and a timestamp more than five
+/// minutes old are each 401 with an empty body and queue nothing; a signed body that is not a delivery is 400;
+/// another path is 404 and another method 405. Mutations: a header check dropped, an unknown id answered apart from
+/// a bad signature, the signature or the clock not checked, a refusal that says why in its body, an unreadable body
+/// taken, a route other than the one path.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn refusals_are_401_with_an_empty_body_and_queue_nothing() -> erris::Result<()> {
+    let mut hooked = hooked(16).await?;
+    let now = Timestamp::now().as_second();
+    let delivery = body("d1", "task.completed", "k1");
+    let signed = |timestamp: i64| sign(SECRET, &timestamp.to_string(), &delivery);
+    let all = [
+        ("x-opentodo-webhook", "w1".to_owned()),
+        ("x-opentodo-timestamp", now.to_string()),
+        ("x-opentodo-signature", signed(now)),
+    ];
+    for missing in 0..all.len() {
+        let headers: Vec<(&str, String)> =
+            all.iter().enumerate().filter(|(index, _)| *index != missing).map(|(_, header)| header.clone()).collect();
+        be::eq!(hooked.post_to(PATH, &headers, &delivery).await?, (401, String::new()), "without header {missing}")?;
+    }
+    be::eq!(hooked.post("w9", SECRET, now, &delivery).await?, (401, String::new()))?;
+    be::eq!(hooked.post("w1", "whsec_other", now, &delivery).await?, (401, String::new()))?;
+    be::eq!(hooked.post("w1", SECRET, now - 301, &delivery).await?, (401, String::new()))?;
+    be::sure!(hooked.deliveries.try_recv().is_err(), "a refused delivery was queued")?;
+
+    let (status, _) = hooked.post("w1", SECRET, now, "{\"not\": \"a delivery\"}").await?;
+    be::eq!(status, 400)?;
+    let (status, _) = hooked.post_to("/api/slack-sync/connect", &all, &delivery).await?;
+    be::eq!(status, 404)?;
+    let got = hooked.client.get(format!("{}{PATH}", hooked.base)).send().await?;
+    be::eq!(got.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED)?;
+    be::sure!(hooked.deliveries.try_recv().is_err(), "a refused delivery was queued")?;
+    Ok(())
+}
+
+/// A `ping` is 204 and queues nothing; the same delivery id twice is queued once; a full queue answers 503 and
+/// does not remember the id, so the same delivery sent again once there is room is taken. Mutations: a ping queued,
+/// no memory of ids, the id remembered before the queue took it (the retry would be dropped for good), a full queue
+/// answered 204.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn pings_and_repeats_queue_nothing_and_a_full_queue_is_sent_again() -> erris::Result<()> {
+    let mut hooked = hooked(1).await?;
+    let now = Timestamp::now().as_second();
+    let ping = json!({ "version": 1, "id": "p1", "event": "ping", "data": {} }).to_string();
+    be::eq!(hooked.post("w1", SECRET, now, &ping).await?, (204, String::new()))?;
+    be::sure!(hooked.deliveries.try_recv().is_err(), "a ping was queued")?;
+
+    be::eq!(hooked.deliver("d1", "task.completed", "k1").await?, 204)?;
+    be::eq!(hooked.deliver("d1", "task.completed", "k1").await?, 204)?;
+    be::eq!(hooked.deliver("d2", "task.updated", "k2").await?, 503)?;
+    let first = be::ok!(hooked.deliveries.try_recv())?;
+    be::eq!(
+        first,
+        Work { connection_id: hooked.connection.id, webhook_id: "w1".to_owned(), task_id: "k1".to_owned() }
+    )?;
+    be::sure!(hooked.deliveries.try_recv().is_err(), "a repeated delivery was queued twice")?;
+    be::eq!(hooked.deliver("d2", "task.updated", "k2").await?, 204)?;
+    let second = be::ok!(hooked.deliveries.try_recv())?;
+    be::eq!(second.task_id, "k2")?;
+    Ok(())
+}
+
+/// A `task.completed` delivery of a paired task completes its to-do in Slack and remembers it done, reading that one
+/// task once and never listing the tasks. Mutations: the delivery not worked, the whole list read for one task, the
+/// memory not stored.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_delivery_completes_the_todo_reading_its_task_once() -> erris::Result<()> {
+    let hooked = hooked(16).await?;
+    let id = hooked.connection.id;
+    hooked.rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
+    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    be::eq!(hooked.deliver("d1", "task.completed", "k1").await?, 204)?;
+    let rig = hooked.work_all().await?;
+    be::eq!(updates(&rig), vec![update("T1", "completed")])?;
+    be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
+    be::eq!(gets(&rig, "/api/v1/tasks"), 0)?;
+    be::eq!(rig.store.pair_memories(id).await?.get("T1").copied(), Some(DONE))?;
+    Ok(())
+}
+
+/// A delivery that says completed while the task, read back, is open sends Slack nothing: deliveries come in no
+/// order, and the payload's copy may be older than the task. Mutation: the payload's copy of the task used.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_stale_payload_is_not_trusted() -> erris::Result<()> {
+    let hooked = hooked(16).await?;
+    hooked.rig.world().tasks.push(task("k1", "Call Bob", "T1", None));
+    hooked.rig.store.remember_pair(hooked.connection.id, "T1", "k1", PENDING).await?;
+    be::eq!(hooked.deliver("d1", "task.completed", "k1").await?, 204)?;
+    let rig = hooked.work_all().await?;
+    be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
+    be::empty!(updates(&rig))?;
+    Ok(())
+}
+
+/// A delivery for a task without a pair calls neither Slack nor OpenTodo; one whose connection was disabled after it
+/// was taken is dropped. Mutations: the pair not looked up before the task is read, the connection not read again
+/// (a disabled person's to-do would still change).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn deliveries_without_a_pair_or_a_live_connection_do_nothing() -> erris::Result<()> {
+    let unpaired = hooked(16).await?;
+    unpaired.rig.world().tasks.push(task("k9", "Not ours", "T9", Some(5)));
+    be::eq!(unpaired.deliver("d1", "task.completed", "k9").await?, 204)?;
+    let rig = unpaired.work_all().await?;
+    be::empty!(requests(&rig.slack))?;
+    be::eq!(gets(&rig, "/api/v1/tasks/k9"), 0)?;
+
+    let disabled = hooked(16).await?;
+    let id = disabled.connection.id;
+    disabled.rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
+    disabled.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    be::eq!(disabled.deliver("d1", "task.completed", "k1").await?, 204)?;
+    disabled.rig.store.disable(id, "test").await?;
+    let rig = disabled.work_all().await?;
+    be::empty!(updates(&rig))?;
+    be::eq!(gets(&rig, "/api/v1/tasks/k1"), 0)?;
+    Ok(())
+}
+
+/// Slack refused the watch's update of one to-do for good; a delivery for another task of the same person leaves
+/// that refusal in place, so the next round does not send it again. Mutation: the one-task push pruning every
+/// refusal it was not given.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_delivery_keeps_the_refusal_of_another_todo() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    rig.world().tasks.extend([task("k1", "Call Bob", "T1", Some(5)), task("k2", "Call Ann", "T2", None)]);
+    rig.world().update = UpdateAnswer::Refused("not_allowed");
+    rig.store.remember_pair(connection.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(connection.id, "T2", "k2", PENDING).await?;
+    rig.fleet.watch_round(&rig.store).await;
+    be::eq!(updates(&rig), vec![update("T1", "completed")])?;
+
+    let pair = be::some!(rig.store.pair_by_task(connection.id, "k2").await?)?;
+    {
+        let mut person = rig.fleet.person(connection.id).await;
+        rig.fleet.push_task(&rig.store, &connection, &mut person, &pair).await;
+    }
+    rig.fleet.watch_round(&rig.store).await;
+    be::eq!(updates(&rig), vec![update("T1", "completed")])?;
+    Ok(())
+}
+
+/// The webhook is kept as `HOOKS_URL` asks: made and stored when there is none; switched on again when OpenTodo
+/// switched it off; made anew when OpenTodo no longer has it; replaced when its address differs; deleted and cleared
+/// once `HOOKS_URL` is unset. Mutations: a webhook made but not stored, a switched-off one left off, a gone one
+/// never made again, one pointing elsewhere kept, one left behind without `HOOKS_URL`.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn ensure_keeps_the_webhook_as_hooks_url_asks() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    let client = opentodo::Client::new(&rig.opentodo_base, "ot-secret-O1")?;
+    let hook_of = |connection: &Connection| connection.webhook.clone().map(|hook| (hook.id, hook.secret));
+
+    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL)).await?;
+    let made = be::some!(hook_of(&current(&rig).await?))?;
+    let webhook = be::some!(rig.world().webhooks.get(&made.0).cloned())?;
+    be::eq!(webhook.get("url"), Some(&json!(HOOKS_URL)))?;
+    be::eq!(webhook.get("events"), Some(&json!(EVENTS)))?;
+    be::eq!(made.1, format!("whsec_{}", made.0.trim_start_matches('w')))?;
+
+    set_field(&rig, &made.0, "enabled", json!(false));
+    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL)).await?;
+    be::eq!(hook_of(&current(&rig).await?), Some(made.clone()))?;
+    let enabled = rig.world().webhooks.get(&made.0).and_then(|webhook| webhook.get("enabled").cloned());
+    be::eq!(enabled, Some(json!(true)))?;
+
+    rig.world().webhooks.clear();
+    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL)).await?;
+    let anew = be::some!(hook_of(&current(&rig).await?))?;
+    be::sure!(anew.0 != made.0, "a gone webhook was not made anew")?;
+    be::sure!(rig.world().webhooks.contains_key(&anew.0), "the new webhook is not in OpenTodo")?;
+
+    set_field(&rig, &anew.0, "url", json!("https://elsewhere.example.com/hooks"));
+    ensure(&rig.store, &client, &current(&rig).await?, Some(HOOKS_URL)).await?;
+    let replaced = be::some!(hook_of(&current(&rig).await?))?;
+    be::sure!(replaced.0 != anew.0, "a webhook pointing elsewhere was kept")?;
+    be::eq!(rig.world().webhooks.keys().cloned().collect::<Vec<_>>(), vec![replaced.0.clone()])?;
+
+    ensure(&rig.store, &client, &current(&rig).await?, None).await?;
+    be::none!(hook_of(&current(&rig).await?))?;
+    be::empty!(rig.world().webhooks)?;
+    Ok(())
+}
+
+/// With `HOOKS_URL` the watch round still sends a change no delivery announced, and keeps the person's webhook: it
+/// makes one, and switches it on again once OpenTodo switched it off. OpenTodo refusing the address as private does
+/// not stop the round. Mutations: the watch skipped when webhooks are on, the webhook not kept by the round, a
+/// webhook failure skipping the person's watch.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn the_watch_round_keeps_the_webhook_and_still_pushes() -> erris::Result<()> {
+    let rig = hooks_rig(HOOKS_URL).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
+    rig.store.remember_pair(connection.id, "T1", "k1", PENDING).await?;
+    rig.fleet.watch_round(&rig.store).await;
+    be::eq!(updates(&rig), vec![update("T1", "completed")])?;
+    let hook = be::some!(current(&rig).await?.webhook)?;
+    be::sure!(rig.world().webhooks.contains_key(&hook.id), "the round made no webhook")?;
+
+    set_field(&rig, &hook.id, "enabled", json!(false));
+    rig.fleet.watch_round(&rig.store).await;
+    let enabled = rig.world().webhooks.get(&hook.id).and_then(|webhook| webhook.get("enabled").cloned());
+    be::eq!(enabled, Some(json!(true)))?;
+
+    let rig = hooks_rig(HOOKS_URL).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    rig.world().webhook_refusal = Some((StatusCode::BAD_REQUEST, "private_target"));
+    rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
+    rig.store.remember_pair(connection.id, "T1", "k1", PENDING).await?;
+    rig.fleet.watch_round(&rig.store).await;
+    be::eq!(updates(&rig), vec![update("T1", "completed")])?;
+    be::none!(current(&rig).await?.webhook)?;
+    Ok(())
+}

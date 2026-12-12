@@ -1,0 +1,364 @@
+//! OpenTodo's webhooks: the listener their deliveries reach, the worker that sends Slack what a delivered task asks
+//! for, and keeping each person's webhook as `HOOKS_URL` asks ([`ensure`]).
+//!
+//! The listener serves one route, `POST` on the path of `HOOKS_URL`, on an address of its own, so the one opened to
+//! the internet reaches nothing else of the service whatever the ingress does. A delivery is answered at once and
+//! worked behind it:
+//!
+//! | Delivery | Answer |
+//! |---|---|
+//! | the service is stopping | 503 |
+//! | a header of webhook id, timestamp or signature missing, a webhook no active connection owns | 401, empty |
+//! | a signature not made with that webhook's secret, a timestamp more than 5 minutes off | 401, empty |
+//! | the connection cannot be read | 503 |
+//! | signed, but not a delivery this service reads | 400 |
+//! | an id among the last 2048 taken, an event without a task (`ping`) | 204, nothing done |
+//! | the queue of 1024 deliveries is full | 503: OpenTodo retries, and the id is not remembered as taken |
+//! | anything else | 204; its task is worked behind the answer |
+//!
+//! An unknown webhook and a bad signature get the same answer, so nothing tells an outsider which ids exist. No
+//! secret, signature or body reaches a log line.
+//!
+//! The worker reads the delivered task again from OpenTodo rather than trusting the copy in the payload: deliveries
+//! come at least once and in no order, and an older copy worked after a newer one would send Slack a stale state.
+//! At most 8 deliveries are worked at once, each holding its person as a command does.
+
+use crate::fleet::Fleet;
+use crate::web::harden;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::routing::post;
+use erris::prelude::*;
+use jiff::Timestamp;
+use opentodo::hook::{self, Signed};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use store::{Connection, Hook, Store};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::{JoinError, JoinSet};
+
+/// The events each person's webhook is made for: every change of a task that may change its to-do.
+pub const EVENTS: [&str; 4] = ["task.updated", "task.completed", "task.reopened", "task.deleted"];
+/// Deliveries taken and not yet worked; one more is answered 503.
+pub const QUEUE_CAPACITY: usize = 1024;
+/// The largest delivery body read.
+const MAX_BODY: usize = 256 * 1024;
+/// How far a delivery's timestamp may be from now, in seconds, either way.
+const TOLERANCE_SECS: i64 = 300;
+/// How many delivery ids are remembered as taken, the oldest dropped first.
+const SEEN_IDS: usize = 2048;
+/// Deliveries worked at once.
+const WORKERS: usize = 8;
+
+const WEBHOOK_HEADER: &str = "x-opentodo-webhook";
+const TIMESTAMP_HEADER: &str = "x-opentodo-timestamp";
+const SIGNATURE_HEADER: &str = "x-opentodo-signature";
+
+/// One delivered task to work: the connection and the webhook it came through, and the task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    pub connection_id: i64,
+    pub webhook_id: String,
+    pub task_id: String,
+}
+
+/// The path the listener serves: that of `url`, an absolute `http` or `https` address without a query.
+pub fn path_of(url: &str) -> erris::Result<String> {
+    let uri = Uri::try_from(url).wrap_report(format_args!("HOOKS_URL {url:?} is not an address"))?;
+    let scheme = uri.scheme_str();
+    let web = matches!(scheme, Some("http" | "https")) && uri.authority().is_some();
+    if !web || uri.query().is_some() {
+        return Err(erris::report!("HOOKS_URL {url:?} is not an http or https address without a query"));
+    }
+    Ok(uri.path().to_owned())
+}
+
+/// What the listener needs. Cheap to clone.
+#[derive(Clone)]
+pub struct Receiver {
+    inner: Arc<ReceiverInner>,
+}
+
+struct ReceiverInner {
+    store: Store,
+    queue: mpsc::Sender<Work>,
+    seen: Mutex<Seen>,
+    /// Turns once, on stop: every delivery is then answered 503.
+    stopped: watch::Receiver<bool>,
+}
+
+/// The delivery ids taken last, oldest first.
+#[derive(Default)]
+struct Seen {
+    order: VecDeque<String>,
+    ids: HashSet<String>,
+}
+
+impl Seen {
+    fn remember(&mut self, id: String) {
+        if self.order.len() >= SEEN_IDS {
+            let oldest = self.order.pop_front();
+            if let Some(oldest) = oldest {
+                self.ids.remove(&oldest);
+            }
+        }
+        self.ids.insert(id.clone());
+        self.order.push_back(id);
+    }
+}
+
+impl Receiver {
+    /// Deliveries taken go to `queue`; once `stopped` turns, every delivery is answered 503.
+    pub fn new(store: Store, queue: mpsc::Sender<Work>, stopped: watch::Receiver<bool>) -> Self {
+        Self { inner: Arc::new(ReceiverInner { store, queue, seen: Mutex::default(), stopped }) }
+    }
+}
+
+/// The listener's one route, `POST path`; every other path and method is axum's 404 or 405.
+pub fn router(path: &str, receiver: Receiver) -> Router {
+    harden(Router::new().route(path, post(receive).layer(DefaultBodyLimit::max(MAX_BODY))).with_state(receiver))
+}
+
+async fn receive(State(receiver): State<Receiver>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    let inner = &receiver.inner;
+    let stopping = *inner.stopped.borrow();
+    if stopping {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let (Some(webhook_id), Some(timestamp), Some(signature)) =
+        (header(WEBHOOK_HEADER), header(TIMESTAMP_HEADER), header(SIGNATURE_HEADER))
+    else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let found = inner.store.connection_by_webhook(webhook_id).await;
+    let connection = match found {
+        Ok(Some(connection)) => connection,
+        Ok(None) => {
+            tracing::debug!(webhook = webhook_id, "a delivery for a webhook no active connection owns");
+            return StatusCode::UNAUTHORIZED;
+        }
+        Err(report) => {
+            tracing::warn!(webhook = webhook_id, error = ?report, "the connection of a delivery could not be read");
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+    };
+    let Some(secret) = connection.webhook.as_ref().map(|hook| hook.secret.as_str()) else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let signed = Signed { timestamp, signature };
+    let checked = hook::verify(secret, &signed, &body, Timestamp::now().as_second(), TOLERANCE_SECS);
+    if let core::result::Result::Err(refusal) = checked {
+        tracing::debug!(webhook = webhook_id, ?refusal, "a delivery was refused");
+        return StatusCode::UNAUTHORIZED;
+    }
+    let read = hook::read(&body);
+    // The error would quote the body: it is left out.
+    let Some(delivery) = read.ok() else {
+        tracing::warn!(webhook = webhook_id, "a signed delivery could not be read");
+        return StatusCode::BAD_REQUEST;
+    };
+    let Some(task_id) = delivery.task_id else {
+        tracing::debug!(webhook = webhook_id, event = %delivery.event, "a delivery without a task");
+        return StatusCode::NO_CONTENT;
+    };
+    let work = Work { connection_id: connection.id, webhook_id: webhook_id.to_owned(), task_id };
+    let mut seen = inner.seen.lock().unwrap_or_else(PoisonError::into_inner);
+    if seen.ids.contains(&delivery.id) {
+        tracing::debug!(webhook = webhook_id, delivery = %delivery.id, "a delivery taken before");
+        return StatusCode::NO_CONTENT;
+    }
+    let queued = inner.queue.try_send(work);
+    match queued {
+        core::result::Result::Ok(()) => {
+            seen.remember(delivery.id);
+            StatusCode::NO_CONTENT
+        }
+        core::result::Result::Err(TrySendError::Full(_)) => {
+            tracing::warn!(webhook = webhook_id, "the queue of deliveries is full; OpenTodo sends this one again");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        core::result::Result::Err(TrySendError::Closed(_)) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// Works the deliveries of `queue`, at most 8 at once, until `stop` turns; then what is queued and running gets
+/// `deadline` to finish, and what is left is dropped with one warning saying how many: the watch carries those
+/// changes over.
+pub async fn work(
+    fleet: Arc<Fleet>,
+    store: Store,
+    mut queue: mpsc::Receiver<Work>,
+    mut stop: watch::Receiver<bool>,
+    deadline: Duration,
+) {
+    let slots = Arc::new(Semaphore::new(WORKERS));
+    let mut running = JoinSet::new();
+    let mut open = true;
+    while open {
+        let next = async {
+            let slot = Arc::clone(&slots).acquire_owned().await.ok();
+            let work = queue.recv().await;
+            (slot, work)
+        };
+        tokio::select! {
+            (slot, work) = next => match work {
+                Some(work) => {
+                    let (fleet, store) = (Arc::clone(&fleet), store.clone());
+                    running.spawn(async move {
+                        let _slot = slot;
+                        deliver(&fleet, &store, work).await;
+                    });
+                }
+                None => open = false,
+            },
+            _ = stop.changed() => open = false,
+        }
+        while let Some(joined) = running.try_join_next() {
+            ended(joined);
+        }
+    }
+    queue.close();
+    let drained = tokio::time::timeout(deadline, async {
+        while let Some(work) = queue.recv().await {
+            let slot = Arc::clone(&slots).acquire_owned().await.ok();
+            let (fleet, store) = (Arc::clone(&fleet), store.clone());
+            running.spawn(async move {
+                let _slot = slot;
+                deliver(&fleet, &store, work).await;
+            });
+        }
+        while let Some(joined) = running.join_next().await {
+            ended(joined);
+        }
+    })
+    .await;
+    if drained.is_err() {
+        let left = running.len().saturating_add(queue.len());
+        tracing::warn!(left, seconds = deadline.as_secs(), "deliveries not worked at stop are dropped");
+        running.shutdown().await;
+    }
+}
+
+fn ended(joined: core::result::Result<(), JoinError>) {
+    if let core::result::Result::Err(failure) = joined {
+        tracing::warn!(error = %failure, "working a delivery ended abnormally");
+    }
+}
+
+/// Works one delivery while holding its person: the connection is read again (one disabled or replaced since is
+/// passed by), a task without a pair is not this service's, and a paired one is sent as the watch would send it.
+async fn deliver(fleet: &Fleet, store: &Store, work: Work) {
+    let Work { connection_id, webhook_id, task_id } = work;
+    let mut person = fleet.person(connection_id).await;
+    let read = store.connection_by_webhook(&webhook_id).await;
+    let connection = match read {
+        Ok(Some(connection)) if connection.id == connection_id => connection,
+        Ok(_) => {
+            tracing::debug!(connection = connection_id, task = %task_id, "the connection is gone; delivery dropped");
+            return;
+        }
+        Err(report) => {
+            tracing::warn!(
+                connection = connection_id,
+                task = %task_id,
+                error = ?report,
+                "the connection of a delivery could not be read; the watch carries the change",
+            );
+            return;
+        }
+    };
+    let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+    let paired = store.pair_by_task(connection.id, &task_id).await;
+    let pair = match paired {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            tracing::debug!(%slack_user, %opentodo_user, task = %task_id, "a task without a to-do; nothing to send");
+            return;
+        }
+        Err(report) => {
+            tracing::warn!(
+                %slack_user,
+                %opentodo_user,
+                task = %task_id,
+                error = ?report,
+                "the pair of a delivered task could not be read; the watch carries the change",
+            );
+            return;
+        }
+    };
+    fleet.push_task(store, &connection, &mut person, &pair).await;
+}
+
+/// Keeps the connection's OpenTodo webhook as `hooks_url` asks, through `opentodo`, a client under the connection's
+/// token, and stores what it made or removed:
+///
+/// | `hooks_url` | The connection's webhook | Done |
+/// |---|---|---|
+/// | set | none, or one OpenTodo no longer has | one made and stored |
+/// | set | its address or events differ | deleted, one made and stored |
+/// | set | switched off (OpenTodo does after 20 failed deliveries) | switched on |
+/// | unset | any | deleted, and cleared |
+///
+/// A webhook made but not stored is deleted again, so it does not deliver under an id nobody owns.
+pub async fn ensure(
+    store: &Store,
+    opentodo: &opentodo::Client,
+    connection: &Connection,
+    hooks_url: Option<&str>,
+) -> erris::Result<()> {
+    let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+    let Some(url) = hooks_url else {
+        let Some(hook) = &connection.webhook else { return Ok(()) };
+        opentodo.delete_webhook(&hook.id).await?;
+        store.set_webhook(connection.id, None).await?;
+        tracing::info!(%slack_user, %opentodo_user, webhook = %hook.id, "webhook removed: HOOKS_URL is unset");
+        return Ok(());
+    };
+    let Some(hook) = &connection.webhook else { return create(store, opentodo, connection, url).await };
+    let found = opentodo.webhook(&hook.id).await?;
+    let Some(webhook) = found else {
+        tracing::info!(%slack_user, %opentodo_user, webhook = %hook.id, "OpenTodo no longer has the webhook; made anew");
+        return create(store, opentodo, connection, url).await;
+    };
+    let events: BTreeSet<&str> = webhook.events.iter().map(String::as_str).collect();
+    if webhook.url != url || events != BTreeSet::from(EVENTS) {
+        opentodo.delete_webhook(&webhook.id).await?;
+        tracing::info!(%slack_user, %opentodo_user, webhook = %hook.id, "the webhook asked for other things; replaced");
+        return create(store, opentodo, connection, url).await;
+    }
+    if webhook.enabled {
+        return Ok(());
+    }
+    let enabled = opentodo.enable_webhook(&webhook.id).await?;
+    if !enabled {
+        return create(store, opentodo, connection, url).await;
+    }
+    tracing::info!(%slack_user, %opentodo_user, webhook = %hook.id, "OpenTodo had switched the webhook off; on again");
+    Ok(())
+}
+
+async fn create(store: &Store, opentodo: &opentodo::Client, connection: &Connection, url: &str) -> erris::Result<()> {
+    let made = opentodo.create_webhook(url, &EVENTS).await?;
+    let hook = Hook { id: made.webhook.id, secret: made.secret };
+    let stored = store.set_webhook(connection.id, Some(&hook)).await;
+    if let Err(report) = stored {
+        let removed = opentodo.delete_webhook(&hook.id).await;
+        if let Err(failure) = removed {
+            tracing::warn!(webhook = %hook.id, error = ?failure, "a webhook not stored could not be deleted");
+        }
+        return Err(report);
+    }
+    let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+    tracing::info!(%slack_user, %opentodo_user, webhook = %hook.id, "webhook made");
+    Ok(())
+}
+
+/// Whether OpenTodo refused to make a webhook because `HOOKS_URL` resolves to a private address (`private_target`).
+pub fn private_target(report: &erris::Report) -> bool {
+    report.chain().any(|link| link.as_error().to_string().contains("private_target"))
+}

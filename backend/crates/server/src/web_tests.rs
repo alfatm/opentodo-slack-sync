@@ -328,7 +328,7 @@ async fn rig_at(public: &str) -> erris::Result<Rig> {
     let slack_api = format!("{slack_base}/api");
     let app = slack::App::new(&slack_api, AUTHORIZE, "CID", "client-secret", None)?;
     let (connected, _) = mpsc::unbounded_channel();
-    let web = Web::new(store.clone(), Arc::new(app), Public::parse(public)?, opentodo_base, slack_api, connected);
+    let web = Web::new(store.clone(), Arc::new(app), Public::parse(public)?, opentodo_base, slack_api, connected, None);
     let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240 };
     let base = serve(router(web, health)).await?;
     Ok(Rig { base, store, pool, slack, opentodo, client: browser()? })
@@ -692,7 +692,7 @@ async fn a_local_run_keeps_the_plain_cookies() -> erris::Result<()> {
 async fn a_finished_connection_gets_its_first_pass() -> erris::Result<()> {
     let rig = crate::test_rig::rig(Duration::ZERO).await?;
     rig.connect("U1", "O1").await?;
-    be::eq!(finish_on(&rig).await?, reqwest::StatusCode::OK)?;
+    be::eq!(finish_on(&rig, None).await?, reqwest::StatusCode::OK)?;
     let listings = || {
         let bearers: Vec<Option<String>> =
             rig.slack_calls("todos.list").into_iter().map(|seen| seen.authorization).collect();
@@ -704,15 +704,23 @@ async fn a_finished_connection_gets_its_first_pass() -> erris::Result<()> {
     Ok(())
 }
 
-/// The connect flow served on the stateful stand-ins of [`crate::test_rig`] with the first passes listening, and
-/// `U7` of workspace `T1` finishing it with the good token: the status of the finish answer.
-async fn finish_on(rig: &crate::test_rig::Rig) -> erris::Result<reqwest::StatusCode> {
+/// The connect flow served on the stateful stand-ins of [`crate::test_rig`] with the first passes listening and
+/// `hooks_url` as `HOOKS_URL`, and `U7` of workspace `T1` finishing it with the good token: the status of the finish
+/// answer.
+async fn finish_on(rig: &crate::test_rig::Rig, hooks_url: Option<&str>) -> erris::Result<reqwest::StatusCode> {
     let (connected, first_passes) = mpsc::unbounded_channel();
     tokio::spawn(rig.commands.clone().first_passes(first_passes));
     let app = slack::App::new(&rig.slack_api, AUTHORIZE, "CID", "client-secret", None)?;
     let public = Public::parse(PUBLIC)?;
-    let web =
-        Web::new(rig.store.clone(), Arc::new(app), public, rig.opentodo_base.clone(), rig.slack_api.clone(), connected);
+    let web = Web::new(
+        rig.store.clone(),
+        Arc::new(app),
+        public,
+        rig.opentodo_base.clone(),
+        rig.slack_api.clone(),
+        connected,
+        hooks_url.map(str::to_owned),
+    );
     let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240 };
     let base = serve(router(web, health)).await?;
     let pending = PendingSlack {
@@ -756,7 +764,7 @@ async fn connecting_allows_the_slack_links_where_opentodo_lets_it() -> erris::Re
             world.app_link_schemes = schemes.to_owned();
             world.todos.push(crate::test_rig::todo("T1", "pending", "Call Bob", Some(("C1", "1700000000.000100"))));
         }
-        be::eq!(finish_on(&rig).await?, reqwest::StatusCode::OK, "{case}")?;
+        be::eq!(finish_on(&rig, None).await?, reqwest::StatusCode::OK, "{case}")?;
         be::sure!(until(|| !rig.titles().is_empty()).await, "{case}: no first pass")?;
         let connection = be::some!(rig.store.connection_by_slack_user("U7").await?, "{case}")?;
         be::eq!(connection.app_links, allowed, "{case}")?;
@@ -765,5 +773,42 @@ async fn connecting_allows_the_slack_links_where_opentodo_lets_it() -> erris::Re
         be::sure!(description.starts_with(link), "{case}: {description}")?;
         be::eq!(rig.world().app_link_schemes, kept, "{case}")?;
     }
+    Ok(())
+}
+
+/// With `HOOKS_URL`, a reconnect deletes the webhook of the connection it replaced, with the new token, and the new
+/// connection gets a webhook of its own, made for that address and stored; OpenTodo refusing the webhook leaves the
+/// person connected, without one, with the first pass still run. Mutations: the old webhook read after the row is
+/// replaced (it is then gone and never deleted), the new one not made or not stored, a webhook failure failing the
+/// connect or skipping the first pass.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_reconnect_replaces_the_webhook_and_a_failure_does_not_fail_it() -> erris::Result<()> {
+    let hooks_url = "https://todo.example.com/api/slack-sync/hooks/opentodo";
+    let rig = crate::test_rig::rig(Duration::ZERO).await?;
+    let old = rig.connect("U7", "O7").await?;
+    let old_hook = store::Hook { id: "w-old".to_owned(), secret: "whsec_old".to_owned() };
+    rig.store.set_webhook(old.id, Some(&old_hook)).await?;
+    rig.world().webhooks.insert("w-old".to_owned(), json!({ "id": "w-old", "url": hooks_url, "events": [] }));
+    be::eq!(finish_on(&rig, Some(hooks_url)).await?, reqwest::StatusCode::OK)?;
+    let deleted: Vec<Option<String>> = requests(&rig.opentodo)
+        .into_iter()
+        .filter(|seen| seen.method == reqwest::Method::DELETE && seen.path == "/api/v1/webhooks/w-old")
+        .map(|seen| seen.authorization)
+        .collect();
+    be::eq!(deleted, vec![Some(format!("Bearer {GOOD_TOKEN}"))])?;
+    let connection = be::some!(rig.store.connection_by_slack_user("U7").await?)?;
+    let hook = be::some!(connection.webhook)?;
+    let made = be::some!(rig.world().webhooks.get(&hook.id).cloned())?;
+    be::eq!(made.get("url"), Some(&json!(hooks_url)))?;
+    be::sure!(!rig.world().webhooks.contains_key("w-old"), "the old webhook stayed")?;
+
+    let rig = crate::test_rig::rig(Duration::ZERO).await?;
+    rig.world().webhook_refusal = Some((StatusCode::INTERNAL_SERVER_ERROR, "internal"));
+    rig.world().todos.push(crate::test_rig::todo("T1", "pending", "Call Bob", None));
+    be::eq!(finish_on(&rig, Some(hooks_url)).await?, reqwest::StatusCode::OK)?;
+    let connection = be::some!(rig.store.connection_by_slack_user("U7").await?)?;
+    be::none!(connection.webhook)?;
+    be::sure!(until(|| !rig.titles().is_empty()).await, "no first pass")?;
     Ok(())
 }

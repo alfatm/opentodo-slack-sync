@@ -1,9 +1,11 @@
 //! `opentodo-slack-sync`: configuration, the Socket Mode loop of what people ask, the OpenTodo watch, the invitation
-//! loop, and the HTTP server of health and the connect flow.
+//! loop, the HTTP server of health and the connect flow, and with `HOOKS_URL` the listener of OpenTodo's webhook
+//! deliveries and their worker.
 
 mod commands;
 mod config;
 mod fleet;
+mod hooks;
 mod invite;
 mod pass;
 mod socket;
@@ -12,7 +14,11 @@ mod web;
 #[cfg(test)]
 mod commands_tests;
 #[cfg(test)]
+mod config_tests;
+#[cfg(test)]
 mod fleet_tests;
+#[cfg(test)]
+mod hooks_tests;
 #[cfg(test)]
 mod invite_tests;
 #[cfg(test)]
@@ -81,9 +87,11 @@ async fn run(env: &Env) -> erris::Result<()> {
         env.bot_token(),
     )?);
 
+    let hooks_url = env.hooks_url();
+    let hooks_path = hooks_url.map(hooks::path_of).transpose()?;
     // No watch round finished for three periods is a stall worth a restart; one failed round is the database being
     // away.
-    let poll_seconds = env.opentodo.poll_seconds.max(10);
+    let poll_seconds = env.poll_seconds();
     // The longest one person may hold a round (fleet's timeout) is inside the window, or a single slow person would
     // read as a stall.
     let stale_after = i64::try_from(poll_seconds.saturating_mul(3).saturating_add(240)).unwrap_or(i64::MAX);
@@ -98,6 +106,7 @@ async fn run(env: &Env) -> erris::Result<()> {
             env.opentodo.url.clone(),
             env.slack.api_url.clone(),
             connected,
+            hooks_url.map(str::to_owned),
         ),
         health,
     );
@@ -107,6 +116,17 @@ async fn run(env: &Env) -> erris::Result<()> {
     let mut terminate = signal(SignalKind::terminate()).wrap_report("listening for SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).wrap_report("listening for SIGINT")?;
     let (stop, stopped) = watch::channel(false);
+    let (queue, deliveries) = mpsc::channel(hooks::QUEUE_CAPACITY);
+    let hooks_server = match &hooks_path {
+        Some(path) => {
+            let receiver = hooks::Receiver::new(store.clone(), queue, stopped.clone());
+            let listen = &env.hooks.listen;
+            let listener = TcpListener::bind(listen).await.wrap_report(format_args!("binding {listen}"))?;
+            let routes = hooks::router(path, receiver);
+            Some(tokio::spawn(async move { axum::serve(listener, routes).await }))
+        }
+        None => None,
+    };
 
     let fleet = Arc::new(Fleet::new(
         fleet::Settings {
@@ -115,10 +135,13 @@ async fn run(env: &Env) -> erris::Result<()> {
             zone,
             dry_run: env.dry_run,
             cooldown: Duration::from_secs(env.sync_cooldown_seconds),
+            hooks_url: hooks_url.map(str::to_owned),
         },
         last_round,
         Clock::default(),
     ));
+    let working =
+        tokio::spawn(hooks::work(Arc::clone(&fleet), store.clone(), deliveries, stopped.clone(), DRAIN_DEADLINE));
     let watching = tokio::spawn(fleet::watch(
         Arc::clone(&fleet),
         store.clone(),
@@ -148,6 +171,8 @@ async fn run(env: &Env) -> erris::Result<()> {
         invite_seconds,
         dry_run = env.dry_run,
         listen = %env.listen,
+        hooks = hooks_server.is_some(),
+        hooks_listen = %env.hooks.listen,
         "started",
     );
 
@@ -160,10 +185,13 @@ async fn run(env: &Env) -> erris::Result<()> {
     if let Some(failure) = listened.err() {
         tracing::warn!(error = %failure, "the Socket Mode loop ended abnormally");
     }
-    // What people asked for before the stop is finished and answered, within the pod's grace period.
-    let (watched, ()) = tokio::join!(watching, commands.drain(DRAIN_DEADLINE));
+    // What people asked for and the deliveries taken before the stop are finished, within the pod's grace period.
+    let (watched, (), worked) = tokio::join!(watching, commands.drain(DRAIN_DEADLINE), working);
     if let Some(failure) = watched.err() {
         tracing::warn!(error = %failure, "the OpenTodo watch ended abnormally");
+    }
+    if let Some(failure) = worked.err() {
+        tracing::warn!(error = %failure, "the worker of the deliveries ended abnormally");
     }
     if let Some(inviting) = inviting {
         let invited = inviting.await;
@@ -172,6 +200,9 @@ async fn run(env: &Env) -> erris::Result<()> {
         }
     }
     server.abort();
+    if let Some(hooks_server) = hooks_server {
+        hooks_server.abort();
+    }
     tracing::info!("stopped");
     Ok(())
 }

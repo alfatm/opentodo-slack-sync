@@ -8,7 +8,9 @@
 //! Nothing finishes a connection on its own: the page shows which Slack account is about to be joined to which
 //! OpenTodo account, and only the person's click mints the OpenTodo token and finishes. A finished connection puts
 //! `slack` on the person's list of apps whose links OpenTodo opens (a refusal or a failure only means tasks link to the
-//! web address), then asks for its first full pass, so the person sees their to-dos without a command.
+//! web address), gives it its OpenTodo webhook when `HOOKS_URL` is set and deletes the one of the connection it
+//! replaced (a failure only means the watch carries the changes until its next round makes it), then asks for its
+//! first full pass, so the person sees their to-dos without a command.
 //!
 //! | `PUBLIC_URL` | Cookies | Attributes |
 //! |---|---|---|
@@ -54,7 +56,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
-use store::{Connection, NewConnection, PendingSlack, Store};
+use store::{Connection, Hook, NewConnection, PendingSlack, Store};
 use tokio::sync::mpsc;
 
 /// Where the ingress sends this service's part of OpenTodo's origin; the page, its cookies and Slack's redirect
@@ -159,10 +161,13 @@ struct Inner {
     slack_api_url: String,
     /// Where a finished connection asks for its first full pass, by the person's Slack user id.
     connected: mpsc::UnboundedSender<String>,
+    /// `HOOKS_URL`: a finished connection gets its OpenTodo webhook pointed here.
+    hooks_url: Option<String>,
 }
 
 impl Web {
-    /// `connected` hears the Slack user id of every connection finished, for its first full pass.
+    /// `connected` hears the Slack user id of every connection finished, for its first full pass; with `hooks_url`
+    /// a finished connection gets its OpenTodo webhook.
     pub fn new(
         store: Store,
         app: Arc<slack::App>,
@@ -170,8 +175,9 @@ impl Web {
         opentodo_url: String,
         slack_api_url: String,
         connected: mpsc::UnboundedSender<String>,
+        hooks_url: Option<String>,
     ) -> Self {
-        Self { inner: Arc::new(Inner { store, app, public, opentodo_url, slack_api_url, connected }) }
+        Self { inner: Arc::new(Inner { store, app, public, opentodo_url, slack_api_url, connected, hooks_url }) }
     }
 
     /// Where Slack sends the browser back; the exchange must name the same address.
@@ -411,6 +417,15 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
         opentodo_user_id: account.id.clone(),
         opentodo_token: token,
     };
+    // Read before the row is replaced: the new connection starts without the old one's webhook.
+    let before = web.inner.store.connection_by_slack_user(&new.slack_user_id).await;
+    let old_hook = match before {
+        Ok(old) => old.and_then(|old| old.webhook),
+        Err(report) => {
+            tracing::warn!(slack_user = %new.slack_user_id, error = ?report, "the connection before could not be read");
+            None
+        }
+    };
     let kept = web.inner.store.upsert_connection(&new).await;
     match kept {
         Ok(connection) => {
@@ -420,6 +435,7 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
                 "connected",
             );
             allow_app_links(&web.inner.store, &opentodo, &connection).await;
+            keep_hook(&web.inner.store, &opentodo, &connection, old_hook, web.inner.hooks_url.as_deref()).await;
             let asked = web.inner.connected.send(connection.slack_user_id.clone());
             if asked.is_err() {
                 tracing::warn!(slack_user = %connection.slack_user_id, "no first pass: the passes are not listening");
@@ -469,6 +485,29 @@ async fn allow_app_links(store: &Store, opentodo: &opentodo::Client, connection:
             error = ?report,
             "Slack links could not be allowed in OpenTodo; tasks link to the web",
         );
+    }
+}
+
+/// Deletes the webhook of the connection this one replaced, if any, and gives the new one its webhook as `hooks_url`
+/// asks. Nothing here fails the connection: the watch carries the changes, and its next round tries the webhook
+/// again.
+async fn keep_hook(
+    store: &Store,
+    opentodo: &opentodo::Client,
+    connection: &Connection,
+    old_hook: Option<Hook>,
+    hooks_url: Option<&str>,
+) {
+    let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+    if let Some(old) = old_hook {
+        let deleted = opentodo.delete_webhook(&old.id).await;
+        if let Err(report) = deleted {
+            tracing::warn!(%slack_user, %opentodo_user, webhook = %old.id, error = ?report, "the old webhook stays");
+        }
+    }
+    let kept = crate::hooks::ensure(store, opentodo, connection, hooks_url).await;
+    if let Err(report) = kept {
+        tracing::warn!(%slack_user, %opentodo_user, hooks_url, error = ?report, "the webhook could not be made");
     }
 }
 

@@ -17,6 +17,7 @@ pub struct Env {
     pub public_url: String,
     pub slack: SlackEnv,
     pub opentodo: OpenTodoEnv,
+    pub hooks: HooksEnv,
     /// The IANA zone a Slack due time is written in on a task, and a date-only task due is read in.
     #[env(default = "UTC")]
     pub timezone: String,
@@ -66,10 +67,26 @@ pub struct OpenTodoEnv {
     /// A token of an OpenTodo administrator: the invitation round lists the accounts with it.
     pub admin_token: Option<String>,
     /// Seconds between two rounds of the OpenTodo watch, which carries what people do to their tasks over to Slack;
-    /// fewer than 10 counts as 10.
-    #[env(default = 60)]
-    pub poll_seconds: u64,
+    /// unset, [`Env::poll_seconds`] picks it.
+    pub poll_seconds: Option<u64>,
 }
+
+#[derive(EnvStruct)]
+pub struct HooksEnv {
+    /// The address OpenTodo delivers each person's webhook to, e.g.
+    /// `https://todo.example.com/api/slack-sync/hooks/opentodo`; unset or empty, no webhooks.
+    pub url: Option<String>,
+    /// Address the listener of the webhook deliveries binds to; it serves the path of `HOOKS_URL` and nothing else.
+    #[env(default = "0.0.0.0:8081")]
+    pub listen: String,
+}
+
+/// The watch's period when OpenTodo's webhooks carry the changes and it is only the safety net.
+const POLL_SECONDS_WITH_HOOKS: u64 = 900;
+/// The watch's period when it alone carries the changes.
+const POLL_SECONDS_WITHOUT_HOOKS: u64 = 60;
+/// The shortest period of the watch.
+const MIN_POLL_SECONDS: u64 = 10;
 
 /// The settings of a pass that are checked once, at boot, so a typo stops the start instead of every pass.
 #[derive(Clone)]
@@ -92,6 +109,18 @@ impl Env {
         // The zone's own spelling: jiff reads `europe/berlin`, OpenTodo may not.
         let name = tz.iana_name().unwrap_or(&self.timezone).to_owned();
         Ok(Zone { tz, name, default_time })
+    }
+
+    /// `HOOKS_URL` when it is set and not empty: OpenTodo's webhooks are kept and received only then.
+    pub fn hooks_url(&self) -> Option<&str> {
+        self.hooks.url.as_deref().filter(|url| !url.is_empty())
+    }
+
+    /// Seconds between two rounds of the watch: `OPENTODO_POLL_SECONDS`, at least 10; unset, 900 with webhooks (the
+    /// watch is then only the safety net) and 60 without.
+    pub fn poll_seconds(&self) -> u64 {
+        let fallback = if self.hooks_url().is_some() { POLL_SECONDS_WITH_HOOKS } else { POLL_SECONDS_WITHOUT_HOOKS };
+        self.opentodo.poll_seconds.unwrap_or(fallback).max(MIN_POLL_SECONDS)
     }
 
     /// The bot token when it is set and not empty.

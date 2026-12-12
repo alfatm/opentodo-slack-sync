@@ -60,6 +60,11 @@ pub struct World {
     pub app_link_schemes: String,
     /// OpenTodo's export fails with HTTP 500.
     pub export_fails: bool,
+    /// The person's webhooks OpenTodo holds, by id, as it sends them (`{"id","url","events","enabled"}`); one made is
+    /// `w<n>`, its secret `whsec_<n>`.
+    pub webhooks: BTreeMap<String, Value>,
+    /// OpenTodo refuses every request on `/api/v1/webhooks` with this status and `code`.
+    pub webhook_refusal: Option<(StatusCode, &'static str)>,
     created: i64,
 }
 
@@ -207,6 +212,9 @@ fn opentodo_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
         }
         return (StatusCode::OK, json!({ "applied": 1, "rejected": [] }));
     }
+    if seen.path.starts_with("/api/v1/webhooks") {
+        return webhook_answer(&mut world, seen);
+    }
     if seen.path == "/api/v1/tasks" && seen.method == Method::POST {
         world.created += 1;
         let mut made = seen.body.clone();
@@ -235,6 +243,38 @@ fn opentodo_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
     (StatusCode::OK, Value::Object(task.clone()))
 }
 
+/// `/api/v1/webhooks` and `/api/v1/webhooks/{id}`: made, read, switched on and deleted in the world.
+fn webhook_answer(world: &mut World, seen: &Seen) -> (StatusCode, Value) {
+    if let Some((status, code)) = world.webhook_refusal {
+        return (status, json!({ "error": { "code": code, "message": "refused" } }));
+    }
+    let not_found = (StatusCode::NOT_FOUND, json!({ "error": { "code": "not_found", "message": "no such webhook" } }));
+    if seen.path == "/api/v1/webhooks" && seen.method == Method::POST {
+        world.created += 1;
+        let id = format!("w{}", world.created);
+        let webhook =
+            json!({ "id": id, "url": seen.body.get("url"), "events": seen.body.get("events"), "enabled": true });
+        world.webhooks.insert(id.clone(), webhook.clone());
+        let mut answer = webhook;
+        if let Some(fields) = answer.as_object_mut() {
+            fields.insert("secret".to_owned(), json!(format!("whsec_{}", world.created)));
+        }
+        return (StatusCode::CREATED, json!({ "webhook": answer }));
+    }
+    let Some(id) = seen.path.strip_prefix("/api/v1/webhooks/") else { return not_found };
+    if seen.method == Method::DELETE {
+        let removed = world.webhooks.remove(id);
+        return if removed.is_some() { (StatusCode::NO_CONTENT, Value::Null) } else { not_found };
+    }
+    let Some(webhook) = world.webhooks.get_mut(id) else { return not_found };
+    if seen.method == Method::PATCH
+        && let Some(fields) = webhook.as_object_mut()
+    {
+        fields.insert("enabled".to_owned(), json!(true));
+    }
+    (StatusCode::OK, json!({ "webhook": webhook }))
+}
+
 /// A fresh store, the fleet and commands under test, the stand-ins, their logs and their world.
 pub struct Rig {
     pub store: Store,
@@ -260,6 +300,15 @@ pub async fn rig(cooldown: Duration) -> erris::Result<Rig> {
 
 /// [`rig`] with OpenTodo answering each request `pace` after it arrived.
 pub async fn paced_rig(cooldown: Duration, pace: Duration) -> erris::Result<Rig> {
+    built_rig(cooldown, pace, None).await
+}
+
+/// [`rig`] whose watch keeps every person's webhook pointed at `hooks_url`.
+pub async fn hooks_rig(hooks_url: &str) -> erris::Result<Rig> {
+    built_rig(Duration::ZERO, Duration::ZERO, Some(hooks_url.to_owned())).await
+}
+
+async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>) -> erris::Result<Rig> {
     let (store, pool) = fresh_store().await?;
     let world: Shared = Arc::new(Mutex::new(World {
         todos: Vec::new(),
@@ -275,6 +324,8 @@ pub async fn paced_rig(cooldown: Duration, pace: Duration) -> erris::Result<Rig>
         users: BTreeMap::new(),
         app_link_schemes: String::new(),
         export_fails: false,
+        webhooks: BTreeMap::new(),
+        webhook_refusal: None,
         created: 0,
     }));
     let slack_world = Arc::clone(&world);
@@ -295,6 +346,7 @@ pub async fn paced_rig(cooldown: Duration, pace: Duration) -> erris::Result<Rig>
             zone: Zone { tz: TimeZone::UTC, name: "UTC".to_owned(), default_time: civil::time(9, 0, 0, 0) },
             dry_run: false,
             cooldown,
+            hooks_url,
         },
         Arc::clone(&progress),
         clock.clone(),
