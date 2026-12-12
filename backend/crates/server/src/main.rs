@@ -157,7 +157,7 @@ async fn run(env: &Env) -> erris::Result<()> {
                 hooks::Receiver::new(store.clone(), queue, pending.clone(), stopped.clone(), Arc::clone(&metrics));
             let listen = &env.hooks.listen;
             let listener = TcpListener::bind(listen).await.wrap_report(format_args!("binding {listen}"))?;
-            let routes = hooks::router(path, receiver);
+            let routes = hooks::router(path, receiver, hooks::IN_FLIGHT, hooks::REQUEST_TIMEOUT);
             Some(tokio::spawn(async move { axum::serve(listener, routes).await }))
         }
         None => None,

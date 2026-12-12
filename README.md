@@ -324,7 +324,10 @@ How a delivery is taken:
 
 | Delivery | Answer |
 |---|---|
+| 64 requests in flight on the listener already | 503 |
+| not answered within 10 s of its start, such as a body that stalls | 408, the request cut |
 | the webhook id, timestamp or signature header missing, or a webhook no active connection owns | 401, empty |
+| a webhook id that is not 1 to 64 ASCII letters, digits and `-` | 401, empty, before the database is asked |
 | a signature not made with that webhook's secret, a timestamp more than 5 minutes off | 401, empty |
 | signed, but not a delivery the service reads | 400 |
 | a delivery id among the last 2048 taken, or an event without a task (`ping`) | 204, nothing done |
@@ -334,6 +337,18 @@ How a delivery is taken:
 
 An unknown webhook and a bad signature get the same answer, so nothing tells an outsider which ids exist. The 5-minute
 window and the remembered ids keep a captured delivery from being played again.
+
+The listener is open to the internet, so what anyone can make it spend is bounded:
+
+| Bound | Value | Over it |
+|---|---|---|
+| requests worked at once | 64 | 503; OpenTodo sends a delivery again |
+| time of one request, from its headers read to the answer, its body included | 10 s | 408, the request cut |
+| body | 256 KiB | 413 |
+| webhook id | 1 to 64 ASCII letters, digits and `-` | 401 without a database read |
+
+The clock starts once the request's headers are read: a client that sends its headers slowly is not cut by the
+service. The reverse proxy in front is expected to cut those, as it does for OpenTodo itself.
 
 - **The task is read again.** OpenTodo delivers at least once and in no order: the copy of the task in a delivery
   may be older than one already worked. So the service reads the task from OpenTodo as it is now and sends Slack

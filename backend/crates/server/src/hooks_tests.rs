@@ -1,7 +1,7 @@
 //! Tests of the webhook listener, its worker and [`crate::hooks::ensure`], against the stateful stand-ins of
 //! [`crate::test_rig`] and a store of their own (`just test-db`).
 
-use crate::hooks::{EVENTS, Pending, Receiver, Work, ensure, path_of, router, work};
+use crate::hooks::{EVENTS, IN_FLIGHT, Pending, REQUEST_TIMEOUT, Receiver, Work, ensure, path_of, router, work};
 use crate::test_rig::{Rig, UpdateAnswer, hooks_rig, rig, task};
 use crate::test_support::{browser, requests, sample, serve};
 use aws_lc_rs::hmac;
@@ -46,6 +46,11 @@ struct Hooked {
 }
 
 async fn hooked(capacity: usize) -> erris::Result<Hooked> {
+    bounded_hooked(capacity, IN_FLIGHT, REQUEST_TIMEOUT).await
+}
+
+/// [`hooked`] whose listener works at most `in_flight` requests at once and cuts one after `timeout`.
+async fn bounded_hooked(capacity: usize, in_flight: usize, timeout: Duration) -> erris::Result<Hooked> {
     let rig = rig(Duration::ZERO).await?;
     let connection = rig.connect("U1", "O1").await?;
     rig.store.set_webhook(connection.id, Some(&Hook { id: "w1".to_owned(), secret: SECRET.to_owned() })).await?;
@@ -54,7 +59,7 @@ async fn hooked(capacity: usize) -> erris::Result<Hooked> {
     let pending = Pending::default();
     let receiver =
         Receiver::new(rig.store.clone(), queue, pending.clone(), stopped, std::sync::Arc::clone(&rig.metrics));
-    let base = serve(router(PATH, receiver)).await?;
+    let base = serve(router(PATH, receiver, in_flight, timeout)).await?;
     Ok(Hooked { rig, connection, base, deliveries, pending, _stop: stop, client: browser()? })
 }
 
@@ -198,6 +203,113 @@ async fn refusals_are_401_with_an_empty_body_and_queue_nothing() -> erris::Resul
     be::eq!(got.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED)?;
     be::sure!(hooked.deliveries.try_recv().is_err(), "a refused delivery was queued")?;
     be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "queued")?, some("0"))?;
+    Ok(())
+}
+
+/// A webhook id that is not 1 to 64 ASCII letters, digits and `-` is 401 with an empty body, counted `unauthorized`,
+/// without the database asked: with the table of connections gone, such ids are still 401, while a well-formed id
+/// (64 characters too) reaches the store, fails there and is 503. Mutations: the check dropped or placed after the
+/// lookup (each malformed id would be 503), a 64-character id refused, a 65-character one taken.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_malformed_webhook_id_is_refused_without_a_store_call() -> erris::Result<()> {
+    let hooked = hooked(16).await?;
+    sqlx::query("ALTER TABLE connection RENAME TO connection_gone").execute(&hooked.rig.pool).await?;
+    let now = Timestamp::now().as_second();
+    let delivery = body("d1", "task.completed", "k1");
+    let malformed = ["", "w 1", "w_1", "w1/../w2", "w1%00", &"a".repeat(65)];
+    for webhook in malformed {
+        be::eq!(hooked.post(webhook, SECRET, now, &delivery).await?, (401, String::new()), "{webhook:?}")?;
+    }
+    be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "unauthorized")?, some("6"))?;
+    be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "busy")?, some("0"))?;
+    for webhook in ["w9", &"a".repeat(64)] {
+        be::eq!(hooked.post(webhook, SECRET, now, &delivery).await?.0, 503, "{webhook:?}")?;
+    }
+    be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "busy")?, some("2"))?;
+    Ok(())
+}
+
+/// Opens a connection to the listener at `base` and sends a delivery's headers and the start of a body that never
+/// ends: the request stays in flight until the listener cuts it or the connection is dropped.
+async fn stall(base: &str) -> erris::Result<tokio::net::TcpStream> {
+    let address = base.trim_start_matches("http://");
+    let stream = tokio::net::TcpStream::connect(address).await?;
+    let request = format!(
+        "POST {PATH} HTTP/1.1\r\nhost: {address}\r\ncontent-length: 1000\r\nx-opentodo-webhook: w1\r\n\r\n{{\"version\""
+    );
+    let mut rest = request.as_bytes();
+    while !rest.is_empty() {
+        stream.writable().await?;
+        let written = stream.try_write(rest);
+        match written {
+            core::result::Result::Ok(count) => rest = rest.get(count..).unwrap_or_default(),
+            core::result::Result::Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            core::result::Result::Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(stream)
+}
+
+/// The status line the listener answered on `stream`, waiting at most 5 s; what came by then otherwise.
+async fn status_line(stream: &tokio::net::TcpStream) -> erris::Result<String> {
+    let mut got = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut open = true;
+        while open && !got.contains(&b'\n') {
+            stream.readable().await?;
+            let mut buffer = [0_u8; 256];
+            let read = stream.try_read(&mut buffer);
+            match read {
+                core::result::Result::Ok(0) => open = false,
+                core::result::Result::Ok(count) => got.extend(buffer.iter().take(count)),
+                core::result::Result::Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                core::result::Result::Err(error) => return core::result::Result::Err(error),
+            }
+        }
+        core::result::Result::Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if let core::result::Result::Ok(read) = read {
+        read?;
+    }
+    Ok(String::from_utf8_lossy(&got).lines().next().unwrap_or_default().to_owned())
+}
+
+/// A request whose body stalls is cut once the listener's time is out: answered 408, and nothing queued. Mutation:
+/// no bound on a request's time (the request would hang, and the test's own 5 s wait would see no answer).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_request_whose_body_stalls_is_cut() -> erris::Result<()> {
+    let mut hooked = bounded_hooked(16, IN_FLIGHT, Duration::from_millis(300)).await?;
+    let stalled = stall(&hooked.base).await?;
+    be::eq!(status_line(&stalled).await?, "HTTP/1.1 408 Request Timeout")?;
+    be::sure!(hooked.deliveries.try_recv().is_err(), "a cut request was queued")?;
+    Ok(())
+}
+
+/// With the listener's limit of requests in flight taken by a request whose body stalls, a delivery is answered 503
+/// and counted `busy`; once that request is gone, the next is taken. Mutations: no limit on requests in flight (the
+/// delivery would be 204), a refusal over the limit not counted, a slot never given back.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_request_over_the_in_flight_limit_is_503() -> erris::Result<()> {
+    let hooked = bounded_hooked(16, 1, Duration::from_secs(30)).await?;
+    let stalled = stall(&hooked.base).await?;
+    // The listener reads the stalled request's headers and starts working it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    be::eq!(hooked.deliver("d1", "task.completed", "k1").await?, 503)?;
+    be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "busy")?, some("1"))?;
+    drop(stalled);
+    let mut status = 503;
+    for _ in 0..50 {
+        if status != 503 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        status = hooked.deliver("d1", "task.completed", "k1").await?;
+    }
+    be::eq!(status, 204)?;
     Ok(())
 }
 

@@ -51,7 +51,7 @@ pub enum Delivery {
     Ignored,
     Unauthorized,
     BadRequest,
-    /// 503: stopping, the connection unreadable, the queue full.
+    /// 503: the listener's requests in flight at their limit, stopping, the connection unreadable, the queue full.
     Busy,
 }
 

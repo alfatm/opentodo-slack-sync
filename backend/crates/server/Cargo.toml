@@ -25,6 +25,7 @@ slack = { workspace = true }
 store = { workspace = true }
 sync = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
+tower = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

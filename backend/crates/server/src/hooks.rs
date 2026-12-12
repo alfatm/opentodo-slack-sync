@@ -2,13 +2,17 @@
 //! for, and keeping each person's webhook as `HOOKS_URL` asks ([`ensure`]).
 //!
 //! The listener serves one route, `POST` on the path of `HOOKS_URL`, on an address of its own, so the one opened to
-//! the internet reaches nothing else of the service whatever the ingress does. A delivery is answered at once and
-//! worked behind it:
+//! the internet reaches nothing else of the service whatever the ingress does. It works at most 64 requests at once
+//! and gives each 10 s from its start to the answer. A delivery is answered at once and worked behind it:
 //!
 //! | Delivery | Answer |
 //! |---|---|
+//! | 64 requests in flight already | 503 |
+//! | not answered within 10 s of its start (a body that stalls) | 408, cut |
 //! | the service is stopping | 503 |
-//! | a header of webhook id, timestamp or signature missing, a webhook no active connection owns | 401, empty |
+//! | a header of webhook id, timestamp or signature missing | 401, empty |
+//! | a webhook id not 1–64 letters, digits or `-` (the database is not asked) | 401, empty |
+//! | a webhook no active connection owns | 401, empty |
 //! | a signature not made with that webhook's secret, a timestamp more than 5 minutes off | 401, empty |
 //! | the connection cannot be read | 503 |
 //! | signed, but not a delivery this service reads | 400 |
@@ -30,11 +34,12 @@
 use crate::fleet::{Fleet, Person};
 use crate::metrics::{Delivery, Metrics, Repair, Worked};
 use crate::web::harden;
-use axum::Router;
 use axum::body::Bytes;
+use axum::error_handling::HandleErrorLayer;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::post;
+use axum::{BoxError, Router};
 use erris::prelude::*;
 use jiff::Timestamp;
 use opentodo::hook::{self, Signed};
@@ -45,6 +50,8 @@ use store::{Connection, Hook, Store};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
+use tower::ServiceBuilder;
+use tower::load_shed::error::Overloaded;
 
 /// The events each person's webhook is made for: every change of a task that may change its to-do.
 pub const EVENTS: [&str; 4] = ["task.updated", "task.completed", "task.reopened", "task.deleted"];
@@ -58,6 +65,13 @@ const TOLERANCE_SECS: i64 = 300;
 const SEEN_IDS: usize = 2048;
 /// Deliveries worked at once.
 const WORKERS: usize = 8;
+/// Requests the listener works at once; one more is answered 503.
+pub const IN_FLIGHT: usize = 64;
+/// The longest a request may take from its start to the answer; one still unanswered then, its body still coming
+/// included, is cut with 408.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest webhook id taken; OpenTodo's are far shorter.
+const MAX_WEBHOOK_ID: usize = 64;
 
 const WEBHOOK_HEADER: &str = "x-opentodo-webhook";
 const TIMESTAMP_HEADER: &str = "x-opentodo-timestamp";
@@ -153,9 +167,37 @@ impl Receiver {
     }
 }
 
-/// The listener's one route, `POST path`; every other path and method is axum's 404 or 405.
-pub fn router(path: &str, receiver: Receiver) -> Router {
-    harden(Router::new().route(path, post(receive).layer(DefaultBodyLimit::max(MAX_BODY))).with_state(receiver))
+/// The listener's one route, `POST path`; every other path and method is axum's 404 or 405. At most `in_flight`
+/// requests are worked at once, one more answered 503 and counted `busy`; a request not answered within `timeout` of
+/// its start is cut with 408 and not counted. The service passes [`IN_FLIGHT`] and [`REQUEST_TIMEOUT`].
+pub fn router(path: &str, receiver: Receiver, in_flight: usize, timeout: Duration) -> Router {
+    let metrics = Arc::clone(&receiver.inner.metrics);
+    let bounds = ServiceBuilder::new()
+        .layer(HandleErrorLayer::new(move |error: BoxError| {
+            let metrics = Arc::clone(&metrics);
+            async move { refused(&metrics, &error) }
+        }))
+        .load_shed()
+        .concurrency_limit(in_flight)
+        .timeout(timeout);
+    let route = post(receive).layer(DefaultBodyLimit::max(MAX_BODY));
+    harden(Router::new().route(path, route).with_state(receiver).layer(bounds))
+}
+
+/// The answer of a request the bounds refused: 503 over the limit of requests in flight, 408 once its time is out.
+fn refused(metrics: &Metrics, error: &BoxError) -> StatusCode {
+    if error.is::<Overloaded>() {
+        metrics.hook_delivered(Delivery::Busy);
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    tracing::debug!(error = %error, "a request to the hooks listener was cut");
+    StatusCode::REQUEST_TIMEOUT
+}
+
+/// Whether `id` can be a webhook id: 1 to 64 ASCII letters, digits and `-`. Anything else is refused before the
+/// database is asked.
+fn well_formed(id: &str) -> bool {
+    (1..=MAX_WEBHOOK_ID).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 async fn receive(State(receiver): State<Receiver>, headers: HeaderMap, body: Bytes) -> StatusCode {
@@ -177,6 +219,10 @@ async fn answer(inner: &ReceiverInner, headers: &HeaderMap, body: &Bytes) -> (De
     else {
         return (Delivery::Unauthorized, StatusCode::UNAUTHORIZED);
     };
+    if !well_formed(webhook_id) {
+        tracing::debug!("a delivery for a webhook id that cannot be one");
+        return (Delivery::Unauthorized, StatusCode::UNAUTHORIZED);
+    }
     let found = inner.store.connection_by_webhook(webhook_id).await;
     let connection = match found {
         Ok(Some(connection)) => connection,
