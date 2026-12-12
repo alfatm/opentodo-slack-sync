@@ -1,9 +1,10 @@
-//! The OpenTodo REST client: tasks and accounts, for one account's API token.
+//! The OpenTodo REST client: tasks, accounts and a person's preferences, for one account's API token.
 //!
-//! - Every method is one request, never retried: the caller's next pass is the retry.
-//! - A refusal (any status outside 2xx) is an error naming the method, the path and the status, with OpenTodo's
-//!   `code` and `message` when its body carries them. No error and no `Debug` output names the token. [`dead_token`]
-//!   tells a refusal of the token itself from a failure that may pass.
+//! - Every method is one request, never retried: the caller's next pass is the retry. [`Client::allow_app_link`] is
+//!   the exception, a read and then at most one write.
+//! - A refusal (any status outside 2xx, but those a method names as an answer) is an error naming the method, the
+//!   path and the status, with OpenTodo's `code` and `message` when its body carries them. No error and no `Debug`
+//!   output names the token. [`dead_token`] tells a refusal of the token itself from a failure that may pass.
 //! - A task is read in the shape a pass needs ([`model::Task`]); members OpenTodo leaves out or sends as `null` read as
 //!   absent, and members this client does not know are ignored.
 
@@ -19,6 +20,8 @@ use std::time::Duration;
 
 /// How long one request may take, the answer's body included.
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// The most schemes OpenTodo keeps on a person's list of apps whose links it opens.
+const MAX_APP_LINK_SCHEMES: usize = 20;
 
 /// The account a token belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +121,49 @@ struct AccountWire {
 #[derive(Deserialize)]
 struct UserList {
     users: Vec<AccountWire>,
+}
+
+/// `GET /export`, of which only the preferences are read.
+#[derive(Deserialize)]
+struct ExportWire {
+    user_prefs: Option<Vec<PrefsWire>>,
+}
+
+/// One row of the export's `user_prefs`; the person's own is `"id":"me"`.
+#[derive(Deserialize)]
+struct PrefsWire {
+    id: Option<String>,
+    /// A string holding a JSON array of scheme names.
+    app_link_schemes: Option<String>,
+}
+
+/// The body of `POST /sync` carrying one change.
+#[derive(Serialize)]
+struct SyncWire<'a> {
+    device: &'a str,
+    cursor: i64,
+    features: [&'static str; 2],
+    ops: [OpWire<'a>; 1],
+}
+
+/// One change of a sync: `field` of the entity becomes `value`.
+#[derive(Serialize)]
+struct OpWire<'a> {
+    id: String,
+    entity: &'static str,
+    #[serde(rename = "entityId")]
+    entity_id: &'static str,
+    field: &'static str,
+    value: String,
+    ts: i64,
+    device: &'a str,
+}
+
+/// OpenTodo's answer to `POST /sync`: how many changes it applied and which it refused.
+#[derive(Deserialize)]
+struct SyncAnswer {
+    applied: u64,
+    rejected: Option<Vec<serde::de::IgnoredAny>>,
 }
 
 /// OpenTodo's refusal of one request. The status stays a value rather than only text, so [`dead_token`] reads it
@@ -238,6 +284,61 @@ impl Client {
             })
             .collect();
         Ok(users)
+    }
+
+    /// Puts `scheme` on the person's list of apps whose links OpenTodo opens, keeping what is there.
+    ///
+    /// `true` when the scheme is on the list afterwards (it was there, or was added). `false` when it cannot be
+    /// there: the list is not readable as a list (an encrypted account), is full (20 entries), or OpenTodo refused
+    /// the write (a 400, or the change listed as rejected); nothing is written in the first two cases. `device` names
+    /// this service to OpenTodo's sync (one fixed id per person); `now_ms` is the clock of the write, unix
+    /// milliseconds. Any other refusal is an error, as from every method.
+    pub async fn allow_app_link(&self, scheme: &str, device: &str, now_ms: i64) -> erris::Result<bool> {
+        let (request, what) = self.request(Method::GET, &["export"], None)?;
+        let export: ExportWire = self.send(request, &what).await?;
+        let raw = export
+            .user_prefs
+            .unwrap_or_default()
+            .into_iter()
+            .find(|prefs| prefs.id.as_deref() == Some("me"))
+            .and_then(|prefs| prefs.app_link_schemes)
+            .unwrap_or_default();
+        let parsed = if raw.is_empty() { Some(Vec::new()) } else { serde_json::from_str::<Vec<String>>(&raw).ok() };
+        let Some(mut schemes) = parsed else {
+            return Ok(false);
+        };
+        if schemes.iter().any(|known| known == scheme) {
+            return Ok(true);
+        }
+        if schemes.len() >= MAX_APP_LINK_SCHEMES {
+            return Ok(false);
+        }
+        schemes.push(scheme.to_owned());
+        let value = serde_json::to_string(&schemes).wrap_report("writing the list of app link schemes")?;
+        let op = OpWire {
+            id: uuid::Uuid::new_v4().to_string(),
+            entity: "user_prefs",
+            entity_id: "me",
+            field: "app_link_schemes",
+            value,
+            ts: now_ms,
+            device,
+        };
+        let body = SyncWire { device, cursor: 0, features: ["push_only", "invalid_ops"], ops: [op] };
+        let (request, what) = self.request(Method::POST, &["sync"], None)?;
+        let sent = request.json(&body).bearer_auth(&self.token).send().await;
+        let response = sent.wrap_report(format_args!("calling OpenTodo: {what}"))?;
+        let status = response.status();
+        let answer = response.bytes().await.wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
+        if status == StatusCode::BAD_REQUEST {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            return Err(refused(&what, status, &answer));
+        }
+        let synced: SyncAnswer =
+            serde_json::from_slice(&answer).wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
+        Ok(synced.applied == 1 && synced.rejected.unwrap_or_default().is_empty())
     }
 
     /// A request to `segments` under `/api/v1`, each one escaped, and the words that name it in an error.
