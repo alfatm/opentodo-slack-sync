@@ -1,7 +1,7 @@
 //! The OpenTodo REST client: tasks, accounts and a person's preferences, for one account's API token.
 //!
-//! - Every method is one request, never retried: the caller's next pass is the retry. [`Client::allow_app_link`] is
-//!   the exception, a read and then at most one write.
+//! - Every method is one request, never retried: the caller's next pass is the retry. [`Client::allow_app_link`] and
+//!   [`Client::allow_agent_changes`] are the exceptions, a read and then at most one write.
 //! - A refusal (any status outside 2xx, but those a method names as an answer) is an error naming the method, the
 //!   path and the status, with OpenTodo's `code` and `message` when its body carries them. No error and no `Debug`
 //!   output names the token. [`dead_token`] tells a refusal of the token itself from a failure that may pass.
@@ -222,6 +222,18 @@ struct PrefsWire {
     id: Option<String>,
     /// A string holding a JSON array of scheme names.
     app_link_schemes: Option<String>,
+}
+
+/// `GET` and `PUT /me/agent-access`, of which only the person's own switch is read.
+#[derive(Deserialize)]
+struct AgentAccessWire {
+    allow_writes: bool,
+}
+
+/// The body of `PUT /me/agent-access` that turns the person's switch on.
+#[derive(Serialize)]
+struct AllowWritesWire {
+    allow_writes: bool,
 }
 
 /// The body of `POST /sync` carrying one change.
@@ -467,6 +479,47 @@ impl Client {
         let synced: SyncAnswer =
             serde_json::from_slice(&answer).wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
         Ok(synced.applied == 1 && synced.rejected.unwrap_or_default().is_empty())
+    }
+
+    /// Lets AI assistants change the person's tasks (their own switch in Settings → AI). `true` when it is on
+    /// afterwards (it was on, or was turned on). One read, then at most one write.
+    ///
+    /// `false` when OpenTodo refuses either call with 403 (a token that may not, a demo instance) or still answers the
+    /// switch off after the write. Any other refusal is an error, as from every method; the owner's switch and the
+    /// assistant's own token scope are not touched.
+    pub async fn allow_agent_changes(&self) -> erris::Result<bool> {
+        let (request, what) = self.request(Method::GET, &["me", "agent-access"], None)?;
+        let read: Option<AgentAccessWire> = self.send_or_forbidden(request, &what).await?;
+        let Some(access) = read else {
+            return Ok(false);
+        };
+        if access.allow_writes {
+            return Ok(true);
+        }
+        let (request, what) = self.request(Method::PUT, &["me", "agent-access"], None)?;
+        let body = AllowWritesWire { allow_writes: true };
+        let written: Option<AgentAccessWire> = self.send_or_forbidden(request.json(&body), &what).await?;
+        Ok(written.is_some_and(|access| access.allow_writes))
+    }
+
+    /// As [`Self::send`], but a 403 is `None`.
+    async fn send_or_forbidden<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        what: &str,
+    ) -> erris::Result<Option<T>> {
+        let response =
+            request.bearer_auth(&self.token).send().await.wrap_report(format_args!("calling OpenTodo: {what}"))?;
+        let status = response.status();
+        if status == StatusCode::FORBIDDEN {
+            return Ok(None);
+        }
+        let body = response.bytes().await.wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
+        if !status.is_success() {
+            return Err(refused(what, status, &body));
+        }
+        let found = serde_json::from_slice(&body).wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
+        Ok(Some(found))
     }
 
     /// A request to `segments` under `/api/v1`, each one escaped, and the words that name it in an error.

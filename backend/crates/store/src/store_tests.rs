@@ -91,6 +91,7 @@ fn debug_shows_no_token() -> erris::Result<()> {
         opentodo_user_id: "O1".to_owned(),
         opentodo_token: OPENTODO_TOKEN.to_owned(),
         app_links: false,
+        agent_changes_set: false,
         webhook: Some(hook("W1", "a")),
     };
     be::contains!(format!("{connection:?}"), "W1")?;
@@ -519,6 +520,43 @@ async fn app_links_start_false_read_back_and_reset_on_reconnect() -> erris::Resu
     be::sure!(!again.app_links, "a reconnect kept app links")?;
     let found = be::some!(store.connection_by_slack_user("U1").await?)?;
     be::eq!((found.id, found.app_links), (again.id, false))?;
+    Ok(())
+}
+
+/// Whether AI assistants were let change the tasks starts false for a new connection, reads back through every reader
+/// of a connection once set, for that connection only; a reconnect of the same person starts false again; an unknown
+/// id is no error. Mutations: the column defaulting to true; the flag left out of a read (always false) or of the
+/// insert's answer; the update not filtered by id (the other connection is then set); the reconnect carrying the old
+/// row's flag over.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn agent_changes_start_unset_read_back_and_reset_on_reconnect() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    be::sure!(!mine.agent_changes_set, "a new connection starts set")?;
+    let flags = |connections: Vec<Connection>| -> Vec<(String, bool)> {
+        connections.into_iter().map(|c| (c.slack_user_id, c.agent_changes_set)).collect()
+    };
+    be::eq!(flags(store.active_connections().await?), vec![("U1".to_owned(), false), ("U2".to_owned(), false)])?;
+
+    store.set_webhook(mine.id, Some(&hook("W1", "a"))).await?;
+    store.set_agent_changes_set(mine.id).await?;
+    store.set_agent_changes_set(4242).await?;
+    be::eq!(flags(store.active_connections().await?), vec![("U1".to_owned(), true), ("U2".to_owned(), false)])?;
+    let found = be::some!(store.connection_by_slack_user("U1").await?)?;
+    be::sure!(found.agent_changes_set, "the flag does not read back by Slack user")?;
+    let owner = be::some!(store.connection_by_webhook("W1").await?)?;
+    be::sure!(owner.agent_changes_set, "the flag does not read back by webhook")?;
+    let other = be::some!(store.connection_by_slack_user("U2").await?)?;
+    be::eq!((other.id, other.agent_changes_set), (theirs.id, false))?;
+
+    let again = store.upsert_connection(&new_connection("U1", "O1", "c")).await?;
+    be::sure!(!again.agent_changes_set, "a reconnect kept the flag")?;
+    let found = be::some!(store.connection_by_slack_user("U1").await?)?;
+    be::eq!((found.id, found.agent_changes_set), (again.id, false))?;
+    let other = be::some!(store.connection_by_slack_user("U2").await?)?;
+    be::sure!(!other.agent_changes_set, "another connection took the flag")?;
     Ok(())
 }
 

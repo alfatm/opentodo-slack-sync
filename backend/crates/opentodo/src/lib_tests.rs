@@ -598,6 +598,89 @@ async fn allow_app_link_tells_a_refused_write_from_a_failure() -> erris::Result<
     Ok(())
 }
 
+/// OpenTodo's agent access as `GET` and `PUT /me/agent-access` answer it, the person's switch `allow_writes`.
+fn agent_access(allow_writes: bool) -> serde_json::Value {
+    json!({ "allow_writes": allow_writes, "mcp_enabled": false, "owner_allows_writes": false })
+}
+
+/// `allow_agent_changes` against a stand-in that answers `read` to the `GET` and `write` to the `PUT`; what it returned
+/// and what the stand-in saw.
+async fn allow_agents(read: Answer, write: Answer) -> erris::Result<(erris::Result<bool>, Vec<Seen>)> {
+    let (base, requests) =
+        stand_in(vec![("GET /api/v1/me/agent-access", read), ("PUT /api/v1/me/agent-access", write)]).await?;
+    let allowed = Client::new(&base, TOKEN)?.allow_agent_changes().await;
+    Ok((allowed, seen(&requests).await))
+}
+
+/// A switch already on answers `true` after the read alone, with the bearer token. Mutations: the `PUT` sent whatever
+/// the read said; `allow_writes` not read (or read from `owner_allows_writes`).
+#[tokio::test]
+async fn allow_agent_changes_writes_nothing_when_the_switch_is_on() -> erris::Result<()> {
+    let (allowed, seen) = allow_agents(ok(agent_access(true)), ok(agent_access(true))).await?;
+    be::sure!(allowed?, "a switch already on was not taken as on")?;
+    let calls: Vec<_> = seen.iter().map(|seen| (seen.call.as_str(), seen.authorization.clone())).collect();
+    be::eq!(calls, vec![("GET /api/v1/me/agent-access", Some(format!("Bearer {TOKEN}")))])?;
+    Ok(())
+}
+
+/// A switch that is off gets one `PUT` of exactly `{"allow_writes":true}` with the bearer token, and the answer is the
+/// reply's `allow_writes`: `true` when it took, `false` when OpenTodo still says off. Mutations: a member added to or
+/// renamed in the body, `false` sent; the `PUT` taken as done without reading its reply; the wrong method (`PATCH`,
+/// `POST`) or path.
+#[tokio::test]
+async fn allow_agent_changes_turns_the_switch_on_and_reads_the_reply() -> erris::Result<()> {
+    for (reply, want) in [(true, true), (false, false)] {
+        let (allowed, seen) = allow_agents(ok(agent_access(false)), ok(agent_access(reply))).await?;
+        be::eq!(allowed?, want, "reply {reply}")?;
+        let calls: Vec<_> = seen.iter().map(|seen| seen.call.as_str()).collect();
+        be::eq!(calls, vec!["GET /api/v1/me/agent-access", "PUT /api/v1/me/agent-access"])?;
+        let bearer = format!("Bearer {TOKEN}");
+        be::sure!(seen.iter().all(|seen| seen.authorization.as_deref() == Some(bearer.as_str())), "{seen:?}")?;
+        let write = be::some!(seen.get(1))?;
+        be::eq!(write.body.clone(), Some(json!({ "allow_writes": true })))?;
+    }
+    Ok(())
+}
+
+/// A 403 on the read answers `false` without a write, and a 403 on the write answers `false`; a 401 on either call is
+/// an error `dead_token` recognises; a 500 is an error naming the call and the status that is not a dead token, and
+/// names no token. Mutations: a 403 turned into an error (a demo instance would warn on every start) or into `true`;
+/// the write sent after a refused read; a 401 swallowed into `false` (the token's death would go unseen); a 500
+/// swallowed into `false`.
+#[tokio::test]
+async fn allow_agent_changes_tells_a_refusal_from_a_failure() -> erris::Result<()> {
+    let forbidden = json!({ "error": { "code": "forbidden", "message": "demo instance" } });
+    let refused = || Answer { status: StatusCode::FORBIDDEN, body: forbidden.to_string() };
+    let (allowed, seen) = allow_agents(refused(), ok(agent_access(true))).await?;
+    be::sure!(!allowed?, "a refused read was taken as on")?;
+    be::len!(seen, 1)?;
+    let (allowed, seen) = allow_agents(ok(agent_access(false)), refused()).await?;
+    be::sure!(!allowed?, "a refused write was taken as on")?;
+    be::len!(seen, 2)?;
+
+    let unauthorized = json!({ "error": { "code": "unauthorized", "message": "authentication required" } });
+    let dead = || Answer { status: StatusCode::UNAUTHORIZED, body: unauthorized.to_string() };
+    for (read, write) in [(dead(), ok(agent_access(true))), (ok(agent_access(false)), dead())] {
+        let (allowed, _) = allow_agents(read, write).await?;
+        let report = be::err!(allowed)?;
+        be::sure!(dead_token(&report), "{report:?}")?;
+    }
+
+    let broken = || Answer { status: StatusCode::INTERNAL_SERVER_ERROR, body: "{}".into() };
+    for (read, write, call) in [
+        (broken(), ok(agent_access(true)), "GET /api/v1/me/agent-access"),
+        (ok(agent_access(false)), broken(), "PUT /api/v1/me/agent-access"),
+    ] {
+        let (allowed, _) = allow_agents(read, write).await?;
+        let report = be::err!(allowed)?;
+        be::sure!(!dead_token(&report), "{report:?}")?;
+        let said = format!("{report:?} {report}");
+        be::sure!(said.contains(call) && said.contains("500"), "{said}")?;
+        be::sure!(!said.contains(TOKEN), "{said}")?;
+    }
+    Ok(())
+}
+
 const HOOK_URL: &str = "https://sync.example.com/opentodo/hook";
 const HOOK_SECRET: &str = "whsec_c2VjcmV0LW9mLXRoZS1ob29r";
 

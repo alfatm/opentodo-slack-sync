@@ -1,7 +1,9 @@
 //! `opentodo-slack-sync`: configuration, the Socket Mode loop of what people ask, the OpenTodo watch, the invitation
-//! loop, the HTTP server of health and the connect flow, and with `HOOKS_URL` the listener of OpenTodo's webhook
-//! deliveries and their worker.
+//! loop, the HTTP server of health and the connect flow, with `HOOKS_URL` the listener of OpenTodo's webhook
+//! deliveries and their worker, and with `OPENTODO_ALLOW_AGENT_CHANGES` a start-up task that lets AI assistants
+//! change the tasks of people connected before.
 
+mod agents;
 mod commands;
 mod config;
 mod fleet;
@@ -12,6 +14,8 @@ mod pass;
 mod socket;
 mod web;
 
+#[cfg(test)]
+mod agents_tests;
 #[cfg(test)]
 mod commands_tests;
 #[cfg(test)]
@@ -110,6 +114,7 @@ async fn run(env: &Env) -> erris::Result<()> {
             env.slack.api_url.clone(),
             connected,
             hooks_url.map(str::to_owned),
+            env.opentodo.allow_agent_changes,
         ),
         health,
     );
@@ -119,6 +124,11 @@ async fn run(env: &Env) -> erris::Result<()> {
     let mut terminate = signal(SignalKind::terminate()).wrap_report("listening for SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).wrap_report("listening for SIGINT")?;
     let (stop, stopped) = watch::channel(false);
+    // People connected before the setting was turned on; those connecting from now on are handled as they connect.
+    let catching_up = env
+        .opentodo
+        .allow_agent_changes
+        .then(|| tokio::spawn(agents::catch_up(store.clone(), env.opentodo.url.clone(), stopped.clone())));
     let (queue, deliveries) = mpsc::channel(hooks::QUEUE_CAPACITY);
     let hooks_server = match &hooks_path {
         Some(path) => {
@@ -176,6 +186,7 @@ async fn run(env: &Env) -> erris::Result<()> {
         listen = %env.listen,
         hooks = hooks_server.is_some(),
         hooks_listen = %env.hooks.listen,
+        agent_changes = env.opentodo.allow_agent_changes,
         "started",
     );
 
@@ -200,6 +211,12 @@ async fn run(env: &Env) -> erris::Result<()> {
         let invited = inviting.await;
         if let Some(failure) = invited.err() {
             tracing::warn!(error = %failure, "the invitation loop ended abnormally");
+        }
+    }
+    if let Some(catching_up) = catching_up {
+        let caught_up = catching_up.await;
+        if let Some(failure) = caught_up.err() {
+            tracing::warn!(error = %failure, "the start-up task letting AI apps change tasks ended abnormally");
         }
     }
     server.abort();

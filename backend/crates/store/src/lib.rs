@@ -9,7 +9,8 @@
 //! - One connection per Slack user and one per OpenTodo account: a new connection replaces every row holding either.
 //! - What Slack said about each to-do on the last pass belongs to its connection: a replaced connection takes its
 //!   pairs with it, so a reconnect starts with no memory and the sync merges each pair as if it had never seen it.
-//!   Whether the person's links open in the Slack app is forgotten alike: a reconnect starts without.
+//!   Whether the person's links open in the Slack app, and whether AI assistants were let change their tasks, are
+//!   forgotten alike: a reconnect starts without.
 //! - A connection owns at most one OpenTodo webhook, and one webhook belongs to one connection at most. Its secret is
 //!   sealed like the tokens, bound to the webhook's id. A reconnect starts without a webhook.
 //! - A person's task template belongs to the person (Slack team and user), not to a connection row: a reconnect
@@ -47,8 +48,8 @@ const PENDING_SLACK_TOKEN: &str = "pending_slack.slack_token";
 const CONNECTION_WEBHOOK_SECRET: &str = "connection.webhook_secret";
 
 /// A `connection` row as read: id, Slack user, Slack team, sealed Slack token, OpenTodo user, sealed OpenTodo token,
-/// whether app links open, webhook id, sealed webhook secret.
-type ConnectionRow = (i64, String, String, Vec<u8>, String, Vec<u8>, bool, Option<String>, Option<Vec<u8>>);
+/// whether app links open, whether AI assistants were let change the tasks, webhook id, sealed webhook secret.
+type ConnectionRow = (i64, String, String, Vec<u8>, String, Vec<u8>, bool, bool, Option<String>, Option<Vec<u8>>);
 
 /// One person's connection, with both tokens opened for the caller.
 pub struct Connection {
@@ -61,6 +62,10 @@ pub struct Connection {
     /// Whether OpenTodo opens this person's links into the Slack app. A new connection, a reconnect too, starts
     /// without.
     pub app_links: bool,
+    /// Whether the service turned on the person's own switch that lets AI assistants change their tasks. Set once, not
+    /// watched: a person who switches it off afterwards keeps it off. A new connection, a reconnect too, starts
+    /// without.
+    pub agent_changes_set: bool,
     /// The connection's OpenTodo webhook, its secret opened. A new connection, a reconnect too, starts without.
     pub webhook: Option<Hook>,
 }
@@ -282,9 +287,9 @@ impl Store {
             .execute(&mut *tx)
             .await
             .wrap_report("removing the connections a new one replaces")?;
-        let (id, app_links): (i64, bool) = sqlx::query_as(
+        let (id, app_links, agent_changes_set): (i64, bool, bool) = sqlx::query_as(
             "INSERT INTO connection (slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token) \
-             VALUES ($1, $2, $3, $4, $5) RETURNING id, app_links",
+             VALUES ($1, $2, $3, $4, $5) RETURNING id, app_links, agent_changes_set",
         )
         .bind(&new.slack_user_id)
         .bind(&new.slack_team_id)
@@ -303,6 +308,7 @@ impl Store {
             opentodo_user_id: new.opentodo_user_id.clone(),
             opentodo_token: new.opentodo_token.clone(),
             app_links,
+            agent_changes_set,
             webhook: None,
         })
     }
@@ -313,7 +319,8 @@ impl Store {
     pub async fn active_connections(&self) -> erris::Result<Vec<Connection>> {
         let rows: Vec<ConnectionRow> = sqlx::query_as(
             "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links, \
-             webhook_id, webhook_secret FROM connection WHERE disabled_at IS NULL ORDER BY created_at, id",
+             agent_changes_set, webhook_id, webhook_secret FROM connection WHERE disabled_at IS NULL \
+             ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await
@@ -344,7 +351,8 @@ impl Store {
     pub async fn connection_by_slack_user(&self, slack_user_id: &str) -> erris::Result<Option<Connection>> {
         let row: Option<ConnectionRow> = sqlx::query_as(
             "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links, \
-             webhook_id, webhook_secret FROM connection WHERE slack_user_id = $1 AND disabled_at IS NULL",
+             agent_changes_set, webhook_id, webhook_secret FROM connection \
+             WHERE slack_user_id = $1 AND disabled_at IS NULL",
         )
         .bind(slack_user_id)
         .fetch_optional(&self.pool)
@@ -362,7 +370,8 @@ impl Store {
     pub async fn connection_by_webhook(&self, webhook_id: &str) -> erris::Result<Option<Connection>> {
         let row: Option<ConnectionRow> = sqlx::query_as(
             "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links, \
-             webhook_id, webhook_secret FROM connection WHERE webhook_id = $1 AND disabled_at IS NULL",
+             agent_changes_set, webhook_id, webhook_secret FROM connection \
+             WHERE webhook_id = $1 AND disabled_at IS NULL",
         )
         .bind(webhook_id)
         .fetch_optional(&self.pool)
@@ -385,6 +394,7 @@ impl Store {
             opentodo_user_id,
             opentodo_token,
             app_links,
+            agent_changes_set,
             webhook_id,
             webhook_secret,
         ) = row;
@@ -414,6 +424,7 @@ impl Store {
             opentodo_user_id,
             opentodo_token,
             app_links,
+            agent_changes_set,
             webhook,
         })
     }
@@ -442,6 +453,19 @@ impl Store {
             .execute(&self.pool)
             .await
             .wrap_report(format_args!("remembering whether app links open for connection {connection_id}"))?;
+        Ok(())
+    }
+
+    /// Remembers that the service turned on the person's switch that lets AI assistants change their tasks, so it is
+    /// not turned on again for this connection. An unknown id changes nothing and is not an error.
+    pub async fn set_agent_changes_set(&self, connection_id: i64) -> erris::Result<()> {
+        sqlx::query("UPDATE connection SET agent_changes_set = true WHERE id = $1")
+            .bind(connection_id)
+            .execute(&self.pool)
+            .await
+            .wrap_report(format_args!(
+                "remembering that AI assistants may change the tasks of connection {connection_id}"
+            ))?;
         Ok(())
     }
 

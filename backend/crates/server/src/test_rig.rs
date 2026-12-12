@@ -65,6 +65,11 @@ pub struct World {
     pub webhooks: BTreeMap<String, Value>,
     /// OpenTodo refuses every request on `/api/v1/webhooks` with this status and `code`.
     pub webhook_refusal: Option<(StatusCode, &'static str)>,
+    /// The OpenTodo tokens whose person has the switch on that lets AI assistants change their tasks, as
+    /// `/api/v1/me/agent-access` holds it.
+    pub agent_writes: BTreeSet<String>,
+    /// OpenTodo refuses every request on `/api/v1/me/agent-access` with this status.
+    pub agent_refusal: Option<StatusCode>,
     created: i64,
 }
 
@@ -200,6 +205,17 @@ fn opentodo_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
     if seen.path == "/api/v1/me" {
         return (StatusCode::OK, json!({ "user": { "id": "O7", "email": "new@example.com", "name": "New" } }));
     }
+    if seen.path == "/api/v1/me/agent-access" {
+        if let Some(status) = world.agent_refusal {
+            return (status, json!({ "error": { "code": "refused", "message": "refused" } }));
+        }
+        let token = seen.authorization.as_deref().and_then(|bearer| bearer.strip_prefix("Bearer ")).unwrap_or_default();
+        if seen.method == Method::PUT && seen.body.get("allow_writes") == Some(&Value::Bool(true)) {
+            world.agent_writes.insert(token.to_owned());
+        }
+        let on = world.agent_writes.contains(token);
+        return (StatusCode::OK, json!({ "allow_writes": on, "mcp_enabled": false, "owner_allows_writes": false }));
+    }
     if seen.path == "/api/v1/export" {
         if world.export_fails {
             return (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": { "code": "internal", "message": "down" } }));
@@ -329,6 +345,8 @@ async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>
         export_fails: false,
         webhooks: BTreeMap::new(),
         webhook_refusal: None,
+        agent_writes: BTreeSet::new(),
+        agent_refusal: None,
         created: 0,
     }));
     let slack_world = Arc::clone(&world);

@@ -225,6 +225,7 @@ connect again from the connect page.
 | `HOOKS_URL` | unset | the public address OpenTodo delivers each person's webhook to, e.g. `https://todo.example.com/api/slack-sync/hooks/opentodo`; unset or empty, no webhooks |
 | `HOOKS_LISTEN` | `0.0.0.0:8081` | the listener of the deliveries, bound only with `HOOKS_URL`; it serves the path of `HOOKS_URL` and nothing else |
 | `OPENTODO_POLL_SECONDS` | `900` with `HOOKS_URL`, `60` without | seconds between two rounds of the watch, at least 10 |
+| `OPENTODO_ALLOW_AGENT_CHANGES` | `false` | turn on each connected person's "Let AI apps and agents change my tasks" in OpenTodo, once per connection, see [AI assistants changing tasks](#ai-assistants-changing-tasks) |
 | `SYNC_COOLDOWN_SECONDS` | `30` | the shortest time between two full passes of one person |
 | `DRY_RUN` | `false` | log what a pass, the watch and an invitation round would send, and send nothing; replies say so |
 | `LISTEN` | `0.0.0.0:8080` | |
@@ -282,6 +283,29 @@ What an operator provides:
   page, whatever the ingress does.
 
 Without `HOOKS_URL` nothing listens on `HOOKS_LISTEN`, no webhook is made, and the watch looks every minute as before.
+
+## AI assistants changing tasks
+
+OpenTodo lets an AI assistant connected over its MCP endpoint change a person's tasks only while that person has
+switched on "Let AI apps and agents change my tasks" (Settings → AI). OpenTodo has no server-wide default for it: only
+the person sets it, signed in or with a full-access token. This service holds such a token for everyone connected to
+it, so where the organisation's policy is that assistants may change tasks, `OPENTODO_ALLOW_AGENT_CHANGES=true` turns
+the switch on for them.
+
+| When | What happens |
+|---|---|
+| a person connects | their switch is turned on, after the first pass is asked for |
+| the service starts | the same for every active connection not done yet: people connected before the setting was on, or whom OpenTodo refused last time; one after another, cut short by a stop |
+| the switch was on already | nothing is written; the connection is marked done |
+| OpenTodo refuses (403: a token that may not, a demo instance) | an info line; nothing is marked, so the next start asks again |
+| any other failure, a dead token included | a warning; nothing is marked, so the next start asks again; switching off a connection whose token is dead stays with the passes |
+| the setting is off | nothing is asked, whatever a connection is marked |
+
+- **Once per connection, never watched.** A person who switches it off afterwards keeps it off; their choice holds
+  until they connect again, which makes a new connection that is not done yet.
+- **Only people connected to this service.** Everyone else keeps their own setting.
+- **Not all that an assistant needs.** OpenTodo's owner must still allow agents to write on the server, and the
+  assistant's own token must carry the scope to write: this switch is the person's part only.
 
 ## First start
 

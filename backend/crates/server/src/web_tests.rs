@@ -328,7 +328,8 @@ async fn rig_at(public: &str) -> erris::Result<Rig> {
     let slack_api = format!("{slack_base}/api");
     let app = slack::App::new(&slack_api, AUTHORIZE, "CID", "client-secret", None)?;
     let (connected, _) = mpsc::unbounded_channel();
-    let web = Web::new(store.clone(), Arc::new(app), Public::parse(public)?, opentodo_base, slack_api, connected, None);
+    let public = Public::parse(public)?;
+    let web = Web::new(store.clone(), Arc::new(app), public, opentodo_base, slack_api, connected, None, false);
     let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240 };
     let base = serve(router(web, health)).await?;
     Ok(Rig { base, store, pool, slack, opentodo, client: browser()? })
@@ -708,6 +709,15 @@ async fn a_finished_connection_gets_its_first_pass() -> erris::Result<()> {
 /// `hooks_url` as `HOOKS_URL`, and `U7` of workspace `T1` finishing it with the good token: the status of the finish
 /// answer.
 async fn finish_on(rig: &crate::test_rig::Rig, hooks_url: Option<&str>) -> erris::Result<reqwest::StatusCode> {
+    finish_with(rig, hooks_url, false).await
+}
+
+/// [`finish_on`] with `agent_changes` as `OPENTODO_ALLOW_AGENT_CHANGES`.
+async fn finish_with(
+    rig: &crate::test_rig::Rig,
+    hooks_url: Option<&str>,
+    agent_changes: bool,
+) -> erris::Result<reqwest::StatusCode> {
     let (connected, first_passes) = mpsc::unbounded_channel();
     tokio::spawn(rig.commands.clone().first_passes(first_passes));
     let app = slack::App::new(&rig.slack_api, AUTHORIZE, "CID", "client-secret", None)?;
@@ -720,6 +730,7 @@ async fn finish_on(rig: &crate::test_rig::Rig, hooks_url: Option<&str>) -> erris
         rig.slack_api.clone(),
         connected,
         hooks_url.map(str::to_owned),
+        agent_changes,
     );
     let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240 };
     let base = serve(router(web, health)).await?;
@@ -772,6 +783,44 @@ async fn connecting_allows_the_slack_links_where_opentodo_lets_it() -> erris::Re
         let description = description.as_ref().and_then(Value::as_str).unwrap_or_default().to_owned();
         be::sure!(description.starts_with(link), "{case}: {description}")?;
         be::eq!(rig.world().app_link_schemes, kept, "{case}")?;
+    }
+    Ok(())
+}
+
+/// With `OPENTODO_ALLOW_AGENT_CHANGES`, connecting reads the person's agent access and turns it on with exactly
+/// `{"allow_writes":true}` under the new token, and the connection remembers it; with the setting off nothing is asked.
+/// OpenTodo refusing (403) or failing (500) leaves the person connected, the row unset and the first pass run.
+/// Mutations: the setting not read (asked when off, or not asked when on); the answer not stored, or stored on a
+/// refusal; a refusal or a failure failing the connect or skipping the first pass.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn connecting_lets_ai_apps_change_tasks_when_the_setting_says_so() -> erris::Result<()> {
+    let put = ("PUT".to_owned(), json!({ "allow_writes": true }));
+    let get = ("GET".to_owned(), Value::Null);
+    let cases = [
+        ("on", true, None, vec![get.clone(), put], true),
+        ("off", false, None, vec![], false),
+        ("refused", true, Some(StatusCode::FORBIDDEN), vec![get.clone()], false),
+        ("failed", true, Some(StatusCode::INTERNAL_SERVER_ERROR), vec![get], false),
+    ];
+    for (case, setting, refusal, calls, set) in cases {
+        let rig = crate::test_rig::rig(Duration::ZERO).await?;
+        {
+            let mut world = rig.world();
+            world.agent_refusal = refusal;
+            world.todos.push(crate::test_rig::todo("T1", "pending", "Call Bob", None));
+        }
+        be::eq!(finish_with(&rig, None, setting).await?, reqwest::StatusCode::OK, "{case}")?;
+        let asked: Vec<Seen> =
+            requests(&rig.opentodo).into_iter().filter(|seen| seen.path == "/api/v1/me/agent-access").collect();
+        let bearer = Some(format!("Bearer {GOOD_TOKEN}"));
+        be::sure!(asked.iter().all(|seen| seen.authorization == bearer), "{case}: {asked:?}")?;
+        let asked: Vec<(String, Value)> = asked.into_iter().map(|seen| (seen.method.to_string(), seen.body)).collect();
+        be::eq!(asked, calls, "{case}")?;
+        let connection = be::some!(rig.store.connection_by_slack_user("U7").await?, "{case}")?;
+        be::eq!(connection.agent_changes_set, set, "{case}")?;
+        be::eq!(rig.world().agent_writes.contains(GOOD_TOKEN), set, "{case}")?;
+        be::sure!(until(|| !rig.titles().is_empty()).await, "{case}: no first pass")?;
     }
     Ok(())
 }

@@ -10,7 +10,8 @@
 //! `slack` on the person's list of apps whose links OpenTodo opens (a refusal or a failure only means tasks link to the
 //! web address), gives it its OpenTodo webhook when `HOOKS_URL` is set and deletes the one of the connection it
 //! replaced (a failure only means the watch carries the changes until its next round makes it), then asks for its
-//! first full pass, so the person sees their to-dos without a command.
+//! first full pass, so the person sees their to-dos without a command. With `OPENTODO_ALLOW_AGENT_CHANGES` it then
+//! turns on the person's switch that lets AI assistants change their tasks; a refusal or a failure is only logged.
 //!
 //! | `PUBLIC_URL` | Cookies | Attributes |
 //! |---|---|---|
@@ -163,11 +164,15 @@ struct Inner {
     connected: mpsc::UnboundedSender<String>,
     /// `HOOKS_URL`: a finished connection gets its OpenTodo webhook pointed here.
     hooks_url: Option<String>,
+    /// `OPENTODO_ALLOW_AGENT_CHANGES`: a finished connection lets AI assistants change the person's tasks.
+    allow_agent_changes: bool,
 }
 
 impl Web {
     /// `connected` hears the Slack user id of every connection finished, for its first full pass; with `hooks_url`
-    /// a finished connection gets its OpenTodo webhook.
+    /// a finished connection gets its OpenTodo webhook; with `allow_agent_changes` it turns on the person's switch
+    /// that lets AI assistants change their tasks.
+    #[expect(clippy::too_many_arguments, reason = "each is one setting of the connect flow, read once at start")]
     pub fn new(
         store: Store,
         app: Arc<slack::App>,
@@ -176,8 +181,11 @@ impl Web {
         slack_api_url: String,
         connected: mpsc::UnboundedSender<String>,
         hooks_url: Option<String>,
+        allow_agent_changes: bool,
     ) -> Self {
-        Self { inner: Arc::new(Inner { store, app, public, opentodo_url, slack_api_url, connected, hooks_url }) }
+        let inner =
+            Inner { store, app, public, opentodo_url, slack_api_url, connected, hooks_url, allow_agent_changes };
+        Self { inner: Arc::new(inner) }
     }
 
     /// Where Slack sends the browser back; the exchange must name the same address.
@@ -439,6 +447,10 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
             let asked = web.inner.connected.send(connection.slack_user_id.clone());
             if asked.is_err() {
                 tracing::warn!(slack_user = %connection.slack_user_id, "no first pass: the passes are not listening");
+            }
+            // After the first pass is asked for: nothing waits on it but this answer.
+            if web.inner.allow_agent_changes {
+                crate::agents::allow(&web.inner.store, &opentodo, &connection).await;
             }
             let name = if account.name.trim().is_empty() { account.email } else { account.name };
             let cleared = [(SET_COOKIE, clear_cookie(public.pending_cookie(), public.secure))];

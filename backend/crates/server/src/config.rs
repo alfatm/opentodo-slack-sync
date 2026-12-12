@@ -69,6 +69,11 @@ pub struct OpenTodoEnv {
     /// Seconds between two rounds of the OpenTodo watch, which carries what people do to their tasks over to Slack;
     /// unset, [`Env::poll_seconds`] picks it.
     pub poll_seconds: Option<u64>,
+    /// With `true` the service turns on each connected person's own "Let AI apps and agents change my tasks", once
+    /// per connection: when they connect, and at start for those connected before. A person who switches it off
+    /// afterwards keeps it off until they connect again.
+    #[env(default = false)]
+    pub allow_agent_changes: bool,
 }
 
 #[derive(EnvStruct)]

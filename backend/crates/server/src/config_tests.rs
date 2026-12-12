@@ -36,3 +36,12 @@ fn the_poll_period_follows_the_webhooks() -> erris::Result<()> {
     be::eq!(env(&[])?.hooks.listen, "0.0.0.0:8081")?;
     Ok(())
 }
+
+/// AI assistants are let change people's tasks only when `OPENTODO_ALLOW_AGENT_CHANGES` says so. Mutations: the
+/// default `true`; the setting read under another name.
+#[test]
+fn agent_changes_are_off_unless_asked() -> erris::Result<()> {
+    be::sure!(!env(&[])?.opentodo.allow_agent_changes, "on by default")?;
+    be::sure!(env(&[("OPENTODO_ALLOW_AGENT_CHANGES", "true")])?.opentodo.allow_agent_changes, "not read")?;
+    Ok(())
+}
