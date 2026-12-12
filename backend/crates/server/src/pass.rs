@@ -10,7 +10,7 @@
 //! fit the same way.
 
 use crate::config::Zone;
-use crate::fleet::rate_limited;
+use crate::fleet::{TRANSIENT_CODES, rate_limited};
 use crate::metrics::{Failure, Metrics};
 use erris::prelude::*;
 use jiff::Timestamp;
@@ -134,10 +134,11 @@ enum Part {
 }
 
 /// The one place a re-import tells a refusal from a failure. Slack refusing the lookup with a code (`missing_scope`,
-/// `user_not_visible`, any code of `ok: false` but a rate limit) will not say, so the task is rewritten without the
-/// part, as a new task would be: a person without a scope would otherwise never get a task rewritten. A rate limit
-/// (HTTP 429 or `ratelimited`) is limited. Anything else (Slack unreachable, an HTTP 5xx, an answer that does not read)
-/// failed: the task keeps its text for a later pass, since rewritten without the part it would read poorer for good.
+/// `user_not_visible`, any code of `ok: false` that is a verdict on the request) will not say, so the task is rewritten
+/// without the part, as a new task would be: a person without a scope would otherwise never get a task rewritten. A
+/// rate limit (HTTP 429 or `ratelimited`) is limited. Anything else failed, and the task keeps its text for a later
+/// pass, since rewritten without the part it would read poorer for good: Slack unreachable, an HTTP 5xx, an answer
+/// that does not read, a code that says Slack itself is in trouble, a token Slack calls dead.
 fn judged(answer: Answer) -> Part {
     match answer {
         Answer::Found(part) => Part::Given(Some(part)),
@@ -146,10 +147,11 @@ fn judged(answer: Answer) -> Part {
         Answer::Failed(report) => {
             if rate_limited(&report) {
                 Part::Limited
-            } else if slack::refused(&report).is_some() {
-                Part::Given(None)
-            } else {
+            } else if slack::dead_token(&report) {
                 Part::Failed
+            } else {
+                let verdict = slack::refused(&report).filter(|code| !TRANSIENT_CODES.contains(&code.as_str()));
+                if verdict.is_some() { Part::Given(None) } else { Part::Failed }
             }
         }
     }

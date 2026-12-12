@@ -41,7 +41,7 @@ use tokio::time::MissedTickBehavior;
 const SLACK_DEAD: &str = "Slack token no longer works";
 const OPENTODO_DEAD: &str = "OpenTodo token no longer works";
 /// Slack's `ok: false` codes that say nothing about the to-do: the same update may go through on a later round.
-const TRANSIENT_CODES: [&str; 5] =
+pub const TRANSIENT_CODES: [&str; 5] =
     ["ratelimited", "internal_error", "fatal_error", "service_unavailable", "request_timeout"];
 /// Dead-token verdicts in a row before a connection is disabled: one bad answer of a server is no revoked token.
 const STRIKES_TO_DISABLE: u32 = 3;
