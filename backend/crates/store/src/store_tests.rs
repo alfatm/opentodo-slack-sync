@@ -79,6 +79,7 @@ fn debug_shows_no_token() -> erris::Result<()> {
         slack_token: SLACK_TOKEN.to_owned(),
         opentodo_user_id: "O1".to_owned(),
         opentodo_token: OPENTODO_TOKEN.to_owned(),
+        app_links: false,
     };
     let new = new_connection("U1", "O1", "a");
     let shown = [
@@ -462,5 +463,41 @@ async fn a_connection_is_found_by_its_slack_user_while_it_is_active() -> erris::
     let said = format!("{failed:?}");
     be::contains!(said, &format!("connection {}", broken.id))?;
     be::sure!(!said.contains(SLACK_TOKEN) && !said.contains(OPENTODO_TOKEN), "the error shows a token: {said}")?;
+    Ok(())
+}
+
+/// Whether app links open starts false for a new connection, reads back through every read once set, for that
+/// connection only, and can be cleared again; a reconnect of the same person starts false again; an unknown id is no
+/// error. Mutations: the column defaulting to true; the flag left out of a read (always false) or of the insert's
+/// answer; the update not filtered by id; the reconnect carrying the old row's flag over.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn app_links_start_false_read_back_and_reset_on_reconnect() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    be::sure!(!mine.app_links, "a new connection starts with app links")?;
+    let flags = |connections: Vec<Connection>| -> Vec<(String, bool)> {
+        connections.into_iter().map(|c| (c.slack_user_id, c.app_links)).collect()
+    };
+    be::eq!(flags(store.active_connections().await?), vec![("U1".to_owned(), false), ("U2".to_owned(), false)])?;
+
+    store.set_app_links(mine.id, true).await?;
+    store.set_app_links(4242, true).await?;
+    be::eq!(flags(store.active_connections().await?), vec![("U1".to_owned(), true), ("U2".to_owned(), false)])?;
+    let found = be::some!(store.connection_by_slack_user("U1").await?)?;
+    be::sure!(found.app_links, "the flag does not read back by Slack user")?;
+    let other = be::some!(store.connection_by_slack_user("U2").await?)?;
+    be::sure!(!other.app_links, "another connection took the flag")?;
+
+    store.set_app_links(theirs.id, true).await?;
+    store.set_app_links(theirs.id, false).await?;
+    let other = be::some!(store.connection_by_slack_user("U2").await?)?;
+    be::sure!(!other.app_links, "the flag did not clear")?;
+
+    let again = store.upsert_connection(&new_connection("U1", "O1", "c")).await?;
+    be::sure!(!again.app_links, "a reconnect kept app links")?;
+    let found = be::some!(store.connection_by_slack_user("U1").await?)?;
+    be::eq!((found.id, found.app_links), (again.id, false))?;
     Ok(())
 }
