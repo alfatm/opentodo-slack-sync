@@ -418,10 +418,52 @@ the switch on for them.
 - **Not all that an assistant needs.** OpenTodo's owner must still allow agents to write on the server, and the
   assistant's own token must carry the scope to write: this switch is the person's part only.
 
+## Setting up the Slack app
+
+One Slack app per installation, made by an admin of the workspace at <https://api.slack.com/apps>. Nobody copies
+a user token: each person allows the app on the connect page, and the service keeps their token.
+
+1. **Create New App → From a manifest**, pick the workspace and paste
+   [slack-app-manifest.yaml](slack-app-manifest.yaml), with your host in the redirect URL:
+   `https://<your host>/api/slack-sync/slack/callback`. The host is the one of `PUBLIC_URL`; Slack refuses a
+   connection whose redirect address is not listed, letter for letter.
+2. **Basic Information → App Credentials**: the Client ID and the Client Secret are `SLACK_CLIENT_ID` and
+   `SLACK_CLIENT_SECRET`.
+3. **Basic Information → App-Level Tokens → Generate Token and Scopes**: a token with the scope
+   `connections:write` (`xapp-…`) is `SLACK_APP_TOKEN`. Shortcuts, buttons and events arrive over it.
+4. **Install App → Install to Workspace**: the Bot User OAuth Token (`xoxb-…`) is `SLACK_BOT_TOKEN`. A workspace
+   that approves apps asks its admin here.
+5. Start the service with the four values and check the app as in [First start](#first-start).
+
+The manifest sets everything below. Check the list when the app was made by hand, or when something in Slack does
+not work:
+
+| In the Slack app | Must be | Without it |
+|---|---|---|
+| Socket Mode | on | no shortcut, button or event reaches the service; the log never says `Socket Mode connected` |
+| OAuth & Permissions → Redirect URLs | `https://<your host>/api/slack-sync/slack/callback` | connecting ends on a Slack error page about the redirect address |
+| OAuth & Permissions → Bot Token Scopes | `chat:write`, `commands`, `users:read`, `users:read.email` | no answers and invitations; no shortcuts |
+| OAuth & Permissions → User Token Scopes | the twelve of [What a person allows in Slack](#what-a-person-allows-in-slack) | a connection without `todos:read` and `todos:write` is refused; without the others see that table |
+| OAuth & Permissions → Token rotation | off | every token expires after 12 hours: the service never refreshes them |
+| Interactivity & Shortcuts → Interactivity | on | buttons and windows do nothing |
+| Interactivity & Shortcuts → Shortcuts | on messages `add_task` and `sync_message`, global `sync_all`; the names are free, the callback ids are not | the command is missing from the menu, or the service does not know it |
+| Event Subscriptions → Events on behalf of users | `star_added` | a saved message makes no task until the next sync |
+| Event Subscriptions → Bot events | `app_home_opened` | the Home tab stays empty |
+| App Home → Show Tabs → Home Tab | on | no Home tab: no template window, no re-import |
+| App Home → Show Tabs → Messages Tab | on, with "Allow users to send Slash commands and messages from the messages tab" | Slack refuses the bot's answers (`messages_tab_disabled` in the log); syncing itself goes on |
+
+After a change:
+
+| Changed | Then |
+|---|---|
+| a bot scope | **Install App → Reinstall to Workspace** |
+| a user scope | reinstall, and every person connects again from the connect page: Slack hands a user token only the scopes allowed when it was made |
+| a shortcut, an event, a tab | nothing more |
+| the host | the new redirect URL in the app, and `PUBLIC_URL` (and `HOOKS_URL`) in the service |
+
 ## First start
 
-1. Create the Slack app from [slack-app-manifest.yaml](slack-app-manifest.yaml) with your host in its redirect
-   URL, and install it to the workspace: that gives the client id and secret and the bot token.
+1. Set up the Slack app as in [Setting up the Slack app](#setting-up-the-slack-app).
 2. Start the service without `SLACK_BOT_TOKEN`: nobody is invited yet. Open `/api/slack-sync/connect` yourself and
    connect; with `DRY_RUN=true` the log shows what would be made.
 3. Set `SLACK_BOT_TOKEN` and `OPENTODO_ADMIN_TOKEN`: from the next round on, every account without a connection is
