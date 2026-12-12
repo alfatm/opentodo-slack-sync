@@ -439,7 +439,8 @@ impl Rig {
 
     /// An active connection of `slack_user` to `opentodo_user`.
     pub async fn connect(&self, slack_user: &str, opentodo_user: &str) -> erris::Result<Connection> {
-        self.store
+        let upserted = self
+            .store
             .upsert_connection(&NewConnection {
                 slack_user_id: slack_user.to_owned(),
                 slack_team_id: "T1".to_owned(),
@@ -447,7 +448,8 @@ impl Rig {
                 opentodo_user_id: opentodo_user.to_owned(),
                 opentodo_token: format!("ot-secret-{opentodo_user}"),
             })
-            .await
+            .await?;
+        Ok(upserted.connection)
     }
 
     /// The reply address Slack hands with a shortcut or a button, on the stand-in.

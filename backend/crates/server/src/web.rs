@@ -59,7 +59,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
-use store::{Connection, Hook, NewConnection, PendingSlack, Store};
+use store::{Connection, NewConnection, PendingSlack, Store, Upserted};
 use tokio::sync::mpsc;
 
 /// Where the ingress sends this service's part of OpenTodo's origin; the page, its cookies and Slack's redirect
@@ -457,18 +457,9 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
         opentodo_user_id: account.id.clone(),
         opentodo_token: token,
     };
-    // Read before the row is replaced: the new connection starts without the old one's webhook.
-    let before = web.inner.store.connection_by_slack_user(&new.slack_user_id).await;
-    let old_hook = match before {
-        Ok(old) => old.and_then(|old| old.webhook),
-        Err(report) => {
-            tracing::warn!(slack_user = %new.slack_user_id, error = ?report, "the connection before could not be read");
-            None
-        }
-    };
     let kept = web.inner.store.upsert_connection(&new).await;
     match kept {
-        Ok(connection) => {
+        Ok(Upserted { connection, replaced_webhooks }) => {
             tracing::info!(
                 slack_user = %connection.slack_user_id,
                 opentodo_user = %connection.opentodo_user_id,
@@ -476,7 +467,8 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
             );
             allow_app_links(&web.inner.store, &opentodo, &connection).await;
             let hooks_url = web.inner.hooks_url.as_deref();
-            keep_hook(&web.inner.store, &opentodo, &connection, old_hook, hooks_url, &web.inner.metrics).await;
+            keep_hook(&web.inner.store, &opentodo, &connection, &replaced_webhooks, hooks_url, &web.inner.metrics)
+                .await;
             let asked = web.inner.connected.send(connection.slack_user_id.clone());
             if asked.is_err() {
                 tracing::warn!(slack_user = %connection.slack_user_id, "no first pass: the passes are not listening");
@@ -533,25 +525,26 @@ async fn allow_app_links(store: &Store, opentodo: &opentodo::Client, connection:
     }
 }
 
-/// Deletes the webhook of the connection this one replaced, if any, and gives the new one its webhook as `hooks_url`
-/// asks, counting both in `metrics`. Nothing here fails the connection: the watch carries the changes, and its next
-/// round tries the webhook again.
+/// Deletes the webhooks of the connections this one replaced (`replaced`), with the new token, and gives the new one
+/// its webhook as `hooks_url` asks, counting both in `metrics`. A webhook OpenTodo no longer has counts as deleted.
+/// Nothing here fails the connection: an old webhook that stays only answers 401 until OpenTodo switches it off, and
+/// the watch carries the changes while the new one is missing, its next round trying again.
 async fn keep_hook(
     store: &Store,
     opentodo: &opentodo::Client,
     connection: &Connection,
-    old_hook: Option<Hook>,
+    replaced: &[String],
     hooks_url: Option<&str>,
     metrics: &Metrics,
 ) {
     let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
-    if let Some(old) = old_hook {
-        let deleted = opentodo.delete_webhook(&old.id).await;
+    for old in replaced {
+        let deleted = opentodo.delete_webhook(old).await;
         match deleted {
             Ok(_) => metrics.webhook_repaired(Repair::Removed),
             Err(report) => {
                 metrics.webhook_repaired(Repair::Failed);
-                tracing::warn!(%slack_user, %opentodo_user, webhook = %old.id, error = ?report, "the old webhook stays");
+                tracing::warn!(%slack_user, %opentodo_user, webhook = %old, error = ?report, "the old webhook stays");
             }
         }
     }

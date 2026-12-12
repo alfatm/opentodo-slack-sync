@@ -55,6 +55,11 @@ fn new_connection(slack_user: &str, opentodo_user: &str, tokens: &str) -> NewCon
     }
 }
 
+/// Keeps `new` as [`Store::upsert_connection`] does: the new connection.
+async fn upsert(store: &Store, new: &NewConnection) -> erris::Result<Connection> {
+    Ok(store.upsert_connection(new).await?.connection)
+}
+
 /// `(id, slack_user_id, opentodo_user_id)` of every active connection, in the order the store lists them.
 async fn active_ids(store: &Store) -> erris::Result<Vec<(i64, String, String)>> {
     let active = store.active_connections().await?;
@@ -170,10 +175,10 @@ async fn an_expired_pending_sign_in_is_none() -> erris::Result<()> {
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_new_connection_replaces_rows_holding_either_id() -> erris::Result<()> {
     let store = fresh_store().await?;
-    store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
-    store.upsert_connection(&new_connection("U3", "O3", "c")).await?;
-    let kept = store.upsert_connection(&new_connection("U1", "O2", "d")).await?;
+    upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    upsert(&store, &new_connection("U2", "O2", "b")).await?;
+    upsert(&store, &new_connection("U3", "O3", "c")).await?;
+    let kept = upsert(&store, &new_connection("U1", "O2", "d")).await?;
     be::eq!(kept.slack_token, format!("{SLACK_TOKEN}-d"))?;
     let active = store.active_connections().await?;
     be::eq!(active.len(), 2)?;
@@ -198,9 +203,9 @@ async fn a_new_connection_replaces_rows_holding_either_id() -> erris::Result<()>
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_disabled_connection_is_not_active_but_still_connected() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let first = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    let second = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
-    let third = store.upsert_connection(&new_connection("U3", "O3", "c")).await?;
+    let first = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let second = upsert(&store, &new_connection("U2", "O2", "b")).await?;
+    let third = upsert(&store, &new_connection("U3", "O3", "c")).await?;
     store.disable(second.id, &"é".repeat(600)).await?;
     store.disable(second.id, "a later reason").await?;
     store.disable(i64::MAX, "nobody").await?;
@@ -222,12 +227,38 @@ async fn a_disabled_connection_is_not_active_but_still_connected() -> erris::Res
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_reconnect_after_disable_is_active_again() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let old = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let old = upsert(&store, &new_connection("U1", "O1", "a")).await?;
     store.disable(old.id, "token_revoked").await?;
     be::empty!(store.active_connections().await?)?;
-    let new = store.upsert_connection(&new_connection("U1", "O1", "b")).await?;
+    let new = upsert(&store, &new_connection("U1", "O1", "b")).await?;
     be::eq!(active_ids(&store).await?, vec![(new.id, "U1".to_owned(), "O1".to_owned())])?;
     be::eq!(count(&store, "SELECT count(*) FROM connection").await?, 1)?;
+    Ok(())
+}
+
+/// A new connection gives back the webhook ids of every row it removed: the person's own disabled row, and the row of
+/// another Slack user holding the same OpenTodo account; an unrelated row's and a removed row without a webhook give
+/// none. Mutations: the ids read from the active rows only, the same-account row's id left out, the ids of rows not
+/// removed given back.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_new_connection_gives_back_the_webhooks_of_the_rows_it_removed() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let own = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let same_account = upsert(&store, &new_connection("U2", "O2", "b")).await?;
+    let unrelated = upsert(&store, &new_connection("U3", "O3", "c")).await?;
+    store.set_webhook(own.id, Some(&hook("W1", "a"))).await?;
+    store.set_webhook(same_account.id, Some(&hook("W2", "b"))).await?;
+    store.set_webhook(unrelated.id, Some(&hook("W3", "c"))).await?;
+    store.disable(own.id, "token_revoked").await?;
+    let upserted = store.upsert_connection(&new_connection("U1", "O2", "d")).await?;
+    let mut replaced = upserted.replaced_webhooks;
+    replaced.sort();
+    be::eq!(replaced, vec!["W1".to_owned(), "W2".to_owned()])?;
+    be::none!(upserted.connection.webhook)?;
+
+    let again = store.upsert_connection(&new_connection("U1", "O2", "e")).await?;
+    be::empty!(again.replaced_webhooks)?;
     Ok(())
 }
 
@@ -256,7 +287,7 @@ async fn record_invite_keeps_one_row_per_user() -> erris::Result<()> {
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn the_tables_hold_no_plaintext_token() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let connection = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let connection = upsert(&store, &new_connection("U1", "O1", "a")).await?;
     store.set_webhook(connection.id, Some(&hook("W1", "a"))).await?;
     store.save_pending(&pending("U2")).await?;
     let (slack, opentodo, secret): (Vec<u8>, Vec<u8>, Vec<u8>) =
@@ -279,9 +310,9 @@ async fn the_tables_hold_no_plaintext_token() -> erris::Result<()> {
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_connection_whose_token_does_not_open_is_left_out() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let kept = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
-    store.upsert_connection(&new_connection("U3", "O3", "c")).await?;
+    let kept = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    upsert(&store, &new_connection("U2", "O2", "b")).await?;
+    upsert(&store, &new_connection("U3", "O3", "c")).await?;
     sqlx::query(
         "UPDATE connection SET slack_token = (SELECT slack_token FROM connection WHERE slack_user_id = 'U1') \
          WHERE slack_user_id = 'U2'",
@@ -352,8 +383,8 @@ async fn a_pending_sign_in_can_be_peeked_without_taking_it() -> erris::Result<()
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_remembered_pair_reads_back_and_is_replaced() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
     store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(1_700_000_040) }).await?;
     store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }).await?;
     store.remember_pair(theirs.id, "Td1", "task-9", PairMemory { done: true, due: None }).await?;
@@ -395,9 +426,9 @@ async fn a_remembered_pair_reads_back_and_is_replaced() -> erris::Result<()> {
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_replaced_connection_takes_its_pairs_with_it() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let old = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    let old = upsert(&store, &new_connection("U1", "O1", "a")).await?;
     store.remember_pair(old.id, "Td1", "task-1", PairMemory { done: true, due: Some(60) }).await?;
-    let new = store.upsert_connection(&new_connection("U1", "O1", "b")).await?;
+    let new = upsert(&store, &new_connection("U1", "O1", "b")).await?;
     be::ne!(new.id, old.id)?;
     be::empty!(store.pair_memories(new.id).await?)?;
     be::empty!(store.pair_memories(old.id).await?)?;
@@ -434,8 +465,8 @@ async fn the_pairs_of_an_unknown_connection_are_empty() -> erris::Result<()> {
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn the_pairs_of_a_connection_read_back_in_to_do_order() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
     store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }).await?;
     store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(1_700_000_040) }).await?;
     store.remember_pair(theirs.id, "Td0", "task-9", PairMemory { done: true, due: None }).await?;
@@ -463,10 +494,10 @@ async fn the_pairs_of_a_connection_read_back_in_to_do_order() -> erris::Result<(
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_connection_is_found_by_its_slack_user_while_it_is_active() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let active = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    let disabled = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    let active = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let disabled = upsert(&store, &new_connection("U2", "O2", "b")).await?;
     store.disable(disabled.id, "token_revoked").await?;
-    let broken = store.upsert_connection(&new_connection("U3", "O3", "c")).await?;
+    let broken = upsert(&store, &new_connection("U3", "O3", "c")).await?;
     sqlx::query("UPDATE connection SET slack_token = '\\x00'::bytea || slack_token WHERE id = $1")
         .bind(broken.id)
         .execute(&store.pool)
@@ -495,8 +526,8 @@ async fn a_connection_is_found_by_its_slack_user_while_it_is_active() -> erris::
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn app_links_start_false_read_back_and_reset_on_reconnect() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
     be::sure!(!mine.app_links, "a new connection starts with app links")?;
     let flags = |connections: Vec<Connection>| -> Vec<(String, bool)> {
         connections.into_iter().map(|c| (c.slack_user_id, c.app_links)).collect()
@@ -516,7 +547,7 @@ async fn app_links_start_false_read_back_and_reset_on_reconnect() -> erris::Resu
     let other = be::some!(store.connection_by_slack_user("U2").await?)?;
     be::sure!(!other.app_links, "the flag did not clear")?;
 
-    let again = store.upsert_connection(&new_connection("U1", "O1", "c")).await?;
+    let again = upsert(&store, &new_connection("U1", "O1", "c")).await?;
     be::sure!(!again.app_links, "a reconnect kept app links")?;
     let found = be::some!(store.connection_by_slack_user("U1").await?)?;
     be::eq!((found.id, found.app_links), (again.id, false))?;
@@ -532,8 +563,8 @@ async fn app_links_start_false_read_back_and_reset_on_reconnect() -> erris::Resu
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn agent_changes_start_unset_read_back_and_reset_on_reconnect() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
     be::sure!(!mine.agent_changes_set, "a new connection starts set")?;
     let flags = |connections: Vec<Connection>| -> Vec<(String, bool)> {
         connections.into_iter().map(|c| (c.slack_user_id, c.agent_changes_set)).collect()
@@ -551,7 +582,7 @@ async fn agent_changes_start_unset_read_back_and_reset_on_reconnect() -> erris::
     let other = be::some!(store.connection_by_slack_user("U2").await?)?;
     be::eq!((other.id, other.agent_changes_set), (theirs.id, false))?;
 
-    let again = store.upsert_connection(&new_connection("U1", "O1", "c")).await?;
+    let again = upsert(&store, &new_connection("U1", "O1", "c")).await?;
     be::sure!(!again.agent_changes_set, "a reconnect kept the flag")?;
     let found = be::some!(store.connection_by_slack_user("U1").await?)?;
     be::eq!((found.id, found.agent_changes_set), (again.id, false))?;
@@ -570,9 +601,9 @@ async fn agent_changes_start_unset_read_back_and_reset_on_reconnect() -> erris::
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_webhook_reads_back_finds_its_active_owner_and_resets_on_reconnect() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
-    let disabled = store.upsert_connection(&new_connection("U3", "O3", "c")).await?;
+    let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
+    let disabled = upsert(&store, &new_connection("U3", "O3", "c")).await?;
     be::none!(mine.webhook)?;
     let webhooks = |connections: Vec<Connection>| -> Vec<(String, Option<Hook>)> {
         connections.into_iter().map(|c| (c.slack_user_id, c.webhook)).collect()
@@ -621,7 +652,7 @@ async fn a_webhook_reads_back_finds_its_active_owner_and_resets_on_reconnect() -
     be::none!(store.connection_by_webhook("W5").await?)?;
     be::eq!(count(&store, "SELECT count(*) FROM connection WHERE webhook_secret IS NOT NULL").await?, 2)?;
 
-    let again = store.upsert_connection(&new_connection("U1", "O1", "d")).await?;
+    let again = upsert(&store, &new_connection("U1", "O1", "d")).await?;
     be::none!(again.webhook)?;
     let found = be::some!(store.connection_by_slack_user("U1").await?)?;
     be::eq!((found.id, found.webhook), (again.id, None))?;
@@ -637,7 +668,7 @@ async fn a_webhook_reads_back_finds_its_active_owner_and_resets_on_reconnect() -
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_template_belongs_to_its_person_and_survives_a_reconnect() -> erris::Result<()> {
     let store = fresh_store().await?;
-    store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
+    upsert(&store, &new_connection("U1", "O1", "a")).await?;
     be::none!(store.template("T1", "U1").await?)?;
 
     store.set_template("T1", "U1", Some(&template("Mine {title}", "From {link}"))).await?;
@@ -649,7 +680,7 @@ async fn a_template_belongs_to_its_person_and_survives_a_reconnect() -> erris::R
     be::eq!(store.template("T1", "U1").await?, Some(template("Renamed", "Reworded")))?;
     be::eq!(count(&store, "SELECT count(*) FROM task_template").await?, 2)?;
 
-    store.upsert_connection(&new_connection("U1", "O1", "b")).await?;
+    upsert(&store, &new_connection("U1", "O1", "b")).await?;
     be::eq!(store.template("T1", "U1").await?, Some(template("Renamed", "Reworded")))?;
 
     store.set_template("T2", "U1", None).await?;
@@ -669,8 +700,8 @@ async fn a_template_belongs_to_its_person_and_survives_a_reconnect() -> erris::R
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_pair_is_found_by_its_task_and_pairs_are_forgotten_per_connection() -> erris::Result<()> {
     let store = fresh_store().await?;
-    let mine = store.upsert_connection(&new_connection("U1", "O1", "a")).await?;
-    let theirs = store.upsert_connection(&new_connection("U2", "O2", "b")).await?;
+    let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
     store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(60) }).await?;
     store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }).await?;
     store.remember_pair(theirs.id, "Td9", "task-1", PairMemory { done: true, due: Some(120) }).await?;

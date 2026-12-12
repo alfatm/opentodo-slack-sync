@@ -51,6 +51,14 @@ const CONNECTION_WEBHOOK_SECRET: &str = "connection.webhook_secret";
 /// whether app links open, whether AI assistants were let change the tasks, webhook id, sealed webhook secret.
 type ConnectionRow = (i64, String, String, Vec<u8>, String, Vec<u8>, bool, bool, Option<String>, Option<Vec<u8>>);
 
+/// What keeping a new connection came to ([`Store::upsert_connection`]).
+pub struct Upserted {
+    pub connection: Connection,
+    /// The OpenTodo webhook ids of the rows the new connection replaced, disabled ones included: nothing owns them
+    /// any more, and they deliver to nobody until deleted in OpenTodo.
+    pub replaced_webhooks: Vec<String>,
+}
+
 /// One person's connection, with both tokens opened for the caller.
 pub struct Connection {
     pub id: i64,
@@ -275,18 +283,22 @@ impl Store {
 
     /// Keeps `new` as the one connection of its Slack user and of its OpenTodo account: every row holding either
     /// id goes, in the same transaction, so a reconnect or a person switching accounts leaves exactly one row. The
-    /// new connection is active.
-    pub async fn upsert_connection(&self, new: &NewConnection) -> erris::Result<Connection> {
+    /// new connection is active. Gives back, besides it, the OpenTodo webhook ids the removed rows held, disabled
+    /// ones included, for the caller to delete in OpenTodo.
+    pub async fn upsert_connection(&self, new: &NewConnection) -> erris::Result<Upserted> {
         let slack_token = self.sealer.seal(&aad(CONNECTION_SLACK_TOKEN, &new.slack_user_id), &new.slack_token)?;
         let opentodo_token =
             self.sealer.seal(&aad(CONNECTION_OPENTODO_TOKEN, &new.opentodo_user_id), &new.opentodo_token)?;
         let mut tx = self.pool.begin().await.wrap_report("starting to keep a connection")?;
-        sqlx::query("DELETE FROM connection WHERE slack_user_id = $1 OR opentodo_user_id = $2")
-            .bind(&new.slack_user_id)
-            .bind(&new.opentodo_user_id)
-            .execute(&mut *tx)
-            .await
-            .wrap_report("removing the connections a new one replaces")?;
+        let removed: Vec<(Option<String>,)> = sqlx::query_as(
+            "DELETE FROM connection WHERE slack_user_id = $1 OR opentodo_user_id = $2 RETURNING webhook_id",
+        )
+        .bind(&new.slack_user_id)
+        .bind(&new.opentodo_user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .wrap_report("removing the connections a new one replaces")?;
+        let replaced_webhooks: Vec<String> = removed.into_iter().filter_map(|(webhook_id,)| webhook_id).collect();
         let (id, app_links, agent_changes_set): (i64, bool, bool) = sqlx::query_as(
             "INSERT INTO connection (slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token) \
              VALUES ($1, $2, $3, $4, $5) RETURNING id, app_links, agent_changes_set",
@@ -300,7 +312,7 @@ impl Store {
         .await
         .wrap_report("keeping a connection")?;
         tx.commit().await.wrap_report("keeping a connection")?;
-        Ok(Connection {
+        let connection = Connection {
             id,
             slack_user_id: new.slack_user_id.clone(),
             slack_team_id: new.slack_team_id.clone(),
@@ -310,7 +322,8 @@ impl Store {
             app_links,
             agent_changes_set,
             webhook: None,
-        })
+        };
+        Ok(Upserted { connection, replaced_webhooks })
     }
 
     /// Connections that are not disabled, oldest first, tokens opened. A row whose token does not open is left out

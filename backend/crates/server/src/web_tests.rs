@@ -896,3 +896,22 @@ async fn a_reconnect_replaces_the_webhook_and_a_failure_does_not_fail_it() -> er
     be::sure!(until(|| !rig.titles().is_empty()).await, "no first pass")?;
     Ok(())
 }
+
+/// The usual reconnect follows a disabled connection: its webhook is deleted in OpenTodo all the same. Mutation: the
+/// old webhook read from the active connection only, which a disabled one is not.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_reconnect_after_a_disable_deletes_the_old_webhook() -> erris::Result<()> {
+    let hooks_url = "https://todo.example.com/api/slack-sync/hooks/opentodo";
+    let rig = crate::test_rig::rig(Duration::ZERO).await?;
+    let old = rig.connect("U7", "O7").await?;
+    rig.store
+        .set_webhook(old.id, Some(&store::Hook { id: "w-old".to_owned(), secret: "whsec_old".to_owned() }))
+        .await?;
+    rig.store.disable(old.id, "OpenTodo token no longer works").await?;
+    rig.world().webhooks.insert("w-old".to_owned(), json!({ "id": "w-old", "url": hooks_url, "events": [] }));
+    be::eq!(finish_on(&rig, Some(hooks_url)).await?, reqwest::StatusCode::OK)?;
+    be::sure!(!rig.world().webhooks.contains_key("w-old"), "the disabled connection's webhook stayed")?;
+    be::len!(rig.world().webhooks, 1)?;
+    Ok(())
+}
