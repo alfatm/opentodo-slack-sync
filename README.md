@@ -14,6 +14,7 @@ Turns Slack messages into [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) ta
 | completes, reschedules or trashes a task in OpenTodo | its to-do in Slack follows within seconds; within a minute when `HOOKS_URL` is unset |
 | completes or reschedules a to-do in Slack | nothing until **Sync** or **Sync all** |
 | opens the app's **Home** tab | their connection, last tasks and task template, see [The Home tab](#the-home-tab) |
+| **Переимпортировать задачи** on the Home tab, and confirms | their open tasks from Slack get today's wording and move to the Inbox, see [Re-import](#re-import) |
 
 To get there, a person connects once: the bot writes to them after their first sign-in to OpenTodo, with a button
 to the connect page: **Allow** in Slack, then **Завершить подключение**. Their to-dos and tasks are brought in
@@ -80,8 +81,8 @@ A full pass, run by **Sync**, **Sync all** and a saved message, for the person w
 
 Limits:
 
-- A title and a description are written once, when the task is made: tasks made by an earlier version are not
-  reworded.
+- A title and a description are written once, when the task is made; only a [re-import](#re-import) the person asks
+  for writes them again.
 - A reconnect starts without memory; its pairs are merged as above, so whatever was reopened on one side on
   purpose while the other stayed done is completed again, a to-do and a task alike.
 - Between two syncs a due changed on both sides ends as OpenTodo's: the watch sends the task's due without
@@ -115,7 +116,7 @@ The app's **Home** tab in Slack is drawn again each time the person opens it, an
 | Part | What it holds |
 |---|---|
 | Status | **Подключено.**, and once this process has run a full pass for them, its time (`YYYY.MM.DD HH:MM` in `TIMEZONE`) and the summary **Sync all** writes. Kept in memory: after a restart the line is gone until the next pass |
-| Buttons | **Sync all**: what the shortcut does, its answers still by direct message; **Открыть OpenTodo**; **Подключить заново**, the connect page; **Шаблон задачи**, the template window |
+| Buttons | **Sync all**: what the shortcut does, its answers still by direct message; **Открыть OpenTodo**; **Подключить заново**, the connect page; **Шаблон задачи**, the template window; **Переимпортировать задачи**, after Slack's confirm dialog: **Sync all** that starts a [re-import](#re-import) |
 | Последние задачи | the five newest open tasks this service made (not completed, not in the Trash), each with **Открыть** and **Выполнено**; «Пока нет задач из Slack.» when there are none, one line saying so when OpenTodo cannot list them |
 | Ваш шаблон | the person's title and description texts, or «Стандартный», and the template rendered on a sample message |
 | Как пользоваться | the two message shortcuts, **Sync all** and a saved message |
@@ -146,7 +147,8 @@ tab edits it; each person has their own, and it outlives a reconnect.
 - A brace is written `{{` (or `}}`); any other `{word}` that is not a placeholder is refused when saving, with the
   word named under its field.
 - Clearing both fields, or saving the standard texts, goes back to the standard template.
-- A template words new tasks only: a task's text is written once, and tasks made before keep theirs.
+- A template words new tasks only: a task's text is written once, and tasks made before keep theirs until the person
+  asks for a [re-import](#re-import).
 - A to-do typed by hand in Slack has no message and ignores the template: its title is its first line, and a longer
   text is the description.
 - A stored template that no longer reads (edited by hand in the database) words tasks the standard way, with a
@@ -190,6 +192,36 @@ until none is left. A task's text is written once, so one made without its heade
 hand-typed to-do needs no lookup and is never put off. A group conversation is called by the handles of its people
 (`@ann, @bob, @carl`). A task asked for by
 **Добавить в OpenTodo** or **Sync** is made at once, without the parts Slack did not give.
+
+### Re-import
+
+Tasks made by an earlier version, or before the person changed their template, keep the wording they were made with,
+and those of earlier versions sit in a project. **Переимпортировать задачи** on the Home tab, once confirmed in
+Slack's dialog, gives the person's tasks of this service today's wording and moves them to the Inbox:
+
+| The task | What the re-import does |
+|---|---|
+| open, its to-do still in Slack | its title and description become what a new task of that to-do would get now (the person's template, the message's author and channel, the link as OpenTodo opens it), and it moves to the Inbox; one that already reads so and is in the Inbox is left alone |
+| completed | nothing |
+| in the Trash | nothing |
+| its to-do gone from Slack | nothing |
+| texts edited by hand | rewritten: the hand edits of the title and the description are lost, as the dialog says |
+| comments, due, completion, its pair with the to-do | kept |
+
+- **In place, not deleted and made again.** A task thrown to the Trash is never made again, so the service cannot
+  tell a task it deleted itself from one the person threw away; and a new task would lose its comments and history.
+  The same task is rewritten instead. OpenTodo reports each rewrite to the service by its webhook; title and place
+  are not synced, so Slack hears nothing of it.
+- **In portions.** A task of a message asks Slack who wrote it and where, as a new task does, and these lookups share
+  the budget of a pass (at most 40, new tasks first). What does not fit, or what Slack limits, waits: the summary
+  says how many were put off, and the service runs the next pass itself a minute later, until none is left. A task
+  already rewritten, or found right, in this re-import is not looked up again. A message Slack no longer gives the
+  author or channel of (deleted, hidden) is reworded without them, as a new task would be.
+- **The summary** of the passes counts the rewritten tasks («переписано — N»); a rewrite OpenTodo refused counts as
+  failed and is tried again on the next pass.
+- **Kept in memory.** A restart forgets a re-import that was still running; asking again is safe: what was rewritten
+  stays so, and a task that already reads right is left alone. A dry run (`DRY_RUN`) only logs what it would
+  rewrite.
 
 ## What a person allows in Slack
 
