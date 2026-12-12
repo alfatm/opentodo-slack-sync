@@ -96,6 +96,16 @@ pub fn task(id: &str, title: &str, origin_id: &str, completed_at: Option<i64>) -
     })
 }
 
+/// `task` in a project, worded as an earlier version worded it: the title `Slack: <title>` and an old description.
+pub fn old_task(id: &str, title: &str, origin_id: &str) -> Value {
+    let mut old = task(id, &format!("Slack: {title}"), origin_id, None);
+    if let Some(fields) = old.as_object_mut() {
+        fields.insert("description".to_owned(), json!("from Slack"));
+        fields.insert("project_id".to_owned(), json!("p1"));
+    }
+    old
+}
+
 /// The web address Slack gives the message `ts` of `channel`.
 pub fn permalink(channel: &str, ts: &str) -> String {
     format!("https://x.slack.com/archives/{channel}/p{}", ts.replace('.', ""))
@@ -240,8 +250,12 @@ fn opentodo_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
         task.insert("deleted_at".to_owned(), json!(9));
         return (StatusCode::NO_CONTENT, Value::Null);
     }
-    if let Some(completed_at) = seen.body.get("completed_at") {
-        task.insert("completed_at".to_owned(), completed_at.clone());
+    if seen.method == Method::PATCH {
+        for field in ["completed_at", "title", "description", "project_id", "section_id"] {
+            if let Some(value) = seen.body.get(field) {
+                task.insert(field.to_owned(), value.clone());
+            }
+        }
     }
     (StatusCode::OK, Value::Object(task.clone()))
 }
@@ -303,15 +317,20 @@ pub async fn rig(cooldown: Duration) -> erris::Result<Rig> {
 
 /// [`rig`] with OpenTodo answering each request `pace` after it arrived.
 pub async fn paced_rig(cooldown: Duration, pace: Duration) -> erris::Result<Rig> {
-    built_rig(cooldown, pace, None).await
+    built_rig(cooldown, pace, None, false).await
 }
 
 /// [`rig`] whose watch keeps every person's webhook pointed at `hooks_url`.
 pub async fn hooks_rig(hooks_url: &str) -> erris::Result<Rig> {
-    built_rig(Duration::ZERO, Duration::ZERO, Some(hooks_url.to_owned())).await
+    built_rig(Duration::ZERO, Duration::ZERO, Some(hooks_url.to_owned()), false).await
 }
 
-async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>) -> erris::Result<Rig> {
+/// [`rig`] without a cooldown in a dry run (`DRY_RUN`).
+pub async fn dry_rig() -> erris::Result<Rig> {
+    built_rig(Duration::ZERO, Duration::ZERO, None, true).await
+}
+
+async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>, dry_run: bool) -> erris::Result<Rig> {
     let (store, pool) = fresh_store().await?;
     let world: Shared = Arc::new(Mutex::new(World {
         todos: Vec::new(),
@@ -347,7 +366,7 @@ async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>
             slack_api_url: api,
             opentodo_url: opentodo_base.clone(),
             zone: Zone { tz: TimeZone::UTC, name: "UTC".to_owned(), default_time: civil::time(9, 0, 0, 0) },
-            dry_run: false,
+            dry_run,
             cooldown,
             hooks_url,
         },
@@ -452,6 +471,20 @@ impl Rig {
     pub fn titles(&self) -> Vec<String> {
         let world = self.world();
         world.tasks.iter().filter_map(|task| task.get("title").and_then(Value::as_str)).map(str::to_owned).collect()
+    }
+
+    /// `user` clicks «Переимпортировать задачи» on the Home tab, after Slack's confirm dialog.
+    pub async fn ask_reimport(&self, user: &str) {
+        self.commands.handle(self.home_button("reimport", user, "", Some("TR1"))).await;
+    }
+
+    /// The rewrites OpenTodo received, as `(task id, body)`, in order: the `PATCH`es of a task that carry a title.
+    pub fn rewrites(&self) -> Vec<(String, Value)> {
+        requests(&self.opentodo)
+            .into_iter()
+            .filter(|seen| seen.method == Method::PATCH && seen.body.get("title").is_some())
+            .filter_map(|seen| Some((seen.path.strip_prefix("/api/v1/tasks/")?.to_owned(), seen.body)))
+            .collect()
     }
 
     /// The message timestamps Slack was asked the history of, in order.

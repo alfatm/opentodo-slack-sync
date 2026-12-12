@@ -20,6 +20,12 @@ pub const SYNC_ALL: &str = "home_sync_all";
 pub const OPEN_OPENTODO: &str = "open_opentodo";
 /// The action id of the button that opens the template window, and the window's `callback_id`.
 pub const TASK_TEMPLATE: &str = "task_template";
+/// The action id of the button that starts a re-import: open tasks made from Slack get today's wording and the Inbox.
+pub const REIMPORT: &str = "reimport";
+/// What Slack's confirm dialog of the re-import says before anything is done.
+const REIMPORT_WARNING: &str = "Заголовки и описания открытых задач, сделанных из Slack, будут переписаны по текущему \
+                                шаблону, а сами задачи переедут во «Входящие». Ручные правки этих текстов пропадут. \
+                                Выполненные задачи не изменятся.";
 /// The `block_id` and `action_id` of the window's title input.
 pub const TITLE: &str = "title";
 /// The `block_id` and `action_id` of the window's description input.
@@ -118,6 +124,7 @@ pub fn connected(page: &Page<'_>) -> Value {
                 link_button("Открыть OpenTodo", OPEN_OPENTODO, page.origin),
                 link_button("Подключить заново", crate::commands::CONNECT, &connect_url(page.origin)),
                 action_button("Шаблон задачи", TASK_TEMPLATE, ""),
+                reimport_button(),
             ],
         }),
         json!({ "type": "divider" }),
@@ -316,6 +323,22 @@ fn action_button(label: &str, action_id: &str, value: &str) -> Value {
         button.insert("value".to_owned(), json!(value));
     }
     Value::Object(button)
+}
+
+/// «Переимпортировать задачи», behind Slack's confirm dialog: the click reaches the service only once the person
+/// confirms what will be rewritten.
+fn reimport_button() -> Value {
+    json!({
+        "type": "button",
+        "text": plain("Переимпортировать задачи"),
+        "action_id": REIMPORT,
+        "confirm": {
+            "title": plain("Переимпортировать задачи?"),
+            "text": plain(REIMPORT_WARNING),
+            "confirm": plain("Переимпортировать"),
+            "deny": plain("Отмена"),
+        },
+    })
 }
 
 fn link_button(label: &str, action_id: &str, url: &str) -> Value {

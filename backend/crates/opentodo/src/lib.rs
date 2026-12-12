@@ -18,7 +18,7 @@ mod hook_tests;
 mod lib_tests;
 
 use erris::prelude::*;
-use model::{Due, NewTask, Origin, Task, TaskPatch};
+use model::{Due, NewTask, Origin, Rewrite, Task, TaskPatch};
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,7 @@ struct TaskList {
 struct TaskWire {
     id: String,
     title: Option<String>,
+    description: Option<String>,
     project_id: Option<String>,
     due: Option<Due>,
     completed_at: Option<i64>,
@@ -108,8 +109,18 @@ struct TaskWire {
 
 impl TaskWire {
     fn into_task(self) -> Task {
-        let Self { id, title, project_id, due, completed_at, deleted_at, created_at, origin } = self;
-        Task { id, title: title.unwrap_or_default(), project_id, due, completed_at, deleted_at, created_at, origin }
+        let Self { id, title, description, project_id, due, completed_at, deleted_at, created_at, origin } = self;
+        Task {
+            id,
+            title: title.unwrap_or_default(),
+            description: description.filter(|text| !text.is_empty()),
+            project_id,
+            due,
+            completed_at,
+            deleted_at,
+            created_at,
+            origin,
+        }
     }
 }
 
@@ -187,6 +198,16 @@ struct PatchWire<'a> {
     completed_at: Option<Option<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     due: Option<Option<&'a Due>>,
+}
+
+/// The body of `PATCH /tasks/{id}` that rewrites a task: every member is sent, the two `None`s as `null` (the Inbox).
+#[derive(Serialize)]
+struct RewriteWire<'a> {
+    title: &'a str,
+    /// An empty text clears the description.
+    description: &'a str,
+    project_id: Option<&'a str>,
+    section_id: Option<&'a str>,
 }
 
 /// `GET /me`.
@@ -531,6 +552,22 @@ impl Client {
         }
         let body = response.bytes().await.wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
         Err(refused(what, status, &body))
+    }
+
+    /// Rewrites the task's title and description and moves it to the Inbox (out of its project and section), and
+    /// answers the task as it now is. An absent description clears the one the task has.
+    pub async fn rewrite_task(&self, id: &str, rewrite: &Rewrite) -> erris::Result<Task> {
+        checked_id(id)?;
+        let Rewrite { title, description } = rewrite;
+        let body = RewriteWire {
+            title,
+            description: description.as_deref().unwrap_or(""),
+            project_id: None,
+            section_id: None,
+        };
+        let (request, what) = self.request(Method::PATCH, &["tasks", id], None)?;
+        let rewritten: TaskWire = self.send(request.json(&body), &what).await?;
+        Ok(rewritten.into_task())
     }
 }
 

@@ -1,7 +1,7 @@
 //! Tests of the OpenTodo watch and of the full pass against stateful stand-ins for Slack and OpenTodo and a store of
 //! its own (`just test-db`).
 
-use crate::test_rig::{Rig, UpdateAnswer, rig, task, text, todo};
+use crate::test_rig::{Rig, UpdateAnswer, old_task, rig, task, text, todo};
 use crate::test_support::requests;
 use erris::be;
 use erris::prelude::*;
@@ -424,5 +424,247 @@ async fn a_pass_looks_up_a_bounded_number_of_messages() -> erris::Result<()> {
     be::len!(&titles, cap)?;
     be::eq!(titles.first().map(String::as_str), Some("2023.11.14 · @ann, @bob, @carl · Jira: Call Bob"))?;
     be::len!(rig.histories(), cap)?;
+    Ok(())
+}
+
+/// The timestamp of the `n`th message of the re-import tests, all written on 2023.11.14 UTC.
+fn stamp(n: usize) -> String {
+    format!("{}.000100", 1_700_000_000 + n)
+}
+
+/// The rewrite of the task of a message `ts` in `#general` posted by Jira, `Call Bob`, as today's standard template
+/// words it with the web link: the body OpenTodo receives.
+fn reworded(ts: &str) -> Value {
+    let header = "2023.11.14 · #general · Jira";
+    let link = format!("[Открыть в Slack]({})", crate::test_rig::permalink("C1", ts));
+    json!({
+        "title": format!("{header}: Call Bob"),
+        "description": format!("{link}\n\n{header}\n\nCall Bob"),
+        "project_id": null,
+        "section_id": null,
+    })
+}
+
+/// `count` to-dos `T<n>` of messages in `#general` posted by Jira, each with an old-worded task `k<n>` in a project.
+fn old_message_tasks(rig: &Rig, count: usize) {
+    let mut world = rig.world();
+    world.channels.insert("C1".to_owned(), json!({ "name": "general" }));
+    for n in 1..=count {
+        let ts = stamp(n);
+        world.todos.push(todo(&format!("T{n}"), "pending", "Call Bob", Some(("C1", &ts))));
+        world.tasks.push(old_task(&format!("k{n}"), "Call Bob", &format!("message:C1:{ts}")));
+        world.authors.insert(ts, json!({ "username": "Jira" }));
+    }
+}
+
+fn rewrite_of(task_id: &str, ts: &str) -> (String, Value) {
+    (task_id.to_owned(), reworded(ts))
+}
+
+/// A person with three old-worded tasks in a project and one already right in the Inbox asks for a re-import: the
+/// three are rewritten with the exact texts of a new task and moved to the Inbox, the fourth gets no request, and the
+/// summary counts three. Mutations: a task already right rewritten, the project left as it is, the wording apart from
+/// a new task's, the count left out of the summary.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_reimport_rewrites_old_tasks_and_leaves_right_ones_alone() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    old_message_tasks(&rig, 4);
+    {
+        let mut world = rig.world();
+        let right = world.tasks.iter_mut().find(|task| task.get("id") == Some(&json!("k4")));
+        let fields = be::some!(right.and_then(Value::as_object_mut))?;
+        let reworded = reworded(&stamp(4));
+        fields.insert("title".to_owned(), reworded.get("title").cloned().unwrap_or_default());
+        fields.insert("description".to_owned(), reworded.get("description").cloned().unwrap_or_default());
+        fields.insert("project_id".to_owned(), Value::Null);
+    }
+    rig.ask_reimport("U1").await;
+    let want: Vec<(String, Value)> = (1..=3).map(|n| rewrite_of(&format!("k{n}"), &stamp(n))).collect();
+    be::eq!(rig.rewrites(), want)?;
+    be::eq!(
+        dm_texts(&rig),
+        vec!["Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 3.".to_owned()]
+    )?;
+    Ok(())
+}
+
+/// With more candidates than [`crate::pass::LOOKUPS_PER_PASS`], the first pass rewrites that many and puts the rest
+/// off, saying so; the next full pass rewrites the rest without looking up the first ones again; then the re-import
+/// is over, and an old-worded task that turns up afterwards is left alone by the following pass. Mutations: no cap
+/// on the re-import's lookups, the handled tasks looked up again, the mark never cleared (the late task rewritten),
+/// the put-off ones not counted (no continuation).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_reimport_goes_in_portions_within_the_lookups_budget() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    let cap = crate::pass::LOOKUPS_PER_PASS;
+    old_message_tasks(&rig, cap + 2);
+    rig.ask_reimport("U1").await;
+    let first: Vec<(String, Value)> = (1..=cap).map(|n| rewrite_of(&format!("k{n}"), &stamp(n))).collect();
+    be::eq!(rig.rewrites(), first)?;
+    be::len!(rig.histories(), cap)?;
+    be::eq!(
+        dm_texts(&rig),
+        vec![format!(
+            "Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — {cap}. Отложено \
+             сообщений — 2: Slack ограничивает число запросов. Продолжу сам через минуту."
+        )]
+    )?;
+
+    rig.commands.handle(sync_all("U1")).await;
+    let rest = vec![
+        rewrite_of(&format!("k{}", cap + 1), &stamp(cap + 1)),
+        rewrite_of(&format!("k{}", cap + 2), &stamp(cap + 2)),
+    ];
+    be::eq!(rig.rewrites().get(cap..).map(<[(String, Value)]>::to_vec), Some(rest))?;
+    be::eq!(rig.histories().get(cap..).map(<[String]>::to_vec), Some(vec![stamp(cap + 1), stamp(cap + 2)]))?;
+
+    {
+        let mut world = rig.world();
+        world.todos.push(todo("T99", "pending", "Call Bob", None));
+        world.tasks.push(old_task("k99", "Call Bob", "T99"));
+    }
+    rig.commands.handle(sync_all("U1")).await;
+    be::len!(rig.rewrites(), cap + 2)?;
+    be::len!(rig.histories(), cap + 2)?;
+    Ok(())
+}
+
+/// Creations come first in the lookups budget: with one lookup left after them, one task of the re-import is
+/// rewritten and the other put off without a lookup. Slack limiting a lookup puts the rest of the re-import's
+/// messages off with no further lookup, while the task of a hand-typed to-do, which needs none, is still rewritten.
+/// Mutations: the re-import looking up before the creations, a budget of its own, lookups going on after a limit, a
+/// limited message's task rewritten without its header, the hand-typed one put off.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn creations_come_first_and_a_limit_puts_the_reimport_off() -> erris::Result<()> {
+    let shared = rig(Duration::ZERO).await?;
+    shared.connect("U1", "O1").await?;
+    let cap = crate::pass::LOOKUPS_PER_PASS;
+    old_message_tasks(&shared, 2);
+    {
+        let mut world = shared.world();
+        for n in 100..100 + cap - 1 {
+            let ts = stamp(n);
+            world.todos.push(todo(&format!("N{n}"), "pending", "Call Ann", Some(("C1", &ts))));
+            world.authors.insert(ts, json!({ "username": "Jira" }));
+        }
+    }
+    shared.ask_reimport("U1").await;
+    let mut looked_up: Vec<String> = (100..100 + cap - 1).map(stamp).collect();
+    looked_up.push(stamp(1));
+    be::eq!(shared.histories(), looked_up)?;
+    be::eq!(shared.rewrites(), vec![rewrite_of("k1", &stamp(1))])?;
+    be::eq!(
+        dm_texts(&shared),
+        vec![format!(
+            "Сверено: новых задач — {}, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 1. Отложено \
+             сообщений — 1: Slack ограничивает число запросов. Продолжу сам через минуту.",
+            cap - 1
+        )]
+    )?;
+
+    let limited = rig(Duration::ZERO).await?;
+    limited.connect("U1", "O1").await?;
+    old_message_tasks(&limited, 2);
+    {
+        let mut world = limited.world();
+        world.todos.push(todo("M1", "pending", "Write the report", None));
+        world.tasks.push(old_task("k9", "Write the report", "M1"));
+        world.limited.insert(stamp(1));
+    }
+    limited.ask_reimport("U1").await;
+    be::eq!(limited.histories(), vec![stamp(1)])?;
+    let plain = json!({ "title": "Write the report", "description": "", "project_id": null, "section_id": null });
+    be::eq!(limited.rewrites(), vec![("k9".to_owned(), plain)])?;
+    let summary = dm_texts(&limited).last().cloned().unwrap_or_default();
+    be::contains!(summary, "переписано — 1. Отложено сообщений — 2")?;
+    Ok(())
+}
+
+/// A completed task, a task in the Trash and a task whose to-do Slack no longer lists get no rewrite; a person who did
+/// not ask gets none; a dry run sends none and says what it would have done. Mutations: the completed, trashed or
+/// to-do-less filter dropped, a re-import without a click, a dry run that rewrites.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_reimport_touches_only_open_paired_tasks_of_those_who_asked() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    let world_of = |rig: &Rig| {
+        let mut world = rig.world();
+        world.todos.extend([
+            todo("T1", "pending", "Call Bob", None),
+            todo("T2", "pending", "Call Ann", None),
+            todo("T4", "pending", "Call Eve", None),
+        ]);
+        let mut completed = old_task("k1", "Call Bob", "T1");
+        let mut trashed = old_task("k2", "Call Ann", "T2");
+        if let Some(fields) = completed.as_object_mut() {
+            fields.insert("completed_at".to_owned(), json!(5));
+        }
+        if let Some(fields) = trashed.as_object_mut() {
+            fields.insert("deleted_at".to_owned(), json!(5));
+        }
+        world.tasks.extend([completed, trashed, old_task("k3", "Call Joe", "T9"), old_task("k4", "Call Eve", "T4")]);
+    };
+    world_of(&rig);
+    rig.commands.handle(sync_all("U1")).await;
+    be::empty!(rig.rewrites())?;
+    rig.ask_reimport("U1").await;
+    let eve = json!({ "title": "Call Eve", "description": "", "project_id": null, "section_id": null });
+    be::eq!(rig.rewrites(), vec![("k4".to_owned(), eve)])?;
+
+    let dry = crate::test_rig::dry_rig().await?;
+    dry.connect("U1", "O1").await?;
+    world_of(&dry);
+    dry.ask_reimport("U1").await;
+    let patches = requests(&dry.opentodo).iter().filter(|seen| seen.method == reqwest::Method::PATCH).count();
+    be::eq!(patches, 0)?;
+    let summary = dm_texts(&dry).last().cloned().unwrap_or_default();
+    be::contains!(summary, "переписано — 1.")?;
+    be::contains!(summary, "Пробный запуск")?;
+    Ok(())
+}
+
+/// A rewrite OpenTodo refuses is a failure of the pass, counted in the summary, and the task is tried again in the
+/// next pass; once it went through, the re-import is over and a further pass sends nothing. Mutations: a failed task
+/// taken as handled (never tried again), the re-import cleared despite the failure, the failure not counted.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_failed_rewrite_is_tried_again_in_the_next_pass() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    {
+        let mut world = rig.world();
+        world.todos.push(todo("T1", "pending", "Call Bob", None));
+        world.tasks.push(old_task("k1", "Call Bob", "T1"));
+        world.task_refusal = Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    rig.ask_reimport("U1").await;
+    be::len!(rig.rewrites(), 1)?;
+    be::eq!(
+        dm_texts(&rig),
+        vec!["Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, не удалось — 1.".to_owned()]
+    )?;
+
+    rig.world().task_refusal = None;
+    rig.commands.handle(sync_all("U1")).await;
+    be::len!(rig.rewrites(), 2)?;
+    let title = rig.world().tasks.first().and_then(|task| task.get("title").cloned());
+    be::eq!(title, Some(json!("Call Bob")))?;
+    be::eq!(
+        dm_texts(&rig).last().cloned(),
+        Some("Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 1.".to_owned())
+    )?;
+    {
+        let mut world = rig.world();
+        world.todos.push(todo("T2", "pending", "Call Ann", None));
+        world.tasks.push(old_task("k2", "Call Ann", "T2"));
+    }
+    rig.commands.handle(sync_all("U1")).await;
+    be::len!(rig.rewrites(), 2)?;
     Ok(())
 }

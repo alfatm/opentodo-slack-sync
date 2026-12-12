@@ -15,10 +15,14 @@
 //! [`push`] is the cheap half of a pass: what a person changed on their tasks goes to Slack without listing Slack's
 //! to-dos. It cannot see what changed in Slack meanwhile, so it never touches a task; the next full [`plan`] does,
 //! and Slack still wins there.
+//!
+//! [`rewords`] is what a re-import asks for: the open tasks of the pairs [`plan`] finds, worded again exactly as a new
+//! task of their to-do would be, and moved to the Inbox. The task stays, with its comments and history: a task in the
+//! Trash is never made again, so deleting and recreating is no way to reword one.
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, civil};
-use model::{Due, NewTask, Origin, SlackTodo, Task, TaskPatch, TodoSource, TodoStatus, TodoUpdate};
+use model::{Due, NewTask, Origin, Rewrite, SlackTodo, Task, TaskPatch, TodoSource, TodoStatus, TodoUpdate};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -191,7 +195,92 @@ pub fn message_key(channel_id: &str, message_ts: &str) -> String {
 #[must_use]
 pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
     let mut out = Plan { create: Vec::new(), pairs: Vec::new(), skipped: Vec::new() };
+    let Matched { todos: found, gone } = matched(todos, tasks);
+    for (todo, found) in found {
+        match found {
+            Found::Live { pair, others } => {
+                for other in others {
+                    out.skipped.push(skip(Some(&todo.id), Some(&other.id), SkipReason::DuplicateTask));
+                }
+                reconcile(todo, pair, ctx, &mut out);
+            }
+            Found::Trashed(task) => in_trash(todo, task, ctx, &mut out),
+            Found::Nothing => create(todo, ctx, &mut out),
+        }
+    }
+    for task in gone {
+        let todo_id = slack_origin(task).and_then(|origin| origin.id.as_deref());
+        out.skipped.push(skip(todo_id, Some(&task.id), SkipReason::TodoGone));
+    }
+    out
+}
 
+/// What a re-import does to one pair, if anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reword {
+    pub todo_id: String,
+    pub task_id: String,
+    pub rewrite: Rewrite,
+}
+
+/// The pairs a re-import looks at: every to-do with a live (not in the Trash), not completed task of this service, in
+/// the order of `todos`, the task found exactly as [`plan`] finds a to-do's pair. Completed tasks, tasks in the Trash,
+/// the duplicates of a pair and tasks whose to-do Slack no longer lists are never among them.
+#[must_use]
+pub fn open_pairs<'a>(todos: &'a [SlackTodo], tasks: &'a [Task]) -> Vec<(&'a SlackTodo, &'a Task)> {
+    matched(todos, tasks)
+        .todos
+        .into_iter()
+        .filter_map(|(todo, found)| {
+            match found {
+                Found::Live { pair, .. } if pair.completed_at.is_none() => Some((todo, pair)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The rewrites a re-import asks for: for every pair of [`open_pairs`], the task's title and description as a new
+/// task of that to-do would be worded today (`ctx.template`, `ctx.sources`, `ctx.app_links`, the names), when the task
+/// differs from that in title, description or by being outside the Inbox. A task that already reads so and is in the
+/// Inbox is left out. Decides nothing about dues, completion or memory; reads only the wording parts of `ctx`.
+#[must_use]
+pub fn rewords(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Vec<Reword> {
+    let mut out = Vec::new();
+    for (todo, task) in open_pairs(todos, tasks) {
+        let (title, description) = todo_words(todo, ctx);
+        let right = task.title == title && task.description == description && task.project_id.is_none();
+        if !right {
+            let rewrite = Rewrite { title, description };
+            out.push(Reword { todo_id: todo.id.clone(), task_id: task.id.clone(), rewrite });
+        }
+    }
+    out
+}
+
+/// What the tasks hold for each to-do, and the live tasks whose to-do is gone.
+struct Matched<'a> {
+    /// Each to-do once, in the order of the list, with what it found.
+    todos: Vec<(&'a SlackTodo, Found<'a>)>,
+    /// Live tasks of this service whose origin names no listed to-do, by task id.
+    gone: Vec<&'a Task>,
+}
+
+/// The tasks of this service that claim one to-do.
+enum Found<'a> {
+    /// The oldest live task is the pair; the others claim the same to-do.
+    Live {
+        pair: &'a Task,
+        others: Vec<&'a Task>,
+    },
+    /// No live task; the oldest of those in the Trash.
+    Trashed(&'a Task),
+    Nothing,
+}
+
+/// The one matching of to-dos and tasks, shared by [`plan`] and the re-import. A task belongs to a to-do when its
+/// origin names the to-do's id or, for a to-do of a message, the message's [`message_key`].
+fn matched<'a>(todos: &'a [SlackTodo], tasks: &'a [Task]) -> Matched<'a> {
     let keys: Vec<(&SlackTodo, Option<String>)> = todos.iter().map(|todo| (todo, todo_message_key(todo))).collect();
     let mut known: BTreeSet<&str> = BTreeSet::new();
     for (todo, key) in &keys {
@@ -210,6 +299,7 @@ pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
         }
     }
 
+    let mut out = Vec::new();
     // Slack may repeat a to-do when its list shifts between two pages; the second sight would make a second task.
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for (todo, key) in &keys {
@@ -222,30 +312,19 @@ pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
         let found: Vec<&Task> = candidates.get(todo.id.as_str()).into_iter().chain(by_key).flatten().copied().collect();
         let mut live: Vec<&Task> = found.iter().copied().filter(|task| task.deleted_at.is_none()).collect();
         live.sort_by(|a, b| oldest_first(a, b));
-        match live.split_first() {
-            Some((pair, others)) => {
-                for other in others {
-                    out.skipped.push(skip(Some(&todo.id), Some(&other.id), SkipReason::DuplicateTask));
-                }
-                reconcile(todo, pair, ctx, &mut out);
-            }
+        let found = match live.split_first() {
+            Some((pair, others)) => Found::Live { pair, others: others.to_vec() },
             None => {
                 let trashed = found.iter().copied().min_by(|a, b| oldest_first(a, b));
-                match trashed {
-                    Some(task) => in_trash(todo, task, ctx, &mut out),
-                    None => create(todo, ctx, &mut out),
-                }
+                trashed.map_or(Found::Nothing, Found::Trashed)
             }
-        }
+        };
+        out.push((todo, found));
     }
 
     let mut gone: Vec<&Task> = orphans.into_iter().filter(|task| task.deleted_at.is_none()).collect();
     gone.sort_by(|a, b| a.id.cmp(&b.id));
-    for task in gone {
-        let todo_id = slack_origin(task).and_then(|origin| origin.id.as_deref());
-        out.skipped.push(skip(todo_id, Some(&task.id), SkipReason::TodoGone));
-    }
-    out
+    Matched { todos: out, gone }
 }
 
 /// The origin of a task this service created, whatever its to-do id.
@@ -271,15 +350,7 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
     }
     let s_due = slack_due(todo);
     let message = message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref());
-    let source = message.and_then(|(channel, ts)| ctx.sources.get(&message_key(channel, ts))).unwrap_or(&NO_SOURCE);
-    let wording = Wording {
-        team_id: ctx.team_id,
-        names: ctx.names,
-        tz: ctx.tz,
-        app_links: ctx.app_links,
-        template: ctx.template,
-    };
-    let (title, description) = words(&todo.title, message, todo.permalink.as_deref(), source, &wording);
+    let (title, description) = todo_words(todo, ctx);
     // A due jiff cannot hold is left off the task; the memory keeps Slack's value, so later passes leave the due
     // alone instead of clearing it in Slack.
     let due = s_due.and_then(|secs| to_task(secs, ctx));
@@ -417,6 +488,21 @@ fn message_of<'a>(channel_id: Option<&'a str>, message_ts: Option<&'a str>) -> O
 /// The [`message_key`] of a to-do of a message, when it names its channel and timestamp.
 fn todo_message_key(todo: &SlackTodo) -> Option<String> {
     message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref()).map(|(channel, ts)| message_key(channel, ts))
+}
+
+/// The title and description of the task of `todo`, as [`create`] words a new one and [`rewords`] a re-imported one:
+/// a to-do of a message by the template, with the source `ctx.sources` holds for its message.
+fn todo_words(todo: &SlackTodo, ctx: &Context<'_>) -> (String, Option<String>) {
+    let message = message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref());
+    let source = message.and_then(|(channel, ts)| ctx.sources.get(&message_key(channel, ts))).unwrap_or(&NO_SOURCE);
+    let wording = Wording {
+        team_id: ctx.team_id,
+        names: ctx.names,
+        tz: ctx.tz,
+        app_links: ctx.app_links,
+        template: ctx.template,
+    };
+    words(&todo.title, message, todo.permalink.as_deref(), source, &wording)
 }
 
 /// A task's title and description from Slack's raw text. The short text is the cleaned first line (`Slack to-do`

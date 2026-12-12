@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use erris::be;
 use erris::prelude::*;
-use model::{Due, NewTask, Origin, Task, TaskPatch};
+use model::{Due, NewTask, Origin, Rewrite, Task, TaskPatch};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -109,13 +109,14 @@ fn bare_task(id: &str) -> serde_json::Value {
 }
 
 /// `list_tasks` asks for tombstones and reads a task whose optional members are all left out, one that sends them as
-/// `null`, and one that carries them all, passing custom `fields` and other unknown members by. Mutations: the query
-/// dropped; any optional member made required; a member read from the wrong key; an unknown member of a task or of
-/// `origin` refused; the trailing slash of the address doubled into the path.
+/// `null`, and one that carries them all, passing custom `fields` and other unknown members by; an empty description
+/// reads as none. Mutations: the query dropped; any optional member made required; a member read from the wrong key;
+/// an unknown member of a task or of `origin` refused; the trailing slash of the address doubled into the path; an
+/// empty description kept as `Some("")` (a re-import would then rewrite a task that reads right).
 #[tokio::test]
 async fn list_tasks_reads_tombstones_with_members_absent_null_and_present() -> erris::Result<()> {
     let full = json!({
-        "id": "t3", "title": "From slack", "project_id": "p1",
+        "id": "t3", "title": "From slack", "description": "All of it", "project_id": "p1",
         "due": { "date": "2026-12-12", "time": "10:30", "tz": "Europe/Moscow" },
         "origin": {
             "kind": "import", "provider": "slack", "id": "bWVz", "url": "https://x.slack.com/archives/C1/p1",
@@ -126,17 +127,19 @@ async fn list_tasks_reads_tombstones_with_members_absent_null_and_present() -> e
         "position": 1797001412732_i64, "priority": 4, "appends": []
     });
     let nulls = json!({
-        "id": "t2", "title": null, "project_id": null, "due": null, "completed_at": null, "deleted_at": null,
-        "origin": null, "fields": null, "created_at": 2
+        "id": "t2", "title": null, "description": null, "project_id": null, "due": null, "completed_at": null,
+        "deleted_at": null, "origin": null, "fields": null, "created_at": 2
     });
+    let empty = json!({ "id": "t4", "description": "", "created_at": 4 });
     let (base, requests) =
-        stand_in(vec![("GET /api/v1/tasks", ok(json!({ "tasks": [bare_task("t1"), nulls, full] })))]).await?;
+        stand_in(vec![("GET /api/v1/tasks", ok(json!({ "tasks": [bare_task("t1"), nulls, full, empty] })))]).await?;
     let tasks = Client::new(&format!("{base}/"), TOKEN)?.list_tasks().await?;
 
     let absent = |id: &str, created_at| {
         Task {
             id: id.into(),
             title: String::new(),
+            description: None,
             project_id: None,
             due: None,
             completed_at: None,
@@ -148,6 +151,7 @@ async fn list_tasks_reads_tombstones_with_members_absent_null_and_present() -> e
     let present = Task {
         id: "t3".into(),
         title: "From slack".into(),
+        description: Some("All of it".into()),
         project_id: Some("p1".into()),
         due: Some(Due { date: "2026-12-12".into(), time: Some("10:30".into()), tz: Some("Europe/Moscow".into()) }),
         completed_at: Some(1_765_500_000_000),
@@ -155,7 +159,7 @@ async fn list_tasks_reads_tombstones_with_members_absent_null_and_present() -> e
         created_at: 1_797_001_412_732,
         origin: Some(slack_origin()),
     };
-    assert_eq!(tasks, vec![absent("t1", 1), absent("t2", 2), present]);
+    assert_eq!(tasks, vec![absent("t1", 1), absent("t2", 2), present, absent("t4", 4)]);
 
     let seen = seen(&requests).await;
     be::len!(seen, 1)?;
@@ -781,5 +785,54 @@ async fn a_401_from_each_webhook_and_task_method_is_a_dead_token() -> erris::Res
     let task = client.task("t1").await;
     let report = be::err!(task)?;
     be::sure!(dead_token(&report), "task: {report:?}")?;
+    Ok(())
+}
+
+/// `rewrite_task` sends the title, the description and `null` for the project and the section, every member present,
+/// and reads the task OpenTodo answers; an absent description is sent as `""`, which clears it. Mutations: a member
+/// left out (the task would keep its project or section, or its old description), `null` sent for a cleared
+/// description, the answer not read, an id put into the path unchecked.
+#[tokio::test]
+async fn rewrite_task_sends_every_member_and_moves_the_task_to_the_inbox() -> erris::Result<()> {
+    let answer = json!({ "id": "t1", "title": "New", "description": "Body", "project_id": null, "created_at": 1 });
+    let (base, requests) = stand_in(vec![("PATCH /api/v1/tasks/t1", ok(answer))]).await?;
+    let client = Client::new(&base, TOKEN)?;
+    let task = client.rewrite_task("t1", &Rewrite { title: "New".into(), description: Some("Body".into()) }).await?;
+    be::eq!(
+        (task.title.as_str(), task.description.as_deref(), task.project_id.as_deref()),
+        ("New", Some("Body"), None)
+    )?;
+    client.rewrite_task("t1", &Rewrite { title: "Bare".into(), description: None }).await?;
+    let wrong = client.rewrite_task("../t1", &Rewrite { title: "x".into(), description: None }).await;
+    be::sure!(wrong.is_err(), "an unchecked id")?;
+
+    let seen = seen(&requests).await;
+    be::sure!(seen.iter().all(|seen| seen.call == "PATCH /api/v1/tasks/t1"), "{seen:?}")?;
+    let bodies: Vec<_> = seen.into_iter().map(|seen| seen.body).collect();
+    let want = vec![
+        Some(json!({ "title": "New", "description": "Body", "project_id": null, "section_id": null })),
+        Some(json!({ "title": "Bare", "description": "", "project_id": null, "section_id": null })),
+    ];
+    be::eq!(bodies, want)?;
+    Ok(())
+}
+
+/// A 401 to `rewrite_task` is an error `dead_token` recognises, and a 403 is not. Mutations: the refusal swallowed,
+/// the status lost on the way out, every refusal read as a dead token.
+#[tokio::test]
+async fn a_401_to_rewrite_task_is_a_dead_token() -> erris::Result<()> {
+    let unauthorized = json!({ "error": { "code": "unauthorized", "message": "authentication required" } });
+    let forbidden = json!({ "error": { "code": "forbidden", "message": "not yours" } });
+    let (base, _) = stand_in(vec![
+        ("PATCH /api/v1/tasks/t1", Answer { status: StatusCode::UNAUTHORIZED, body: unauthorized.to_string() }),
+        ("PATCH /api/v1/tasks/t2", Answer { status: StatusCode::FORBIDDEN, body: forbidden.to_string() }),
+    ])
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    let rewrite = Rewrite { title: "New".into(), description: None };
+    let report = be::err!(client.rewrite_task("t1", &rewrite).await)?;
+    be::sure!(dead_token(&report), "{report:?}")?;
+    let report = be::err!(client.rewrite_task("t2", &rewrite).await)?;
+    be::sure!(!dead_token(&report), "{report:?}")?;
     Ok(())
 }

@@ -8,6 +8,7 @@ use crate::{
     PairChange,
     Paired,
     Plan,
+    Reword,
     SavedMessage,
     Skip,
     SkipReason,
@@ -15,8 +16,10 @@ use crate::{
     Template,
     Wording,
     message_key,
+    open_pairs,
     plan,
     push,
+    rewords,
     task_for_message,
     task_of_message,
 };
@@ -24,7 +27,7 @@ use erris::be;
 use erris::prelude::*;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, civil};
-use model::{Due, NewTask, Origin, SlackTodo, Task, TaskPatch, TodoSource, TodoStatus, TodoUpdate};
+use model::{Due, NewTask, Origin, Rewrite, SlackTodo, Task, TaskPatch, TodoSource, TodoStatus, TodoUpdate};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -124,6 +127,7 @@ fn task(id: &str, todo_id: &str) -> Task {
     Task {
         id: id.into(),
         title: "Call Bob".into(),
+        description: None,
         project_id: Some("project-1".into()),
         due: None,
         completed_at: None,
@@ -174,6 +178,7 @@ fn apply(
         tasks.push(Task {
             id: format!("new-{n}"),
             title: new.title.clone(),
+            description: new.description.clone(),
             project_id: None,
             due: new.due.clone(),
             completed_at: None,
@@ -1337,6 +1342,86 @@ fn a_full_pass_after_push_changes_nothing() -> erris::Result<()> {
         be::sure!(!sent.is_empty(), "{name}: push sent nothing")?;
         apply(&mut todos, &mut tasks, &mut memory, &only_pairs(sent))?;
         be::eq!(plan(&todos, &tasks, &ctx(&tz, &memory)), empty(), "{name}")?;
+    }
+    Ok(())
+}
+
+fn reword(todo_id: &str, task_id: &str, rewrite: &Rewrite) -> Reword {
+    Reword { todo_id: todo_id.into(), task_id: task_id.into(), rewrite: rewrite.clone() }
+}
+
+/// A re-import words the task of a message to-do exactly as [`plan`] words a new task of that to-do (one expectation
+/// for both): an old wording in a project is rewritten; the same task already reading so and in the Inbox is left
+/// out; reading so but in a project, or differing in the description alone, it is still listed, since it must move or
+/// read right. Mutations: the two wordings apart (another template, source, link choice or names), the project not
+/// compared (a task in a project never moved), the description not compared, a task already right listed (a rewrite
+/// on every pass).
+#[test]
+fn a_reimport_words_the_task_as_a_new_one_and_moves_it_to_the_inbox() -> erris::Result<()> {
+    let tz = zone()?;
+    let names = BTreeMap::from([("U1".to_owned(), "Ann".to_owned())]);
+    let sources = BTreeMap::from([(message_key(CHANNEL, TS), ann_in_general())]);
+    let with = Context { names: &names, sources: &sources, ..ctx(&tz, &NO_MEMORY) };
+    let todos = [message("<@U1> call Bob")];
+    let want = Rewrite {
+        title: format!("{DATE} · #general · Ann: @Ann call Bob"),
+        description: Some(format!("{APP_LINK}\n\n{DATE} · #general · Ann\n\n@Ann call Bob")),
+    };
+    let made = be::some!(plan(&todos, &[], &with).create.into_iter().next())?.task;
+    be::eq!(Rewrite { title: made.title, description: made.description }, want.clone())?;
+
+    let old = Task { title: "Call Bob".into(), description: Some("old text".into()), ..keyed("k1", 1) };
+    be::eq!(rewords(&todos, std::slice::from_ref(&old), &with), vec![reword("T1", "k1", &want)])?;
+    let right = Task { title: want.title.clone(), description: want.description.clone(), project_id: None, ..old };
+    be::empty!(rewords(&todos, std::slice::from_ref(&right), &with))?;
+    let in_project = Task { project_id: Some("project-1".into()), ..right.clone() };
+    be::eq!(rewords(&todos, &[in_project], &with), vec![reword("T1", "k1", &want)])?;
+    let other_description = Task { description: None, ..right };
+    be::eq!(rewords(&todos, &[other_description], &with), vec![reword("T1", "k1", &want)])?;
+    Ok(())
+}
+
+/// A re-import never touches a completed task, a task in the Trash, a task whose to-do Slack no longer lists, or the
+/// second task claiming a to-do; the pair it does touch is the one [`plan`] pairs (the older). Mutations: the
+/// completed or trashed filter dropped, an orphan reworded, a duplicate reworded, the newer of two taken as the pair.
+#[test]
+fn a_reimport_leaves_completed_trashed_and_todo_less_tasks_alone() -> erris::Result<()> {
+    let tz = zone()?;
+    let todos = [
+        todo("T1", TodoStatus::Pending, None),
+        todo("T2", TodoStatus::Pending, None),
+        todo("T4", TodoStatus::Pending, None),
+    ];
+    let tasks = [
+        Task { completed_at: Some(5), ..task("k1", "T1") },
+        Task { deleted_at: Some(5), ..task("k2", "T2") },
+        task("k3", "T9"),
+        Task { created_at: 2, ..task("k5", "T4") },
+        task("k4", "T4"),
+    ];
+    let got = rewords(&todos, &tasks, &ctx(&tz, &NO_MEMORY));
+    be::eq!(got, vec![reword("T4", "k4", &Rewrite { title: "Call Bob".into(), description: None })])?;
+    let pairs: Vec<(&str, &str)> =
+        open_pairs(&todos, &tasks).into_iter().map(|(todo, task)| (todo.id.as_str(), task.id.as_str())).collect();
+    be::eq!(pairs, vec![("T4", "k4")])?;
+    Ok(())
+}
+
+/// The task of a to-do typed by hand gets the plain wording, its first line and the rest only when there is more,
+/// whatever the template, the sources and the link choice. Mutations: a header, a date or a link put on a to-do
+/// without a message, the template applied to it.
+#[test]
+fn a_reimported_hand_typed_todo_gets_the_plain_wording() -> erris::Result<()> {
+    let tz = zone()?;
+    let sources = BTreeMap::from([("T2".to_owned(), ann_in_general())]);
+    let own = be::some!(Template::parse("{author}: {short-text}", "{link}\n{text}").ok())?;
+    let multi_line = SlackTodo { title: "Call Bob\nabout it".into(), ..todo("T2", TodoStatus::Pending, None) };
+    let old = Task { title: "Slack: Call Bob".into(), description: Some("old".into()), ..task("k2", "T2") };
+    let want = Rewrite { title: "Call Bob".into(), description: Some("Call Bob\nabout it".into()) };
+    for app_links in [true, false] {
+        let with = Context { sources: &sources, app_links, template: &own, ..ctx(&tz, &NO_MEMORY) };
+        let got = rewords(std::slice::from_ref(&multi_line), std::slice::from_ref(&old), &with);
+        be::eq!(got, vec![reword("T2", "k2", &want)], "app links {app_links}")?;
     }
     Ok(())
 }
