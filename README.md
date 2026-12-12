@@ -132,12 +132,14 @@ The link **Открыть в Slack**:
 The answer is kept with the connection; the person allowing or removing `slack` by hand later is not seen until
 they connect again.
 
-**When Slack limits the lookups.** A new task of a message asks Slack for the history of its conversation (or its
-thread, for a reply) to learn the author, and for the names of the author and of the conversation, each name once
-per person while the service runs. When Slack rate-limits these in a full pass, that to-do and every later new to-do
-of a message get no task in this pass and are not remembered; the summary of **Sync all** says how many were put off
-and to run it again in a minute, and the next pass makes them. A task's text is written once, so one made without
-its header would stay without it. A hand-typed to-do needs no lookup and is never put off. A task asked for by
+**When there are many new messages.** A new task of a message asks Slack for the history of its conversation (or
+its thread, for a reply) to learn the author, and for the names of the author and of the conversation, each name
+once while the service runs. Slack allows about fifty such requests a minute, so one full pass looks up at most 40
+messages and stops earlier when Slack limits it. The to-dos left get no task in that pass and are not remembered;
+the summary of **Sync all** says how many were put off, and the service runs the next pass itself a minute later,
+until none is left. A task's text is written once, so one made without its header would stay without it. A
+hand-typed to-do needs no lookup and is never put off. A group conversation is called by the handles of its people
+(`@ann, @bob, @carl`). A task asked for by
 **Добавить в OpenTodo** or **Sync** is made at once, without the parts Slack did not give.
 
 ## What a person allows in Slack

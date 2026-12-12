@@ -62,8 +62,17 @@ pub enum Channel {
 
 /// Slack's codes for a lookup it will not answer: the message, thread or channel is gone or hidden from the person,
 /// or the token lacks the scope.
-const UNKNOWN_CODES: [&str; 5] =
-    ["channel_not_found", "not_in_channel", "message_not_found", "thread_not_found", "missing_scope"];
+const UNKNOWN_CODES: [&str; 9] = [
+    "channel_not_found",
+    "not_in_channel",
+    "message_not_found",
+    "thread_not_found",
+    "missing_scope",
+    "access_denied",
+    "ekm_access_denied",
+    "team_access_not_granted",
+    "no_permission",
+];
 
 /// Names the base only: the token stays out of every log line and error that prints the client.
 impl std::fmt::Debug for Client {

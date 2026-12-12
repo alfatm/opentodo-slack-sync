@@ -426,7 +426,8 @@ fn words(
         return (short.to_owned(), description);
     };
     let date = message_date(message_ts, wording.tz);
-    let parts = [date.as_deref(), present(source.channel.as_deref()), present(source.author.as_deref())];
+    let (channel, author) = (present(source.channel.as_deref()), present(source.author.as_deref()));
+    let parts = [date.as_deref(), channel.as_deref(), author.as_deref()];
     let header = parts.into_iter().flatten().collect::<Vec<&str>>().join(" · ");
     let title = if header.is_empty() { short.to_owned() } else { format!("{header}: {short}") };
     let link = if wording.app_links {
@@ -439,9 +440,11 @@ fn words(
     (title, Some(description).filter(|description| !description.is_empty()))
 }
 
-/// A part of a message's source that says something.
-fn present(part: Option<&str>) -> Option<&str> {
-    part.map(str::trim).filter(|part| !part.is_empty())
+/// A part of a message's source that says something, on one line: a bot posts under any name it likes, and a line
+/// break in it would split the header.
+fn present(part: Option<&str>) -> Option<String> {
+    let line = part?.split_whitespace().collect::<Vec<&str>>().join(" ");
+    (!line.is_empty()).then_some(line)
 }
 
 /// When a message was written, as `DD.MM.YYYY HH:MM` in `tz`; `None` when its timestamp does not read.

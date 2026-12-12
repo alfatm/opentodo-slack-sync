@@ -30,7 +30,8 @@ pub struct Sides {
 }
 
 /// Slack user ids to names, looked up once per process and shared by every pass and command; `None` for an id Slack
-/// could not name, so it is not asked about again.
+/// knows no user by, so it is not asked about again. A lookup that failed is not kept: a rate limit passes, and a
+/// scope one person lacks another has.
 #[derive(Default)]
 pub struct Names {
     known: tokio::sync::Mutex<BTreeMap<String, Option<String>>>,
@@ -46,8 +47,10 @@ impl Names {
             if known.contains_key(&id) {
                 continue;
             }
-            let name = ask_name(slack, &id, &mut complained).await;
-            known.insert(id, name);
+            let asked = ask_name(slack, &id, &mut complained).await;
+            if let Some(name) = asked {
+                known.insert(id, name);
+            }
         }
         known.iter().filter_map(|(id, name)| name.clone().map(|name| (id.clone(), name))).collect()
     }
@@ -58,18 +61,19 @@ impl Names {
         if let Some(name) = known.get(id) {
             return name.clone();
         }
-        let name = ask_name(slack, id, &mut false).await;
+        let asked = ask_name(slack, id, &mut false).await;
+        let name = asked?;
         known.insert(id.to_owned(), name.clone());
         name
     }
 }
 
-/// The name Slack shows for `id`; a failure is `None` and one warning per caller's batch (`complained`): without the
-/// scope every lookup fails alike.
-async fn ask_name(slack: &slack::Client, id: &str, complained: &mut bool) -> Option<String> {
+/// Slack's answer about `id`: the name it shows, or `Some(None)` when it knows no such user. `None` when the lookup
+/// failed, with one warning per caller's batch (`complained`): without the scope every lookup fails alike.
+async fn ask_name(slack: &slack::Client, id: &str, complained: &mut bool) -> Option<Option<String>> {
     let looked_up = slack.user_name(id).await;
     match looked_up {
-        Ok(name) => name,
+        Ok(name) => Some(name),
         Err(report) => {
             if !*complained {
                 tracing::warn!(user = %id, error = ?report, "a user could not be named");
@@ -87,6 +91,20 @@ async fn ask_name(slack: &slack::Client, id: &str, complained: &mut bool) -> Opt
 #[derive(Default)]
 pub struct Labels {
     known: std::sync::Mutex<BTreeMap<(String, String), String>>,
+}
+
+/// How many messages one pass looks up in Slack. The lookups come before anything is sent and Slack allows about
+/// fifty a minute, so a person who connects with hundreds of saved messages gets their tasks over several passes
+/// instead of one pass that runs out of time with nothing sent.
+pub const LOOKUPS_PER_PASS: usize = 40;
+
+/// What a group conversation is called: Slack names one `mpdm-ann--bob--carl-1`, which reads as `@ann, @bob, @carl`.
+/// `None` for any other name.
+fn group_label(name: &str) -> Option<String> {
+    let members = name.strip_prefix("mpdm-")?.rsplit_once('-')?.0;
+    let handles: Vec<String> =
+        members.split("--").filter(|handle| !handle.is_empty()).map(|handle| format!("@{handle}")).collect();
+    (!handles.is_empty()).then(|| handles.join(", "))
 }
 
 /// What a pass did, for the log line and the health answer.
@@ -172,20 +190,26 @@ impl Sides {
     }
 
     /// The sources of the messages whose to-dos `plan` makes a task for, by [`sync::message_key`], and the to-dos
-    /// put off: the one whose lookup Slack limited and every later to-do of a message, none of which is looked up.
+    /// put off: the one whose lookup Slack limited, or that came after [`LOOKUPS_PER_PASS`] messages, and every
+    /// later to-do of a message, none of which is looked up.
     async fn sources_of(&self, todos: &[SlackTodo], plan: &Plan) -> (BTreeMap<String, Source>, BTreeSet<String>) {
         let by_id: BTreeMap<&str, &SlackTodo> = todos.iter().map(|todo| (todo.id.as_str(), todo)).collect();
         let mut sources = BTreeMap::new();
         let mut postponed = BTreeSet::new();
         for creation in &plan.create {
             let todo = by_id.get(creation.todo_id.as_str());
-            let message = todo.and_then(|todo| Some((todo.channel_id.as_deref()?, todo.message_ts.as_deref()?)));
+            // An empty id names no message, as in the plan: such a to-do is hand-typed and is never put off.
+            let message = todo.and_then(|todo| {
+                let channel_id = todo.channel_id.as_deref().filter(|id| !id.is_empty())?;
+                let message_ts = todo.message_ts.as_deref().filter(|ts| !ts.is_empty())?;
+                Some((channel_id, message_ts))
+            });
             let Some((channel_id, message_ts)) = message else { continue };
             let key = sync::message_key(channel_id, message_ts);
             if sources.contains_key(&key) {
                 continue;
             }
-            if !postponed.is_empty() {
+            if !postponed.is_empty() || sources.len() >= LOOKUPS_PER_PASS {
                 postponed.insert(creation.todo_id.clone());
                 continue;
             }
@@ -243,7 +267,7 @@ impl Sides {
         }
         let asked = self.slack.channel(channel_id).await;
         let label = match asked {
-            Ok(Lookup::Found(Channel::Named(name))) => format!("#{name}"),
+            Ok(Lookup::Found(Channel::Named(name))) => group_label(&name).unwrap_or_else(|| format!("#{name}")),
             Ok(Lookup::Found(Channel::Direct(user))) => {
                 let named = self.names.one(&self.slack, &user).await;
                 let Some(name) = named else { return Lookup::Unknown };

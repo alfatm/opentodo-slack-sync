@@ -323,7 +323,7 @@ async fn a_limited_lookup_puts_the_rest_of_the_message_todos_off() -> erris::Res
         dm_texts(&rig),
         vec![
             "Сверено: новых задач — 2, отправлено в Slack — 0, обновлено в OpenTodo — 0. Отложено сообщений — 2: Slack \
-             просит подождать. Запустите Sync all ещё раз через минуту."
+             ограничивает число запросов. Продолжу сам через минуту."
                 .to_owned()
         ]
     )?;
@@ -404,5 +404,32 @@ async fn a_full_pass_remembers_what_slack_said_for_the_next_one() -> erris::Resu
     let reopened = rig.world().tasks.first().and_then(|task| task.get("completed_at").cloned());
     be::eq!(reopened, Some(serde_json::Value::Null))?;
     be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
+    Ok(())
+}
+
+/// One pass looks up no more than [`crate::pass::LOOKUPS_PER_PASS`] messages: the to-do after them is put off with
+/// no lookup, and a group conversation is called by its people. Mutations: no cap (a person with hundreds of saved
+/// messages would spend the whole pass on lookups and send nothing), the cap off by one, Slack's `mpdm-…` name
+/// shown as a channel.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_pass_looks_up_a_bounded_number_of_messages() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    let cap = crate::pass::LOOKUPS_PER_PASS;
+    {
+        let mut world = rig.world();
+        for index in 0..=cap {
+            let ts = format!("{}.000100", 1_700_000_000 + index);
+            world.todos.push(todo(&format!("T{index}"), "pending", "Call Bob", Some(("G1", &ts))));
+            world.authors.insert(ts, json!({ "username": "Jira" }));
+        }
+        world.channels.insert("G1".to_owned(), json!({ "name": "mpdm-ann--bob--carl-1" }));
+    }
+    rig.commands.handle(sync_all("U1")).await;
+    let titles = rig.titles();
+    be::len!(&titles, cap)?;
+    be::eq!(titles.first().map(String::as_str), Some("14.11.2023 22:13 · @ann, @bob, @carl · Jira: Call Bob"))?;
+    be::len!(rig.histories(), cap)?;
     Ok(())
 }

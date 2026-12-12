@@ -1102,7 +1102,7 @@ fn a_message_task_says_when_where_and_by_whom() -> erris::Result<()> {
 /// A part Slack did not give is left out of the header with its separator; an empty or blank part counts as not
 /// given; with no part at all the title is the first line alone and the description has no header block. Mutations:
 /// a dangling ` · ` or a leading `: `, an empty part kept, a header block of nothing, an unreadable ts read as the
-/// epoch.
+/// epoch, a line break of a name kept (it would split the header).
 #[test]
 fn a_missing_part_leaves_no_separator_behind() -> erris::Result<()> {
     let tz = zone()?;
@@ -1114,6 +1114,7 @@ fn a_missing_part_leaves_no_separator_behind() -> erris::Result<()> {
         (TS, source(None, Some("Ann")), format!("{DATE} · Ann")),
         (TS, source(Some("#general"), None), format!("{DATE} · #general")),
         (TS, source(Some(""), Some("  ")), DATE.to_owned()),
+        (TS, source(None, Some(" Jira\n\n![x](y)\tbot ")), format!("{DATE} · Jira ![x](y) bot")),
         (TS, Source::default(), DATE.to_owned()),
         ("not-a-ts", ann_in_general(), "#general · Ann".to_owned()),
         ("x.000100", source(Some("#general"), Some(" ")), "#general".to_owned()),

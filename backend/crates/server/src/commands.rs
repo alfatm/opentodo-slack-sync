@@ -57,6 +57,8 @@ const ADD_FAILED: &str = "Не получилось добавить задач�
 const LOOKUP_FAILED: &str = "Не получилось. Попробуйте позже.";
 const TASK_UNAVAILABLE: &str = "Не получилось: задача недоступна.";
 const REMOVED: &str = "Убрано в корзину.";
+/// How long after a pass that put messages off the next one starts by itself: Slack counts its limit by the minute.
+const CONTINUE_AFTER: Duration = Duration::from_secs(60);
 const QUEUED: &str = "Сверка в очереди: сейчас сверяется другой человек.";
 const DRY_RUN_NOTE: &str = "\n_Пробный запуск: ничего не создано и не отправлено._";
 
@@ -321,20 +323,21 @@ impl Commands {
                 let end = self.pass(connection, &mut person, None).await;
                 tracing::debug!(slack_user = %connection.slack_user_id, ?end, "{done}");
                 if retry == Retry::Once && failed(end) {
-                    self.schedule(connection, &mut person, Retry::No);
+                    self.schedule(connection, &mut person, Retry::No, Duration::ZERO);
                 }
             }
-            Some(_) => self.schedule(connection, &mut person, retry),
+            Some(_) => self.schedule(connection, &mut person, retry, Duration::ZERO),
         }
     }
 
-    /// One pass at the end of the person's cooldown, unless one is scheduled already.
-    fn schedule(&self, connection: &Connection, person: &mut Person, retry: Retry) {
+    /// One pass at the end of the person's cooldown and no sooner than `at_least` from now, unless one is scheduled
+    /// already.
+    fn schedule(&self, connection: &Connection, person: &mut Person, retry: Retry, at_least: Duration) {
         if person.delayed {
             return;
         }
         person.delayed = true;
-        let wait = self.inner.fleet.cooldown_left(person).unwrap_or_default();
+        let wait = self.inner.fleet.cooldown_left(person).unwrap_or_default().max(at_least);
         let commands = self.clone();
         let (id, user) = (connection.id, connection.slack_user_id.clone());
         self.spawn(async move { commands.delayed_pass(id, user, wait, retry).await });
@@ -372,7 +375,7 @@ impl Commands {
         tracing::debug!(slack_user = %connection.slack_user_id, ?end, "the saved messages were synced");
         if failed(end) {
             match retry {
-                Retry::Once => self.schedule(&connection, &mut person, Retry::No),
+                Retry::Once => self.schedule(&connection, &mut person, Retry::No, Duration::ZERO),
                 Retry::No => {
                     let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
                     tracing::warn!(%slack_user, %opentodo_user, ?end, "a quiet pass failed twice; left to the next");
@@ -397,7 +400,14 @@ impl Commands {
                 slot
             }
         };
-        fleet.full_pass(&self.inner.store, connection, person, slot).await
+        let end = fleet.full_pass(&self.inner.store, connection, person, slot).await;
+        // What a pass put off it picks up itself: nobody should have to press Sync all until the count is zero. A dry
+        // run makes no task, so its count would never fall.
+        let put_off = matches!(end, PassEnd::Done(outcome) if outcome.postponed > 0);
+        if put_off && !fleet.dry_run() {
+            self.schedule(connection, person, Retry::Once, CONTINUE_AFTER);
+        }
+        end
     }
 
     /// `task_done` (`done`) or `task_remove` on the task `task_id`, with the person's own token: OpenTodo decides
@@ -600,7 +610,7 @@ impl Commands {
         text.push('.');
         if postponed > 0 {
             text.push_str(&format!(
-                " Отложено сообщений — {postponed}: Slack просит подождать. Запустите Sync all ещё раз через минуту."
+                " Отложено сообщений — {postponed}: Slack ограничивает число запросов. Продолжу сам через минуту."
             ));
         }
         if self.inner.fleet.dry_run() {
