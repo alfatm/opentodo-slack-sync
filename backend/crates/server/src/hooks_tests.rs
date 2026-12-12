@@ -222,6 +222,38 @@ async fn a_delivery_completes_the_todo_reading_its_task_once() -> erris::Result<
     Ok(())
 }
 
+/// OpenTodo sends a delivery for every task a re-import rewrote; the worker reads the task, finds its done state and
+/// due as remembered, and calls Slack for nothing: title and place are not synced. Mutations: a rewrite read as a
+/// change to send to Slack, the task's new place or text taken for a due or a completion.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_delivery_for_a_rewritten_task_calls_slack_for_nothing() -> erris::Result<()> {
+    let hooked = hooked(16).await?;
+    let id = hooked.connection.id;
+    {
+        let mut world = hooked.rig.world();
+        world.todos.push(crate::test_rig::todo("T1", "pending", "Call Bob", None));
+        world.tasks.push(crate::test_rig::old_task("k1", "Call Bob", "T1"));
+    }
+    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    hooked.rig.ask_reimport("U1").await;
+    be::len!(hooked.rig.rewrites(), 1)?;
+    let to_slack = |rig: &Rig| {
+        requests(&rig.slack)
+            .iter()
+            .filter(|seen| !matches!(seen.path.as_str(), "/api/chat.postMessage" | "/api/views.publish"))
+            .count()
+    };
+    let before = to_slack(&hooked.rig);
+    be::eq!(hooked.deliver("d1", "task.updated", "k1").await?, 204)?;
+    let rig = hooked.work_all().await?;
+    be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
+    be::eq!(to_slack(&rig), before)?;
+    be::empty!(updates(&rig))?;
+    be::eq!(rig.store.pair_memories(id).await?.get("T1").copied(), Some(PENDING))?;
+    Ok(())
+}
+
 /// A delivery that says completed while the task, read back, is open sends Slack nothing: deliveries come in no
 /// order, and the payload's copy may be older than the task. Mutation: the payload's copy of the task used.
 #[tokio::test]

@@ -10,6 +10,7 @@
 //! | a connection just made on the connect page | a full pass, silently, so the person sees their to-dos at once |
 //! | the Home tab opened (`app_home_opened`) | the tab is published ([`crate::home`]) |
 //! | Home button `home_sync_all` | what `sync_all` does, then the tab is published again |
+//! | Home button `reimport`, once confirmed | what `home_sync_all` does, starting a re-import first ([`Reimport`]) |
 //! | Home button `task_done` | the task is completed and the tab is published again; no reply |
 //! | Home button `task_template` | the template window opens, filled with the person's texts or the standard ones |
 //! | window `task_template` submitted | checked at once; stored, or removed when cleared or standard; tab published |
@@ -35,7 +36,7 @@
 
 use crate::fleet::{Fleet, PassEnd, Person};
 use crate::home;
-use crate::pass::{Outcome, template_of, worded_by};
+use crate::pass::{Outcome, Reimport, template_of, worded_by};
 use crate::web::BASE;
 use erris::prelude::*;
 use model::{Task, TaskPatch};
@@ -101,6 +102,14 @@ struct Message {
 struct Who<'a> {
     user: &'a str,
     team: &'a str,
+}
+
+/// What a full pass the person asked for does besides bringing in step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Sync,
+    /// Their open tasks of this service also get today's wording and the Inbox ([`Reimport`]).
+    Reimport,
 }
 
 /// Whether a quiet pass that fails is tried once more.
@@ -206,7 +215,7 @@ impl Commands {
             }
             Incoming::GlobalShortcut { callback_id, user_id, team_id } => {
                 match callback_id.as_str() {
-                    SYNC_ALL => self.sync_all(Who { user: &user_id, team: &team_id }).await,
+                    SYNC_ALL => self.sync_all(Who { user: &user_id, team: &team_id }, Asked::Sync).await,
                     other => tracing::debug!(callback_id = other, slack_user = %user_id, "an unknown global shortcut"),
                 }
             }
@@ -218,7 +227,11 @@ impl Commands {
                         self.button(asker, action_id == TASK_DONE, &value, response_url.as_deref()).await;
                     }
                     home::SYNC_ALL => {
-                        self.sync_all(asker).await;
+                        self.sync_all(asker, Asked::Sync).await;
+                        self.publish_home(asker).await;
+                    }
+                    home::REIMPORT => {
+                        self.sync_all(asker, Asked::Reimport).await;
                         self.publish_home(asker).await;
                     }
                     home::TASK_TEMPLATE => self.open_template(asker, trigger_id.as_deref()).await,
@@ -447,7 +460,9 @@ impl Commands {
         self.answer(&connection.slack_user_id, to, &reply).await;
     }
 
-    async fn sync_all(&self, asker: Who<'_>) {
+    /// A full pass with its summary by direct message. [`Asked::Reimport`] first starts the person's re-import afresh,
+    /// unless the cooldown refuses the pass: then nothing starts and the person is told how long to wait.
+    async fn sync_all(&self, asker: Who<'_>, asked_for: Asked) {
         let asked = self.connection_or_answer(asker, To::Dm).await;
         let Some(connection) = asked else { return };
         let fleet = &self.inner.fleet;
@@ -455,6 +470,10 @@ impl Commands {
         let reply = match fleet.cooldown_left(&person) {
             Some(left) => wait_reply(left),
             None => {
+                if asked_for == Asked::Reimport {
+                    tracing::info!(slack_user = %connection.slack_user_id, "a re-import was asked for");
+                    person.reimport = Some(Reimport::default());
+                }
                 let end = self.pass(&connection, &mut person, Some(To::Dm)).await;
                 match end {
                     PassEnd::Done(outcome) => plain(self.summary(outcome)),
@@ -774,10 +793,13 @@ impl Commands {
 
     /// The summary of a full pass.
     fn summary(&self, outcome: Outcome) -> String {
-        let Outcome { created, to_slack, to_opentodo, skipped: _, failed, postponed } = outcome;
+        let Outcome { created, to_slack, to_opentodo, skipped: _, failed, postponed, reworded } = outcome;
         let mut text = format!(
             "Сверено: новых задач — {created}, отправлено в Slack — {to_slack}, обновлено в OpenTodo — {to_opentodo}"
         );
+        if reworded > 0 {
+            text.push_str(&format!(", переписано — {reworded}"));
+        }
         if failed > 0 {
             text.push_str(&format!(", не удалось — {failed}"));
         }

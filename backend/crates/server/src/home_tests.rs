@@ -4,7 +4,7 @@
 use crate::commands::Commands;
 use crate::home::{self, Listed, Page, Shown, Submitted};
 use crate::socket::{AnswerView, dispatch};
-use crate::test_rig::{ORIGIN, Rig, button, rig, task, text, todo, until};
+use crate::test_rig::{ORIGIN, Rig, button, old_task, rig, task, text, todo, until};
 use crate::test_support::requests;
 use axum::http::Method;
 use erris::be;
@@ -61,6 +61,7 @@ fn a_task(id: &str, created_at: i64, provider: Option<&str>) -> Task {
     Task {
         id: id.to_owned(),
         title: format!("Task {id}"),
+        description: None,
         project_id: None,
         due: None,
         completed_at: None,
@@ -72,12 +73,13 @@ fn a_task(id: &str, created_at: i64, provider: Option<&str>) -> Task {
     }
 }
 
-fn the_four_buttons() -> Buttons {
+fn the_buttons() -> Buttons {
     vec![
         button("Sync all", "home_sync_all", ""),
         button("Открыть OpenTodo", "open_opentodo", ORIGIN),
         button("Подключить заново", "connect", CONNECT_URL),
         button("Шаблон задачи", "task_template", ""),
+        button("Переимпортировать задачи", "reimport", ""),
     ]
 }
 
@@ -117,7 +119,7 @@ fn the_connected_view_has_its_buttons_and_the_last_pass_only_after_one() -> erri
     let example = standard_example();
     let view = home::connected(&page(Listed::Tasks(&[]), &example));
     be::eq!(view.get("type"), Some(&json!("home")))?;
-    be::eq!(view_buttons(&view), the_four_buttons())?;
+    be::eq!(view_buttons(&view), the_buttons())?;
     let texts = sections(&view);
     be::eq!(texts.first().map(String::as_str), Some("Подключено."))?;
     be::sure!(!texts.iter().any(|text| text.contains("Последняя сверка")), "{texts:?}")?;
@@ -131,6 +133,40 @@ fn the_connected_view_has_its_buttons_and_the_last_pass_only_after_one() -> erri
         texts.first().map(String::as_str),
         Some(format!("Подключено.\nПоследняя сверка 2026.12.12 14:05. {summary}").as_str())
     )?;
+    Ok(())
+}
+
+/// «Переимпортировать задачи» carries Slack's confirm dialog, in Russian: the titles and descriptions of open tasks
+/// made from Slack are rewritten by the current template, hand edits of those texts are lost, the tasks move to the
+/// Inbox, completed ones are not touched; within Slack's 300 characters. Mutations: the dialog dropped (one stray
+/// click would rewrite every task), a part of the warning left out, a text over its limit.
+#[test]
+fn the_reimport_button_asks_before_anything_is_rewritten() -> erris::Result<()> {
+    let example = standard_example();
+    let view = home::connected(&page(Listed::Tasks(&[]), &example));
+    let blocks = view.get("blocks").and_then(Value::as_array).cloned().unwrap_or_default();
+    let button = blocks
+        .iter()
+        .filter_map(|block| block.get("elements").and_then(Value::as_array))
+        .flatten()
+        .find(|element| element.get("action_id") == Some(&json!("reimport")));
+    let confirm = be::some!(button.and_then(|button| button.get("confirm")).cloned())?;
+    let text = |name: &str| confirm.pointer(&format!("/{name}/text")).and_then(Value::as_str).unwrap_or_default();
+    be::eq!(
+        (text("title"), text("confirm"), text("deny")),
+        ("Переимпортировать задачи?", "Переимпортировать", "Отмена")
+    )?;
+    let warning = text("text");
+    for part in [
+        "Заголовки и описания открытых задач, сделанных из Slack",
+        "переписаны по текущему шаблону",
+        "Ручные правки этих текстов пропадут",
+        "переедут во «Входящие»",
+        "Выполненные задачи не изменятся",
+    ] {
+        be::contains!(warning, part)?;
+    }
+    be::sure!(warning.chars().count() <= 300, "{warning}")?;
     Ok(())
 }
 
@@ -158,7 +194,7 @@ fn the_connected_view_lists_the_five_newest_live_tasks_of_slack() -> erris::Resu
     ];
     let example = standard_example();
     let view = home::connected(&page(Listed::Tasks(&tasks), &example));
-    let mut expected = the_four_buttons();
+    let mut expected = the_buttons();
     for id in ["k10", "k9", "k6", "k4", "k2"] {
         expected.extend(task_buttons(id));
     }
@@ -176,7 +212,7 @@ fn the_connected_view_lists_the_five_newest_live_tasks_of_slack() -> erris::Resu
     be::sure!(!texts.iter().any(|text| text == NONE_YET), "{texts:?}")?;
     be::sure!(texts.iter().any(|text| text.starts_with("*Ваш шаблон*")), "{texts:?}")?;
     be::sure!(texts.iter().any(|text| text.starts_with("*Как пользоваться*")), "{texts:?}")?;
-    be::eq!(view_buttons(&failed), the_four_buttons())?;
+    be::eq!(view_buttons(&failed), the_buttons())?;
     Ok(())
 }
 
@@ -413,7 +449,7 @@ async fn opening_the_home_tab_publishes_it_for_that_person() -> erris::Result<()
     rig.opened("U1").await;
     let (user, view) = rig.last_view()?;
     be::eq!(user, "U1")?;
-    let mut expected = the_four_buttons();
+    let mut expected = the_buttons();
     expected.extend(task_buttons("k1"));
     be::eq!(view_buttons(&view), expected)?;
 
@@ -454,6 +490,36 @@ async fn the_home_sync_all_runs_a_pass_and_publishes_again() -> erris::Result<()
     Ok(())
 }
 
+/// A click on «Переимпортировать задачи» runs a full pass that rewrites the person's old task with today's wording and
+/// moves it to the Inbox, answers by direct message with the count, and publishes the tab again; inside the cooldown
+/// it lists nothing, rewrites nothing and says how long to wait. Mutations: the click passed by, no rewrite, the
+/// count left out of the summary, the tab not published again, the cooldown not checked.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn the_reimport_button_rewrites_the_tasks_and_publishes_again() -> erris::Result<()> {
+    let rig = rig(LONG).await?;
+    rig.connect("U1", "O1").await?;
+    rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
+    rig.world().tasks.push(old_task("k1", "Call Bob", "T1"));
+    rig.ask_reimport("U1").await;
+    let inbox = json!({ "title": "Call Bob", "description": "", "project_id": null, "section_id": null });
+    be::eq!(rig.rewrites(), vec![("k1".to_owned(), inbox)])?;
+    let summary = "Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 1.";
+    let dms: Vec<String> = rig.slack_calls("chat.postMessage").iter().map(|seen| text(seen).to_owned()).collect();
+    be::eq!(dms, vec![summary.to_owned()])?;
+    be::len!(rig.published(), 1)?;
+    let status = sections(&rig.last_view()?.1).into_iter().next().unwrap_or_default();
+    be::sure!(status.ends_with(summary), "{status}")?;
+
+    rig.ask_reimport("U1").await;
+    be::len!(rig.slack_calls("todos.list"), 1)?;
+    be::len!(rig.rewrites(), 1)?;
+    let dms: Vec<String> = rig.slack_calls("chat.postMessage").iter().map(|seen| text(seen).to_owned()).collect();
+    be::sure!(dms.last().is_some_and(|dm| dm.starts_with("Сверка была только что.")), "{dms:?}")?;
+    be::len!(rig.published(), 2)?;
+    Ok(())
+}
+
 /// The Home Выполнено completes the task with the person's token and publishes the tab again without the task, with
 /// no reply address and no reply; the same button on a message still replies and publishes nothing. Mutations: the
 /// Home click refused for lacking a reply address, the tab not published again, a message button publishing.
@@ -470,7 +536,7 @@ async fn the_home_done_completes_the_task_and_publishes_again() -> erris::Result
     be::empty!(rig.replies())?;
     let (user, view) = rig.last_view()?;
     be::eq!(user, "U1")?;
-    let mut expected = the_four_buttons();
+    let mut expected = the_buttons();
     expected.extend(task_buttons("k2"));
     be::eq!(view_buttons(&view), expected)?;
 

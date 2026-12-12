@@ -85,6 +85,8 @@ pub struct Origin {
 pub struct Task {
     pub id: String,
     pub title: String,
+    /// Markdown; `None` when the task has none (OpenTodo's empty text reads as none).
+    pub description: Option<String>,
     /// `None` is the Inbox.
     pub project_id: Option<String>,
     pub due: Option<Due>,
@@ -105,6 +107,13 @@ pub struct NewTask {
     pub description: Option<String>,
     pub due: Option<Due>,
     pub origin: Origin,
+}
+
+/// New words and place for a task: its title, its description (`None` clears it) and the Inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rewrite {
+    pub title: String,
+    pub description: Option<String>,
 }
 
 /// A change to one task. An outer `None` leaves the field as it is; `Some(None)` clears it.

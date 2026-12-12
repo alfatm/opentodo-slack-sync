@@ -4,6 +4,10 @@
 //! A task made from a message says who wrote it and where ([`Sides::source_of`]): two lookups of Slack per message,
 //! the channel's name cached. Slack limiting those lookups puts the rest of the pass's new message to-dos off to the
 //! next pass rather than making them without their header for good, since a task's text is written once.
+//!
+//! A re-import ([`Reimport`]) rides on the full passes of the person who asked: after its creations and pairs, a pass
+//! rewrites their open tasks with today's wording, its lookups drawing on the same budget, and puts off what does not
+//! fit the same way.
 
 use crate::config::Zone;
 use erris::prelude::*;
@@ -150,9 +154,24 @@ pub struct Outcome {
     pub to_opentodo: usize,
     pub skipped: usize,
     pub failed: usize,
-    /// New message to-dos left without a task because Slack limited the lookups of who wrote them and where; the
-    /// next full pass finds them again.
+    /// New message to-dos left without a task, and tasks of a re-import left unwritten, because Slack limited the
+    /// lookups of who wrote them and where or the pass's lookups were spent; the next full pass finds them again.
     pub postponed: usize,
+    /// Tasks a re-import rewrote with today's wording and moved to the Inbox.
+    pub reworded: usize,
+}
+
+/// A re-import the person asked for, while this process runs it: every full pass of theirs rewrites their open tasks
+/// of this service with today's wording ([`sync::rewords`]) until one leaves nothing of it behind. Kept in memory only:
+/// after a restart the person asks again, and what was rewritten stays so.
+#[derive(Debug, Default)]
+pub struct Reimport {
+    /// The tasks rewritten, or found already right, by an earlier pass of this re-import: no lookup is spent on them
+    /// again.
+    pub handled: BTreeSet<String>,
+    /// Set by a pass that put nothing of the re-import off and had no rewrite fail (or that only logged, in a dry
+    /// run): the re-import is over.
+    pub done: bool,
 }
 
 /// One to-do's memory to store after a pass: its paired task and what Slack said.
@@ -176,11 +195,17 @@ impl Sides {
     /// The to-dos of messages that are to get a task are looked up in Slack first, in order (the dry run too: it only
     /// reads). Once Slack limits a lookup, that to-do and every later one of a message gets no task and no memory in
     /// this pass, and counts as [`Outcome::postponed`]; a hand-typed to-do needs no lookup and is never put off.
+    ///
+    /// With `reimport`, the pass then rewrites the person's open tasks of this service, from the lists it already
+    /// read: the lookups of their messages share the pass's [`LOOKUPS_PER_PASS`] with the creations, which come first,
+    /// and what does not fit is put off like a creation ([`Sides::rewrite`]). `reimport` is the caller's, filled
+    /// rewrite by rewrite like `remembered`; [`Reimport::done`] says whether anything of it is left.
     pub async fn pass(
         &self,
         memory: &BTreeMap<String, Memory>,
         template: &Template,
         remembered: &mut Vec<Remembered>,
+        reimport: Option<&mut Reimport>,
     ) -> erris::Result<Outcome> {
         // OpenTodo is read first, so a pass whose two tokens are both dead is told apart by OpenTodo's refusal.
         let tasks = self.opentodo.list_tasks().await.wrap_report("listing the OpenTodo tasks")?;
@@ -191,7 +216,7 @@ impl Sides {
         let unknown = BTreeMap::new();
         // The first plan only tells which to-dos get a task, so that only their messages are looked up.
         let first = sync::plan(&todos, &tasks, &self.context(&names, memory, &unknown, now_ms, template));
-        let (sources, postponed) = self.sources_of(&todos, &first).await;
+        let (mut sources, postponed) = self.sources_of(&todos, &first).await;
         let mut plan = if sources.is_empty() {
             first
         } else {
@@ -203,7 +228,120 @@ impl Sides {
         }
         let mut outcome = if self.dry_run { describe(&plan) } else { self.send(&plan, remembered).await };
         outcome.postponed = postponed.len();
+        let Some(reimport) = reimport else { return Ok(outcome) };
+        // A task this pass completed (Slack completed its to-do) is completed now: the re-import leaves it alone.
+        let completed: BTreeSet<&str> = plan
+            .pairs
+            .iter()
+            .filter(|pair| pair.task.as_ref().is_some_and(|patch| matches!(patch.completed_at, Some(Some(_)))))
+            .map(|pair| pair.task_id.as_str())
+            .collect();
+        let candidates: Vec<(&SlackTodo, &model::Task)> = sync::open_pairs(&todos, &tasks)
+            .into_iter()
+            .filter(|(_, task)| !reimport.handled.contains(&task.id) && !completed.contains(task.id.as_str()))
+            .collect();
+        // Creations came first: what they spent of the lookups, and a limit Slack set them, holds here too.
+        let (ready, put_off) = self.reimport_sources(&candidates, &mut sources, !postponed.is_empty()).await;
+        let rewords = sync::rewords(&todos, &tasks, &self.context(&names, memory, &sources, now_ms, template));
+        let failed = self.rewrite(&rewords, &ready, reimport, &mut outcome).await;
+        outcome.postponed += put_off;
+        reimport.done = self.dry_run || (put_off == 0 && failed == 0);
         Ok(outcome)
+    }
+
+    /// The candidates of a re-import whose wording is complete, by task id in order, and how many were put off. A
+    /// hand-typed to-do needs no lookup; a message already in `sources` (looked up for a creation) needs no second
+    /// one. The others are looked up, into `sources`, while the pass's [`LOOKUPS_PER_PASS`] last (`sources` counts
+    /// them, creations included) and Slack does not limit one; from then on, or from the start when `stopped` (the
+    /// creations' lookups were already cut short), each is put off.
+    async fn reimport_sources<'t>(
+        &self,
+        candidates: &[(&SlackTodo, &'t model::Task)],
+        sources: &mut BTreeMap<String, Source>,
+        mut stopped: bool,
+    ) -> (Vec<&'t str>, usize) {
+        let mut ready = Vec::new();
+        let mut put_off = 0_usize;
+        for (todo, task) in candidates {
+            let Some((channel_id, message_ts)) = message_of(todo) else {
+                ready.push(task.id.as_str());
+                continue;
+            };
+            let key = sync::message_key(channel_id, message_ts);
+            if sources.contains_key(&key) {
+                ready.push(task.id.as_str());
+                continue;
+            }
+            if stopped || sources.len() >= LOOKUPS_PER_PASS {
+                put_off += 1;
+                continue;
+            }
+            let found = self.source_of(channel_id, message_ts).await;
+            match found {
+                Some(source) => {
+                    sources.insert(key, source);
+                    ready.push(task.id.as_str());
+                }
+                None => {
+                    tracing::info!(
+                        slack_user = %self.slack_user_id,
+                        task = %task.id,
+                        "Slack limited the lookups; the rest of the re-import waits for the next pass",
+                    );
+                    stopped = true;
+                    put_off += 1;
+                }
+            }
+        }
+        (ready, put_off)
+    }
+
+    /// The re-import's sends: for each task of `ready`, its rewrite from `rewords`, or nothing when it already reads
+    /// right. A task rewritten or found right goes into [`Reimport::handled`]; a failed rewrite is a warning, counts as
+    /// [`Outcome::failed`] and leaves the task to the next pass, and a dead token stops the rest of them. A dry run
+    /// only logs what it would rewrite and handles nothing. Gives back how many rewrites failed.
+    async fn rewrite(
+        &self,
+        rewords: &[sync::Reword],
+        ready: &[&str],
+        reimport: &mut Reimport,
+        outcome: &mut Outcome,
+    ) -> usize {
+        let by_task: BTreeMap<&str, &sync::Reword> =
+            rewords.iter().map(|reword| (reword.task_id.as_str(), reword)).collect();
+        let mut failed = 0_usize;
+        for task_id in ready {
+            let Some(reword) = by_task.get(task_id) else {
+                if !self.dry_run {
+                    reimport.handled.insert((*task_id).to_owned());
+                }
+                continue;
+            };
+            let todo = &reword.todo_id;
+            if self.dry_run {
+                tracing::info!(%todo, task = %task_id, "dry run: would rewrite a task");
+                outcome.reworded += 1;
+                continue;
+            }
+            let sent = self.opentodo.rewrite_task(task_id, &reword.rewrite).await;
+            match sent {
+                Ok(_) => {
+                    tracing::info!(%todo, task = %task_id, "task rewritten by a re-import");
+                    outcome.reworded += 1;
+                    reimport.handled.insert((*task_id).to_owned());
+                }
+                Err(report) => {
+                    tracing::warn!(%todo, task = %task_id, error = ?report, "rewriting a task failed");
+                    outcome.failed += 1;
+                    failed += 1;
+                    // Every other rewrite would be refused the same way; the next pass meets the dead token.
+                    if opentodo::dead_token(&report) {
+                        break;
+                    }
+                }
+            }
+        }
+        failed
     }
 
     fn context<'a>(
@@ -237,12 +375,7 @@ impl Sides {
         let mut postponed = BTreeSet::new();
         for creation in &plan.create {
             let todo = by_id.get(creation.todo_id.as_str());
-            // An empty id names no message, as in the plan: such a to-do is hand-typed and is never put off.
-            let message = todo.and_then(|todo| {
-                let channel_id = todo.channel_id.as_deref().filter(|id| !id.is_empty())?;
-                let message_ts = todo.message_ts.as_deref().filter(|ts| !ts.is_empty())?;
-                Some((channel_id, message_ts))
-            });
+            let message = todo.and_then(|todo| message_of(todo));
             let Some((channel_id, message_ts)) = message else { continue };
             let key = sync::message_key(channel_id, message_ts);
             if sources.contains_key(&key) {
@@ -397,6 +530,14 @@ impl Sides {
     }
 }
 
+/// The channel and timestamp of the message of `todo`. An empty id names no message, as in the plan: such a to-do is
+/// hand-typed, needs no lookup and is never put off.
+fn message_of(todo: &SlackTodo) -> Option<(&str, &str)> {
+    let channel_id = todo.channel_id.as_deref().filter(|id| !id.is_empty())?;
+    let message_ts = todo.message_ts.as_deref().filter(|ts| !ts.is_empty())?;
+    Some((channel_id, message_ts))
+}
+
 /// A dry run's answer: the same counts, with every item logged and nothing sent.
 fn describe(plan: &Plan) -> Outcome {
     for creation in &plan.create {
@@ -414,5 +555,6 @@ fn describe(plan: &Plan) -> Outcome {
         skipped: plan.skipped.len(),
         failed: 0,
         postponed: 0,
+        reworded: 0,
     }
 }
