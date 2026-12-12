@@ -68,8 +68,6 @@ const ADD_FAILED: &str = "Не получилось добавить задач�
 const LOOKUP_FAILED: &str = "Не получилось. Попробуйте позже.";
 const TASK_UNAVAILABLE: &str = "Не получилось: задача недоступна.";
 const REMOVED: &str = "Убрано в корзину.";
-/// How long after a pass that put messages off the next one starts by itself: Slack counts its limit by the minute.
-const CONTINUE_AFTER: Duration = Duration::from_secs(60);
 const QUEUED: &str = "Сверка в очереди: сейчас сверяется другой человек.";
 const DRY_RUN_NOTE: &str = "\n_Пробный запуск: ничего не создано и не отправлено._";
 
@@ -514,28 +512,30 @@ impl Commands {
                 let end = self.pass(connection, &mut person, None).await;
                 tracing::debug!(slack_user = %connection.slack_user_id, ?end, "{done}");
                 if retry == Retry::Once && failed(end) {
-                    self.schedule(connection, &mut person, Retry::No, Duration::ZERO);
+                    self.schedule(connection.id, &connection.slack_user_id, &mut person, Retry::No, Duration::ZERO);
                 }
             }
-            Some(_) => self.schedule(connection, &mut person, retry, Duration::ZERO),
+            Some(_) => self.schedule(connection.id, &connection.slack_user_id, &mut person, retry, Duration::ZERO),
         }
     }
 
-    /// One pass at the end of the person's cooldown and no sooner than `at_least` from now, unless one is scheduled
-    /// already.
-    fn schedule(&self, connection: &Connection, person: &mut Person, retry: Retry, at_least: Duration) {
+    /// One pass of connection `connection_id` (Slack user `user`) at the end of the person's cooldown and no sooner
+    /// than `at_least` from now, unless one is scheduled already.
+    fn schedule(&self, connection_id: i64, user: &str, person: &mut Person, retry: Retry, at_least: Duration) {
         if person.delayed {
             return;
         }
         person.delayed = true;
         let wait = self.inner.fleet.cooldown_left(person).unwrap_or_default().max(at_least);
         let commands = self.clone();
-        let (id, user) = (connection.id, connection.slack_user_id.clone());
-        self.spawn(async move { commands.delayed_pass(id, user, wait, retry).await });
+        let user = user.to_owned();
+        self.spawn(async move { commands.delayed_pass(connection_id, user, wait, retry).await });
     }
 
     /// The one pass scheduled for the end of a person's cooldown. When another pass started meanwhile, that one
-    /// already read the saved messages, and this one is not run; on stop it is dropped.
+    /// already read the saved messages, and this one is not run, unless the person's re-import is still under way:
+    /// then it waits for the end of the new cooldown, since the pass that started meanwhile could not schedule its
+    /// own follow-up while this one was. On stop it is dropped.
     async fn delayed_pass(self, connection_id: i64, user: String, wait: Duration, retry: Retry) {
         let mut stop = self.inner.stop.subscribe();
         let stopped = *stop.borrow_and_update();
@@ -554,6 +554,9 @@ impl Commands {
         let mut person = fleet.person(connection_id).await;
         person.delayed = false;
         if fleet.cooldown_left(&person).is_some() {
+            if person.reimport.is_some() {
+                self.schedule(connection_id, &user, &mut person, retry, Duration::ZERO);
+            }
             return;
         }
         let asked = self.asker(&user, None).await;
@@ -566,7 +569,9 @@ impl Commands {
         tracing::debug!(slack_user = %connection.slack_user_id, ?end, "the saved messages were synced");
         if failed(end) {
             match retry {
-                Retry::Once => self.schedule(&connection, &mut person, Retry::No, Duration::ZERO),
+                Retry::Once => {
+                    self.schedule(connection.id, &connection.slack_user_id, &mut person, Retry::No, Duration::ZERO);
+                }
                 Retry::No => {
                     let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
                     tracing::warn!(%slack_user, %opentodo_user, ?end, "a quiet pass failed twice; left to the next");
@@ -592,13 +597,40 @@ impl Commands {
             }
         };
         let end = fleet.full_pass(&self.inner.store, connection, person, slot).await;
-        // What a pass put off it picks up itself: nobody should have to press Sync all until the count is zero. A dry
-        // run makes no task, so its count would never fall.
+        // A dry run makes no task, so its count of put-off messages would never fall.
+        if fleet.dry_run() {
+            return end;
+        }
+        let stalled = person.reimport.take_if(|reimport| reimport.stalled());
+        if let Some(stalled) = stalled {
+            self.reimport_stopped(connection, stalled.left).await;
+        }
+        // What a pass put off it picks up itself: nobody should have to press Sync all until the count is zero. A
+        // re-import still marked is carried on whatever became of this pass, so the mark never outlives the request
+        // and rewrites the tasks days later on some unrelated pass.
         let put_off = matches!(end, PassEnd::Done(outcome) if outcome.postponed > 0);
-        if put_off && !fleet.dry_run() {
-            self.schedule(connection, person, Retry::Once, CONTINUE_AFTER);
+        if put_off || person.reimport.is_some() {
+            let at_least = fleet.continue_after();
+            self.schedule(connection.id, &connection.slack_user_id, person, Retry::Once, at_least);
         }
         end
+    }
+
+    /// Tells the person their re-import was given up after passes without progress, `left` tasks left as they were.
+    async fn reimport_stopped(&self, connection: &Connection, left: usize) {
+        let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+        tracing::warn!(
+            %slack_user,
+            %opentodo_user,
+            left,
+            passes = crate::pass::STALLED_PASSES,
+            "a re-import made no progress in passes in a row; given up",
+        );
+        let text = format!(
+            "Переимпорт задач остановлен: несколько сверок подряд не смогли его продвинуть. Осталось как было задач — \
+             {left}. Чтобы попробовать снова, нажмите «Переимпортировать задачи» на вкладке Home."
+        );
+        self.answer(slack_user, To::Dm, &plain(text)).await;
     }
 
     /// `task_done` (`done`) or `task_remove` on the task `task_id`, with the person's own token: OpenTodo decides

@@ -681,3 +681,103 @@ async fn a_failed_rewrite_is_tried_again_in_the_next_pass() -> erris::Result<()>
     be::len!(rig.rewrites(), 2)?;
     Ok(())
 }
+
+/// A saved message of `user` in the workspace `T1`: a quiet full pass.
+fn star_added(user: &str) -> Incoming {
+    Incoming::StarAdded {
+        user_id: user.to_owned(),
+        team_id: "T1".to_owned(),
+        channel_id: "C1".to_owned(),
+        message_ts: "1.1".to_owned(),
+    }
+}
+
+/// A re-import pass whose one rewrite OpenTodo refuses puts nothing off, yet the next pass is scheduled and the mark
+/// kept for it. Mutation: the follow-up scheduled only for a pass that ended `Done` with something put off, which
+/// left the mark to a pass days later.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_failed_rewrite_schedules_the_next_pass() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    {
+        let mut world = rig.world();
+        world.todos.push(todo("T1", "pending", "Call Bob", None));
+        world.tasks.push(old_task("k1", "Call Bob", "T1"));
+        world.task_refusal = Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    rig.ask_reimport("U1").await;
+    be::len!(rig.rewrites(), 1)?;
+    let person = rig.fleet.person(connection.id).await;
+    be::sure!(person.reimport.is_some(), "the re-import was dropped after one failed rewrite")?;
+    be::sure!(person.delayed, "no next pass was scheduled for the re-import")?;
+    Ok(())
+}
+
+/// Three passes in a row in which the re-import makes no progress (its one rewrite refused each time) give it up: the
+/// mark is dropped and the person is told by direct message how many tasks were left; a quiet pass afterwards, with
+/// OpenTodo taking rewrites again, rewrites nothing. Mutations: no count of idle passes (the re-import goes on for
+/// good), no message, the mark kept after the message.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_reimport_without_progress_is_given_up_after_three_passes() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    {
+        let mut world = rig.world();
+        world.todos.push(todo("T1", "pending", "Call Bob", None));
+        world.tasks.push(old_task("k1", "Call Bob", "T1"));
+        world.task_refusal = Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    rig.ask_reimport("U1").await;
+    rig.commands.handle(sync_all("U1")).await;
+    be::sure!(rig.fleet.person(connection.id).await.reimport.is_some(), "given up after two passes")?;
+    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("Переимпорт")), "told after two passes")?;
+    rig.commands.handle(sync_all("U1")).await;
+    be::len!(rig.rewrites(), 3)?;
+    be::sure!(rig.fleet.person(connection.id).await.reimport.is_none(), "the mark outlived three idle passes")?;
+    let stopped: Vec<String> = dm_texts(&rig).into_iter().filter(|text| text.contains("Переимпорт")).collect();
+    be::eq!(
+        stopped,
+        vec![
+            "Переимпорт задач остановлен: несколько сверок подряд не смогли его продвинуть. Осталось как было задач — \
+             1. Чтобы попробовать снова, нажмите «Переимпортировать задачи» на вкладке Home."
+                .to_owned()
+        ]
+    )?;
+
+    rig.world().task_refusal = None;
+    rig.commands.handle(star_added("U1")).await;
+    be::len!(rig.rewrites(), 3)?;
+    Ok(())
+}
+
+/// Sync all pressed while a re-import's next pass waits: that pass then finds the cooldown running, and waits for its
+/// end instead of ending, so the re-import still finishes by itself. Mutation: the delayed pass ending on a running
+/// cooldown, while Sync all's own pass could not schedule one because it was scheduled already.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn sync_all_during_the_wait_does_not_break_the_reimport() -> erris::Result<()> {
+    let second = Duration::from_secs(1);
+    let rig = crate::test_rig::continued_rig(second, second).await?;
+    rig.connect("U1", "O1").await?;
+    old_message_tasks(&rig, 1);
+    {
+        let mut world = rig.world();
+        world.todos.push(todo("M1", "pending", "Write the report", None));
+        world.tasks.push(old_task("k9", "Write the report", "M1"));
+        world.limited.insert(stamp(1));
+    }
+    rig.ask_reimport("U1").await;
+    be::eq!(rig.rewrites().into_iter().map(|(task, _)| task).collect::<Vec<_>>(), vec!["k9".to_owned()])?;
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rig.clock.advance(second);
+    rig.commands.handle(sync_all("U1")).await;
+    be::len!(rig.rewrites(), 1)?;
+    rig.world().limited.clear();
+    let finished = crate::test_rig::until(|| rig.rewrites().iter().any(|(task, _)| task == "k1")).await;
+    be::sure!(finished, "the re-import stopped after Sync all was pressed during its wait")?;
+    be::eq!(rig.rewrites().last().cloned(), Some(rewrite_of("k1", &stamp(1))))?;
+    Ok(())
+}

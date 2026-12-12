@@ -175,6 +175,32 @@ pub struct Reimport {
     /// Set by a pass that put nothing of the re-import off and had no rewrite fail (or that only logged, in a dry
     /// run): the re-import is over.
     pub done: bool,
+    /// Full passes in a row in which the re-import made no progress: nothing rewritten and nothing newly found right.
+    /// At [`STALLED_PASSES`] the re-import is given up.
+    pub idle: u32,
+    /// The tasks the last pass that reached the re-import left as they were: put off, or their rewrite failed.
+    pub left: usize,
+}
+
+/// Full passes in a row without progress after which a re-import is given up, so one lookup or rewrite that keeps
+/// failing does not keep the person's re-import, and its passes, going for good.
+pub const STALLED_PASSES: u32 = 3;
+
+impl Reimport {
+    /// Counts one full pass that ran with this re-import, `handled_before` being [`Reimport::handled`]'s size before
+    /// it: a pass that handled anything new starts the count of idle passes over.
+    pub fn count_pass(&mut self, handled_before: usize) {
+        if self.handled.len() > handled_before {
+            self.idle = 0;
+        } else {
+            self.idle = self.idle.saturating_add(1);
+        }
+    }
+
+    /// Whether so many passes in a row made no progress that the re-import is to be given up.
+    pub fn stalled(&self) -> bool {
+        self.idle >= STALLED_PASSES
+    }
 }
 
 /// One to-do's memory to store after a pass: its paired task and what Slack said.
@@ -246,7 +272,9 @@ impl Sides {
         // Creations came first: what they spent of the lookups, and a limit Slack set them, holds here too.
         let (ready, put_off) = self.reimport_sources(&candidates, &mut sources, !postponed.is_empty()).await;
         let rewords = sync::rewords(&todos, &tasks, &self.context(&names, memory, &sources, now_ms, template));
+        let handled_before = reimport.handled.len();
         let failed = self.rewrite(&rewords, &ready, reimport, &mut outcome).await;
+        reimport.left = candidates.len().saturating_sub(reimport.handled.len().saturating_sub(handled_before));
         outcome.postponed += put_off;
         reimport.done = self.dry_run || (put_off == 0 && failed == 0);
         Ok(outcome)

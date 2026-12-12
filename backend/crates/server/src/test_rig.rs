@@ -4,7 +4,7 @@
 
 use crate::commands::Commands;
 use crate::config::Zone;
-use crate::fleet::{Clock, Fleet, Settings};
+use crate::fleet::{CONTINUE_AFTER, Clock, Fleet, Settings};
 use crate::metrics::Metrics;
 use crate::test_support::{Log, Seen, fresh_store, paced_stand_in, requests};
 use axum::http::{Method, StatusCode};
@@ -336,20 +336,31 @@ pub async fn rig(cooldown: Duration) -> erris::Result<Rig> {
 
 /// [`rig`] with OpenTodo answering each request `pace` after it arrived.
 pub async fn paced_rig(cooldown: Duration, pace: Duration) -> erris::Result<Rig> {
-    built_rig(cooldown, pace, None, false).await
+    built_rig(cooldown, pace, None, false, CONTINUE_AFTER).await
+}
+
+/// [`rig`] whose passes that left work are followed by the next one `continue_after` later, not a minute.
+pub async fn continued_rig(cooldown: Duration, continue_after: Duration) -> erris::Result<Rig> {
+    built_rig(cooldown, Duration::ZERO, None, false, continue_after).await
 }
 
 /// [`rig`] whose watch keeps every person's webhook pointed at `hooks_url`.
 pub async fn hooks_rig(hooks_url: &str) -> erris::Result<Rig> {
-    built_rig(Duration::ZERO, Duration::ZERO, Some(hooks_url.to_owned()), false).await
+    built_rig(Duration::ZERO, Duration::ZERO, Some(hooks_url.to_owned()), false, CONTINUE_AFTER).await
 }
 
 /// [`rig`] without a cooldown in a dry run (`DRY_RUN`).
 pub async fn dry_rig() -> erris::Result<Rig> {
-    built_rig(Duration::ZERO, Duration::ZERO, None, true).await
+    built_rig(Duration::ZERO, Duration::ZERO, None, true, CONTINUE_AFTER).await
 }
 
-async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>, dry_run: bool) -> erris::Result<Rig> {
+async fn built_rig(
+    cooldown: Duration,
+    pace: Duration,
+    hooks_url: Option<String>,
+    dry_run: bool,
+    continue_after: Duration,
+) -> erris::Result<Rig> {
     let (store, pool) = fresh_store().await?;
     let world: Shared = Arc::new(Mutex::new(World {
         todos: Vec::new(),
@@ -390,6 +401,7 @@ async fn built_rig(cooldown: Duration, pace: Duration, hooks_url: Option<String>
             zone: Zone { tz: TimeZone::UTC, name: "UTC".to_owned(), default_time: civil::time(9, 0, 0, 0) },
             dry_run,
             cooldown,
+            continue_after,
             hooks_url,
             metrics: Arc::clone(&metrics),
         },

@@ -47,6 +47,8 @@ const TRANSIENT_CODES: [&str; 5] =
 const STRIKES_TO_DISABLE: u32 = 3;
 /// The longest one full pass or one person's watch may take; a hung server must not hold the person for good.
 const PASS_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long after a pass that left work the next one starts by itself.
+pub const CONTINUE_AFTER: Duration = Duration::from_secs(60);
 
 /// What every connection's work shares.
 pub struct Settings {
@@ -56,6 +58,9 @@ pub struct Settings {
     pub dry_run: bool,
     /// The shortest time between the starts of two full passes of one person.
     pub cooldown: Duration,
+    /// How long after a pass that left work (messages put off, a re-import under way) the next one starts by itself,
+    /// [`CONTINUE_AFTER`] in the service: Slack counts its limit by the minute.
+    pub continue_after: Duration,
     /// `HOOKS_URL`: each watch round keeps every person's OpenTodo webhook pointed here; `None` removes them.
     pub hooks_url: Option<String>,
     /// What the passes, the watch and the deliveries count.
@@ -186,6 +191,11 @@ impl Fleet {
         self.settings.dry_run
     }
 
+    /// How long after a pass that left work the next one starts by itself.
+    pub fn continue_after(&self) -> Duration {
+        self.settings.continue_after
+    }
+
     pub fn names(&self) -> &Names {
         &self.names
     }
@@ -271,7 +281,8 @@ impl Fleet {
     /// Slack refused before. The caller checks [`Fleet::cooldown_left`] before. A pass that runs to the end becomes
     /// the person's [`Person::last_done`]. New tasks of messages are worded by the person's template
     /// ([`crate::pass::template_of`]); a pass that cannot read it is not run. A [`Person::reimport`] is carried on by
-    /// the pass and cleared once it is done; a pass that fails or is given up keeps it as far as it got.
+    /// the pass and cleared once it is done; a pass that fails or is given up keeps it as far as it got, and every
+    /// pass that made no progress on it, whatever its end, counts towards giving it up ([`Reimport::stalled`]).
     pub async fn full_pass(
         &self,
         store: &Store,
@@ -282,7 +293,11 @@ impl Fleet {
         person.last_pass = Some(self.clock.now());
         person.refused.clear();
         let mut reimport = person.reimport.take();
+        let handled_before = reimport.as_ref().map_or(0, |reimport| reimport.handled.len());
         let (verdict, end) = self.pass_one(store, connection, person, reimport.as_mut()).await;
+        if let Some(reimport) = reimport.as_mut() {
+            reimport.count_pass(handled_before);
+        }
         self.settings.metrics.pass_ended(end);
         person.reimport = reimport.filter(|reimport| !reimport.done);
         self.settle(store, connection, person, verdict).await;

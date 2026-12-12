@@ -154,6 +154,7 @@ async fn run(env: &Env) -> erris::Result<()> {
             zone,
             dry_run: env.dry_run,
             cooldown: Duration::from_secs(env.sync_cooldown_seconds),
+            continue_after: fleet::CONTINUE_AFTER,
             hooks_url: hooks_url.map(str::to_owned),
             metrics: Arc::clone(&metrics),
         },
