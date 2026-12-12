@@ -220,6 +220,8 @@ Slack's dialog, gives the person's tasks of this service today's wording and mov
   (Slack unreachable, a server error) keeps its text and waits for the next pass, counted as put off.
 - **The summary** of the passes counts the rewritten tasks («переписано — N»); a rewrite OpenTodo refused counts as
   failed and is tried again on the next pass.
+- **A task completed meanwhile.** A task the person completes while a re-import pass is running keeps its
+  completion, but may still get the new title, description and place: the pass read it open.
 - **Kept in memory.** A restart forgets a re-import that was still running; asking again is safe: what was rewritten
   stays so, and a task that already reads right is left alone. A dry run (`DRY_RUN`) only logs what it would
   rewrite.
