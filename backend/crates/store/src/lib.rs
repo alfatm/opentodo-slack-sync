@@ -9,6 +9,7 @@
 //! - One connection per Slack user and one per OpenTodo account: a new connection replaces every row holding either.
 //! - What Slack said about each to-do on the last pass belongs to its connection: a replaced connection takes its
 //!   pairs with it, so a reconnect starts with no memory and the sync merges each pair as if it had never seen it.
+//!   Whether the person's links open in the Slack app is forgotten alike: a reconnect starts without.
 
 mod seal;
 #[cfg(test)]
@@ -40,8 +41,9 @@ const CONNECTION_SLACK_TOKEN: &str = "connection.slack_token";
 const CONNECTION_OPENTODO_TOKEN: &str = "connection.opentodo_token";
 const PENDING_SLACK_TOKEN: &str = "pending_slack.slack_token";
 
-/// A `connection` row as read: id, Slack user, Slack team, sealed Slack token, OpenTodo user, sealed OpenTodo token.
-type ConnectionRow = (i64, String, String, Vec<u8>, String, Vec<u8>);
+/// A `connection` row as read: id, Slack user, Slack team, sealed Slack token, OpenTodo user, sealed OpenTodo token,
+/// whether app links open.
+type ConnectionRow = (i64, String, String, Vec<u8>, String, Vec<u8>, bool);
 
 /// One person's connection, with both tokens opened for the caller.
 pub struct Connection {
@@ -51,6 +53,9 @@ pub struct Connection {
     pub slack_token: String,
     pub opentodo_user_id: String,
     pub opentodo_token: String,
+    /// Whether OpenTodo opens this person's links into the Slack app. A new connection, a reconnect too, starts
+    /// without.
+    pub app_links: bool,
 }
 
 /// Shows the ids only: the tokens stay out of every log line and error that prints a connection.
@@ -246,9 +251,9 @@ impl Store {
             .execute(&mut *tx)
             .await
             .wrap_report("removing the connections a new one replaces")?;
-        let (id,): (i64,) = sqlx::query_as(
+        let (id, app_links): (i64, bool) = sqlx::query_as(
             "INSERT INTO connection (slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token) \
-             VALUES ($1, $2, $3, $4, $5) RETURNING id",
+             VALUES ($1, $2, $3, $4, $5) RETURNING id, app_links",
         )
         .bind(&new.slack_user_id)
         .bind(&new.slack_team_id)
@@ -266,6 +271,7 @@ impl Store {
             slack_token: new.slack_token.clone(),
             opentodo_user_id: new.opentodo_user_id.clone(),
             opentodo_token: new.opentodo_token.clone(),
+            app_links,
         })
     }
 
@@ -274,7 +280,7 @@ impl Store {
     /// stays in the table, untouched, for ops to repair.
     pub async fn active_connections(&self) -> erris::Result<Vec<Connection>> {
         let rows: Vec<ConnectionRow> = sqlx::query_as(
-            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token \
+            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links \
              FROM connection WHERE disabled_at IS NULL ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
@@ -305,7 +311,7 @@ impl Store {
     /// not that they never connected.
     pub async fn connection_by_slack_user(&self, slack_user_id: &str) -> erris::Result<Option<Connection>> {
         let row: Option<ConnectionRow> = sqlx::query_as(
-            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token \
+            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links \
              FROM connection WHERE slack_user_id = $1 AND disabled_at IS NULL",
         )
         .bind(slack_user_id)
@@ -320,7 +326,7 @@ impl Store {
 
     /// A `connection` row with both tokens opened; the error names the row and the column, never a token.
     fn open_connection(&self, row: ConnectionRow) -> erris::Result<Connection> {
-        let (id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token) = row;
+        let (id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links) = row;
         let slack_token = self
             .sealer
             .open(&aad(CONNECTION_SLACK_TOKEN, &slack_user_id), &slack_token)
@@ -329,7 +335,7 @@ impl Store {
             .sealer
             .open(&aad(CONNECTION_OPENTODO_TOKEN, &opentodo_user_id), &opentodo_token)
             .wrap_report(format_args!("connection {id}: opentodo_token"))?;
-        Ok(Connection { id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token })
+        Ok(Connection { id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links })
     }
 
     /// Stops syncing a connection and keeps why (e.g. a revoked token), cut to 500 characters. The first reason
@@ -344,6 +350,18 @@ impl Store {
         .execute(&self.pool)
         .await
         .wrap_report(format_args!("disabling connection {id}"))?;
+        Ok(())
+    }
+
+    /// Remembers whether OpenTodo opens the person's links into the Slack app. An unknown id changes nothing and is
+    /// not an error.
+    pub async fn set_app_links(&self, connection_id: i64, allowed: bool) -> erris::Result<()> {
+        sqlx::query("UPDATE connection SET app_links = $2 WHERE id = $1")
+            .bind(connection_id)
+            .bind(allowed)
+            .execute(&self.pool)
+            .await
+            .wrap_report(format_args!("remembering whether app links open for connection {connection_id}"))?;
         Ok(())
     }
 

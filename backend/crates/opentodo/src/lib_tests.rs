@@ -432,3 +432,168 @@ async fn delete_task_moves_to_the_trash_and_a_missing_task_is_gone_already() -> 
     be::sure!(seen.iter().all(|seen| seen.authorization.as_deref() == Some(bearer.as_str())), "{seen:?}")?;
     Ok(())
 }
+
+const DEVICE: &str = "slack-sync-d80e";
+const NOW_MS: i64 = 1_797_001_412_732;
+
+/// An export whose `user_prefs` member is `prefs`, beside members `allow_app_link` has no use for.
+fn export(prefs: serde_json::Value) -> serde_json::Value {
+    json!({ "version": 3, "tasks": [bare_task("t1")], "projects": [], "user_prefs": prefs })
+}
+
+/// The person's own preferences row, its list of schemes held as the string `schemes`.
+fn my_prefs(schemes: &str) -> serde_json::Value {
+    json!([{ "id": "me", "app_link_schemes": schemes, "theme": "dark" }])
+}
+
+/// `allow_app_link("slack")` against a stand-in that answers `export` to the read and `sync` to the write; what it
+/// returned and what the stand-in saw.
+async fn allow_slack(export: serde_json::Value, sync: Answer) -> erris::Result<(erris::Result<bool>, Vec<Seen>)> {
+    let (base, requests) = stand_in(vec![("GET /api/v1/export", ok(export)), ("POST /api/v1/sync", sync)]).await?;
+    let allowed = Client::new(&base, TOKEN)?.allow_app_link("slack", DEVICE, NOW_MS).await;
+    Ok((allowed, seen(&requests).await))
+}
+
+/// OpenTodo's answer to a sync that applied the one change.
+fn applied() -> Answer {
+    ok(json!({ "applied": 1, "rejected": [], "cursor": 12 }))
+}
+
+/// Checks that `seen` is the export read and then one sync writing `value` as the person's list, every member as
+/// OpenTodo expects it, the op id a fresh UUID v4, both with the bearer token.
+fn expect_one_write(seen: &[Seen], value: &str) -> erris::Result<()> {
+    let calls: Vec<_> = seen.iter().map(|seen| seen.call.as_str()).collect();
+    be::eq!(calls, vec!["GET /api/v1/export", "POST /api/v1/sync"])?;
+    let bearer = format!("Bearer {TOKEN}");
+    be::sure!(seen.iter().all(|seen| seen.authorization.as_deref() == Some(bearer.as_str())), "{seen:?}")?;
+    let write = be::some!(seen.get(1))?;
+    let body = be::some!(write.body.clone())?;
+    let id = be::some!(body.pointer("/ops/0/id").and_then(serde_json::Value::as_str))?.to_owned();
+    be::eq!(uuid::Uuid::parse_str(&id)?.get_version_num(), 4)?;
+    let want = json!({
+        "device": DEVICE,
+        "cursor": 0,
+        "features": ["push_only", "invalid_ops"],
+        "ops": [{
+            "id": id, "entity": "user_prefs", "entityId": "me", "field": "app_link_schemes", "value": value,
+            "ts": NOW_MS, "device": DEVICE
+        }]
+    });
+    be::eq!(body, want)?;
+    Ok(())
+}
+
+/// An empty list, whether the export has no `user_prefs`, no row of `me` (another row's list is not the person's)
+/// or the list as `""`, gets one write of exactly `["slack"]`, as a string, and answers `true`. Mutations: a missing
+/// member, row or field read as an error or as "write nothing"; `""` parsed as JSON (an error, so no write); the
+/// first row read whatever its id; the list sent as an array instead of a string; a member of the op or the body
+/// misspelled or dropped (`entityId` as `entity_id`, `ts` not `now_ms`, `features` left out); the same op id each
+/// time or one that is not a UUID v4.
+#[tokio::test]
+async fn allow_app_link_writes_slack_onto_an_empty_list() -> erris::Result<()> {
+    let empties = [
+        json!({ "version": 3, "tasks": [] }),
+        export(json!([{ "id": "someone-else", "app_link_schemes": "[\"zotero\"]" }])),
+        export(json!([{ "id": "me", "theme": "dark" }])),
+        export(json!([{ "id": "me", "app_link_schemes": null }])),
+        export(my_prefs("")),
+    ];
+    let mut ids = Vec::new();
+    for empty in empties {
+        let (allowed, seen) = allow_slack(empty.clone(), applied()).await?;
+        be::sure!(allowed?, "an empty list was not written: {empty}")?;
+        expect_one_write(&seen, "[\"slack\"]")?;
+        let write = be::some!(seen.get(1).and_then(|seen| seen.body.clone()))?;
+        ids.push(be::some!(write.pointer("/ops/0/id").cloned())?);
+    }
+    ids.sort_by_key(serde_json::Value::to_string);
+    ids.dedup();
+    be::len!(ids, 5)?;
+    Ok(())
+}
+
+/// A list holding other schemes keeps them, in their order, with `slack` appended. Mutations: the list replaced by
+/// `["slack"]`; `slack` put first; the list sorted.
+#[tokio::test]
+async fn allow_app_link_keeps_the_schemes_already_there() -> erris::Result<()> {
+    let (allowed, seen) = allow_slack(export(my_prefs("[\"zotero\",\"obsidian\"]")), applied()).await?;
+    be::sure!(allowed?, "the write was not taken as done")?;
+    expect_one_write(&seen, "[\"zotero\",\"obsidian\",\"slack\"]")?;
+    Ok(())
+}
+
+/// A list that holds `slack` already answers `true` without a write. Mutations: the scheme written again (a second
+/// `slack`, or a sync where none is needed); `true` only for a list where `slack` comes first or last.
+#[tokio::test]
+async fn allow_app_link_writes_nothing_when_slack_is_there() -> erris::Result<()> {
+    for list in ["[\"slack\"]", "[\"zotero\",\"slack\",\"obsidian\"]"] {
+        let (allowed, seen) = allow_slack(export(my_prefs(list)), applied()).await?;
+        be::sure!(allowed?, "{list} holds slack already")?;
+        let calls: Vec<_> = seen.iter().map(|seen| seen.call.as_str()).collect();
+        be::eq!(calls, vec!["GET /api/v1/export"])?;
+    }
+    Ok(())
+}
+
+/// A full list (20 entries) answers `false` without a write while 19 still take `slack`; a string that is not a JSON
+/// array of strings (an encrypted account's, an object, numbers) answers `false` without a write. Mutations: the limit
+/// off by one either way; a full list written anyway; an unreadable list read as empty and overwritten (the person's
+/// schemes would be lost) or turned into an error.
+#[tokio::test]
+async fn allow_app_link_writes_nothing_to_a_full_or_unreadable_list() -> erris::Result<()> {
+    let schemes = |count: usize| -> erris::Result<String> {
+        let list: Vec<String> = (0..count).map(|n| format!("app{n}")).collect();
+        serde_json::to_string(&list).track()
+    };
+    let (allowed, seen) = allow_slack(export(my_prefs(&schemes(20)?)), applied()).await?;
+    be::sure!(!allowed?, "a full list took another scheme")?;
+    be::len!(seen, 1)?;
+
+    let mut grown: Vec<String> = (0..19).map(|n| format!("app{n}")).collect();
+    grown.push("slack".to_owned());
+    let (allowed, seen) = allow_slack(export(my_prefs(&schemes(19)?)), applied()).await?;
+    be::sure!(allowed?, "a list of 19 refused a 20th scheme")?;
+    expect_one_write(&seen, &serde_json::to_string(&grown)?)?;
+
+    for unreadable in ["v1:aGVsbG8gd29ybGQ=", "{\"slack\":true}", "[1,2]", "[\"zotero\""] {
+        let (allowed, seen) = allow_slack(export(my_prefs(unreadable)), applied()).await?;
+        be::sure!(!allowed?, "{unreadable} was read as a list")?;
+        be::len!(seen, 1)?;
+    }
+    Ok(())
+}
+
+/// A change OpenTodo lists as rejected, a sync that applied nothing and a 400 answer `false`; a 401 is an error that
+/// `dead_token` recognises; a 500 is an error naming the call and the status that is not a dead token. Mutations:
+/// `rejected` not read (only `applied`), or `applied` not read (only `rejected`); a 400 taken as an error or as done;
+/// a 401 swallowed into `false` (the token's death would go unseen); a 500 swallowed into `false`.
+#[tokio::test]
+async fn allow_app_link_tells_a_refused_write_from_a_failure() -> erris::Result<()> {
+    let empty = || export(my_prefs(""));
+    let rejected = json!({ "applied": 0, "rejected": [{ "id": "op-1", "reason": "invalid_value" }] });
+    let both = json!({ "applied": 1, "rejected": [{ "id": "op-1", "reason": "invalid_value" }] });
+    let none = json!({ "applied": 0, "rejected": [] });
+    let invalid = json!({ "error": { "code": "invalid_input", "message": "app_link_schemes is not a list" } });
+    let bad_request = Answer { status: StatusCode::BAD_REQUEST, body: invalid.to_string() };
+    for answer in [ok(rejected), ok(both), ok(none), bad_request] {
+        let said = answer.body.clone();
+        let (allowed, seen) = allow_slack(empty(), answer).await?;
+        be::sure!(!allowed?, "{said} was taken as written")?;
+        be::len!(seen, 2)?;
+    }
+
+    let unauthorized = json!({ "error": { "code": "unauthorized", "message": "authentication required" } });
+    let dead = Answer { status: StatusCode::UNAUTHORIZED, body: unauthorized.to_string() };
+    let (allowed, _) = allow_slack(empty(), dead).await?;
+    let report = be::err!(allowed)?;
+    be::sure!(dead_token(&report), "{report:?}")?;
+
+    let broken = Answer { status: StatusCode::INTERNAL_SERVER_ERROR, body: "{}".into() };
+    let (allowed, _) = allow_slack(empty(), broken).await?;
+    let report = be::err!(allowed)?;
+    be::sure!(!dead_token(&report), "{report:?}")?;
+    let said = format!("{report:?} {report}");
+    be::sure!(said.contains("POST /api/v1/sync") && said.contains("500"), "{said}")?;
+    be::sure!(!said.contains(TOKEN), "{said}")?;
+    Ok(())
+}
