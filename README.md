@@ -13,6 +13,7 @@ Turns Slack messages into [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) ta
 | **Sync all** among the global shortcuts | their to-dos and tasks are brought in step; the bot writes a summary |
 | completes, reschedules or trashes a task in OpenTodo | its to-do in Slack follows within a minute |
 | completes or reschedules a to-do in Slack | nothing until **Sync** or **Sync all** |
+| opens the app's **Home** tab | their connection, last tasks and task template, see [The Home tab](#the-home-tab) |
 
 To get there, a person connects once: the bot writes to them after their first sign-in to OpenTodo, with a button
 to the connect page: **Allow** in Slack, then **Завершить подключение**. Their to-dos and tasks are brought in
@@ -98,29 +99,74 @@ Limits:
 - A token OpenTodo made for a connection that was later replaced stays in the person's API tokens until they
   delete it.
 
-## How a task is worded
+## The Home tab
 
-A task made from a message (**Добавить в OpenTodo**, **Sync**, a saved message, any to-do of a message):
+The app's **Home** tab in Slack is drawn again each time the person opens it, and after anything they do on it.
+
+| The person | The tab shows |
+|---|---|
+| not connected, or acting from another workspace | what the app does and **Подключить**, the link to the connect page |
+| whose token stopped working | that the connection stopped working, and **Подключить** |
+| connected | the parts below |
 
 | Part | What it holds |
 |---|---|
-| Title | `{date} · {channel} · {author}: {first line}`, e.g. `2023.11.14 · #general · Анна: Позвонить Бобу` |
-| `{date}` | when the message was written, the day as `YYYY.MM.DD` in the service's `TIMEZONE` |
-| `{channel}` | `#name` for a channel; `@` and the other person's name for a direct conversation, so its two people see each other's name |
-| `{author}` | the name Slack shows for the person, or the name a bot or an integration posted under |
-| `{first line}` | the message's first line, at most 200 characters, with Slack's link and mention markup read as text |
-| Description | three paragraphs: the link **Открыть в Slack**, the header `{date} · {channel} · {author}`, the message's full text |
+| Status | **Подключено.**, and once this process has run a full pass for them, its time (`YYYY.MM.DD HH:MM` in `TIMEZONE`) and the summary **Sync all** writes. Kept in memory: after a restart the line is gone until the next pass |
+| Buttons | **Sync all**: what the shortcut does, its answers still by direct message; **Открыть OpenTodo**; **Подключить заново**, the connect page; **Шаблон задачи**, the template window |
+| Последние задачи | the five newest open tasks this service made (not completed, not in the Trash), each with **Открыть** and **Выполнено**; «Пока нет задач из Slack.» when there are none, one line saying so when OpenTodo cannot list them |
+| Ваш шаблон | the person's title and description texts, or «Стандартный», and the template rendered on a sample message |
+| Как пользоваться | the two message shortcuts, **Sync all** and a saved message |
 
-A part Slack does not give is left out with its separator:
+Long titles and template texts are cut for display only: Slack takes at most 3000 characters in a section and 100
+blocks in a tab.
 
-| Missing | When | Title |
+## How a task is worded
+
+A task made from a message (**Добавить в OpenTodo**, **Sync**, a saved message, any to-do of a message) is worded by
+the person's task template: a title and a description, each a text with placeholders. **Шаблон задачи** on the Home
+tab edits it; each person has their own, and it outlives a reconnect.
+
+| Placeholder | What it holds | In the title |
 |---|---|---|
-| `{author}` | the message was deleted or is hidden from the person, the person lacks the `*:history` scope of its conversation, or the lookup failed | `2023.11.14 · #general: Позвонить Бобу` |
-| `{channel}` | the conversation is hidden from the person, they lack its `*:read` scope, the other person of a direct conversation has no name, or the lookup failed | `2023.11.14 · Анна: Позвонить Бобу` |
-| both | a person connected before these scopes existed, until they connect again | `2023.11.14: Позвонить Бобу` |
+| `{date}` | when the message was written, the day as `YYYY.MM.DD` in the service's `TIMEZONE` | yes |
+| `{channel}` | `#name` for a channel; `@` and the other person's name for a direct conversation, so its two people see each other's name | yes |
+| `{author}` | the name Slack shows for the person, or the name a bot or an integration posted under | yes |
+| `{short-text}` | the message's first line, at most 200 characters, with Slack's link and mention markup read as text | yes |
+| `{text}` | the message's full text, markup read as text | no |
+| `{link}` | the link **Открыть в Slack**, see below | no |
 
-A to-do typed by hand in Slack has no message: its title is its first line, and a longer text is the description, as
-before.
+| Template | Standard text | Limit |
+|---|---|---|
+| Title | `{date} · {channel} · {author}: {short-text}` | 300 characters, one line, not empty |
+| Description | `{link}`, an empty line, `{date} · {channel} · {author}`, an empty line, `{text}` | 2000 characters; may be empty: no description |
+
+- A brace is written `{{` (or `}}`); any other `{word}` that is not a placeholder is refused when saving, with the
+  word named under its field.
+- Clearing both fields, or saving the standard texts, goes back to the standard template.
+- A template words new tasks only: a task's text is written once, and tasks made before keep theirs.
+- A to-do typed by hand in Slack has no message and ignores the template: its title is its first line, and a longer
+  text is the description.
+- A stored template that no longer reads (edited by hand in the database) words tasks the standard way, with a
+  warning in the log.
+
+A placeholder Slack gives no value for is left out with the text between it and the placeholder before it; the first
+one of a line goes with the text after it. A line left with nothing is dropped. Only that text goes: a bracket that
+closes after the placeholder stays.
+
+| Template | Missing | Title |
+|---|---|---|
+| `{date} · {channel} · {author}: {short-text}` | `{author}` | `2026.12.12 · #general: Позвонить Бобу` |
+| `{date} · {channel} · {author}: {short-text}` | `{channel}` and `{author}` | `2026.12.12: Позвонить Бобу` |
+| `{author}: {short-text}` | `{author}` | `Позвонить Бобу` |
+| `{short-text} ({author})` | `{author}` | `Позвонить Бобу)` |
+
+When Slack gives no value:
+
+| Missing | When |
+|---|---|
+| `{author}` | the message was deleted or is hidden from the person, the person lacks the `*:history` scope of its conversation, or the lookup failed |
+| `{channel}` | the conversation is hidden from the person, they lack its `*:read` scope, the other person of a direct conversation has no name, or the lookup failed |
+| both | a person connected before these scopes existed, until they connect again |
 
 The link **Открыть в Slack**:
 
@@ -165,7 +211,7 @@ connect again from the connect page.
 | `PUBLIC_URL` | required | the origin people open OpenTodo at, e.g. `https://todo.example.com` |
 | `OPENTODO_URL` | required | the address this service reaches OpenTodo at; may be an internal one |
 | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` | required | the Slack app, see [slack-app-manifest.yaml](slack-app-manifest.yaml) |
-| `SLACK_BOT_TOKEN` | unset | the bot token (`xoxb-…`): the summary of **Sync all**; with `OPENTODO_ADMIN_TOKEN` it turns invitations on |
+| `SLACK_BOT_TOKEN` | unset | the bot token (`xoxb-…`): the summary of **Sync all**, the Home tab and the template window; with `OPENTODO_ADMIN_TOKEN` it turns invitations on |
 | `OPENTODO_ADMIN_TOKEN` | unset | an API token of the owner or an admin with the scope `admin`: lists the accounts to invite |
 | `INVITE_SECONDS` | `300` | seconds between invitation rounds, at least 60; a round invites at most 20 people |
 | `SLACK_API_URL` | `https://slack.com/api` | |
@@ -201,6 +247,16 @@ The reverse proxy in front of OpenTodo sends `/api/slack-sync/` to this service 
 
 A person who was invited is not invited again, and neither is one whose connection was switched off: they open
 the connect page again themselves.
+
+## Upgrading a Slack app made before the Home tab
+
+| In the Slack app | Change |
+|---|---|
+| App Home → Show Tabs | **Home Tab** on; the Messages tab stays as it is |
+| Event Subscriptions → Subscribe to bot events | `app_home_opened` |
+
+Or paste the new [slack-app-manifest.yaml](slack-app-manifest.yaml). No scope changes: nobody connects again.
+Without these the tab stays empty, and everything else works as before.
 
 ## Development
 
