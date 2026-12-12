@@ -424,7 +424,7 @@ impl Fleet {
     /// Keeps the person's OpenTodo webhook as `HOOKS_URL` asks, before their watch. `false` when OpenTodo refused the
     /// token as dead: that is counted, and the watch of this round is skipped, so one round counts once. Any other
     /// failure is a warning and the watch goes on; OpenTodo refusing `HOOKS_URL` as a private address is said once
-    /// per round, `private_target_said` keeping count.
+    /// per round, `private_target_said` keeping count. A dry run does nothing here and goes on to the watch.
     async fn keep_hook(
         &self,
         store: &Store,
@@ -433,7 +433,8 @@ impl Fleet {
         private_target_said: &mut bool,
     ) -> bool {
         let hooks_url = self.settings.hooks_url.as_deref();
-        if hooks_url.is_none() && connection.webhook.is_none() {
+        // A dry run makes, repairs and removes no webhook; the start-up line says so.
+        if self.settings.dry_run || (hooks_url.is_none() && connection.webhook.is_none()) {
             return true;
         }
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);

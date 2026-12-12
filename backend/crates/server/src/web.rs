@@ -458,14 +458,19 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
                 "connected",
             );
             allow_app_links(&web.inner.store, &opentodo, &connection).await;
-            let hooks_url = web.inner.hooks_url.as_deref();
-            keep_hook(&web.inner.store, &opentodo, &connection, &replaced_webhooks, hooks_url, &web.inner.fleet).await;
+            // A dry run makes, repairs and removes no webhook and turns on no switch; the start-up line says so.
+            let dry_run = web.inner.fleet.dry_run();
+            if !dry_run {
+                let (store, fleet) = (&web.inner.store, &web.inner.fleet);
+                let hooks_url = web.inner.hooks_url.as_deref();
+                keep_hook(store, &opentodo, &connection, &replaced_webhooks, hooks_url, fleet).await;
+            }
             let asked = web.inner.connected.send(connection.slack_user_id.clone());
             if asked.is_err() {
                 tracing::warn!(slack_user = %connection.slack_user_id, "no first pass: the passes are not listening");
             }
             // After the first pass is asked for: nothing waits on it but this answer.
-            if web.inner.allow_agent_changes {
+            if web.inner.allow_agent_changes && !dry_run {
                 crate::agents::allow(&web.inner.store, &opentodo, &connection).await;
             }
             let name = if account.name.trim().is_empty() { account.email } else { account.name };

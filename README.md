@@ -260,9 +260,22 @@ connect again from the connect page.
 | `OPENTODO_POLL_SECONDS` | `900` with `HOOKS_URL`, `60` without | seconds between two rounds of the watch, at least 10 |
 | `OPENTODO_ALLOW_AGENT_CHANGES` | `false` | turn on each connected person's "Let AI apps and agents change my tasks" in OpenTodo, once per connection, see [AI assistants changing tasks](#ai-assistants-changing-tasks) |
 | `SYNC_COOLDOWN_SECONDS` | `30` | the shortest time between two full passes of one person |
-| `DRY_RUN` | `false` | log what a pass, the watch and an invitation round would send, and send nothing; replies say so |
+| `DRY_RUN` | `false` | log what a pass, the watch and an invitation round would send, and send nothing; replies say so, see [A dry run](#a-dry-run) |
 | `LISTEN` | `0.0.0.0:8080` | |
 | `LOG` | `info` | a `tracing` filter directive; `debug` also shows what was left alone and why |
+
+### A dry run
+
+`DRY_RUN=true` shows in the log what the service would change, and changes nothing in Slack's to-dos or OpenTodo's
+tasks. A line at start says that the switch for AI apps and the webhooks are left alone.
+
+| Still done | Not done |
+|---|---|
+| reading both sides: a person's to-dos in Slack, their tasks in OpenTodo | creating or changing a task or a to-do |
+| looking up a message's author and conversation, and people's names, in Slack | rewriting tasks for a re-import |
+| receiving the deliveries of webhooks made before, and working them as the watch does: logging what would be sent | creating, repairing or removing a webhook, at connecting and in the watch |
+| connecting people, with `slack` put on their list of apps whose links OpenTodo opens | turning on the switch letting AI apps change tasks, at connecting and at start |
+| answering people and drawing the Home tab; replies say it is a dry run | inviting anyone |
 
 ## What it serves
 
@@ -318,7 +331,8 @@ Alerts worth having, with `OPENTODO_POLL_SECONDS` as 900 (put your own period in
 With `HOOKS_URL` set, every connected person gets a webhook in their OpenTodo account for `task.updated`,
 `task.completed`, `task.reopened` and `task.deleted`, made when they connect. Each round of the watch checks it
 first: one OpenTodo switched off (it does after 20 failed deliveries) is switched on again, one the person deleted or
-one pointing elsewhere is made anew. Without `HOOKS_URL` the rounds delete the webhooks again.
+one pointing elsewhere is made anew. Without `HOOKS_URL` the rounds delete the webhooks again. A dry run does none of
+this, and still receives the deliveries of webhooks made before.
 
 How a delivery is taken:
 
@@ -387,6 +401,7 @@ the switch on for them.
 | OpenTodo refuses (403: a token that may not, a demo instance) | an info line; nothing is marked, so the next start asks again |
 | any other failure, a dead token included | a warning; nothing is marked, so the next start asks again; switching off a connection whose token is dead stays with the passes |
 | the setting is off | nothing is asked, whatever a connection is marked |
+| a dry run (`DRY_RUN`) | nothing is asked, at connecting or at start; nothing is marked |
 
 - **Once per connection, never watched.** A person who switches it off afterwards keeps it off; their choice holds
   until they connect again, which makes a new connection that is not done yet.

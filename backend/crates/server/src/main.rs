@@ -148,7 +148,7 @@ async fn run(env: &Env) -> erris::Result<()> {
     let catching_up = env
         .opentodo
         .allow_agent_changes
-        .then(|| tokio::spawn(agents::catch_up(store.clone(), env.opentodo.url.clone(), stopped.clone())));
+        .then(|| tokio::spawn(agents::catch_up(store.clone(), env.opentodo.url.clone(), env.dry_run, stopped.clone())));
     let (queue, deliveries) = mpsc::channel(hooks::QUEUE_CAPACITY);
     let pending = hooks::Pending::default();
     let hooks_server = match &hooks_path {
@@ -206,6 +206,12 @@ async fn run(env: &Env) -> erris::Result<()> {
         agent_changes = env.opentodo.allow_agent_changes,
         "started",
     );
+    if env.dry_run {
+        tracing::info!(
+            "dry run: no person's switch letting AI apps change tasks is turned on, and no webhook is made, \
+             repaired or removed; deliveries of the webhooks there are still received",
+        );
+    }
 
     tokio::select! {
         _ = terminate.recv() => {},

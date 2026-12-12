@@ -613,6 +613,31 @@ async fn ensure_with_a_stale_snapshot_makes_no_second_webhook() -> erris::Result
     Ok(())
 }
 
+/// In a dry run with `HOOKS_URL` the watch round makes no webhook call: a person without a webhook gets none, one whose
+/// webhook OpenTodo switched off keeps it off. Mutation: the dry run not read before keeping the webhook (a `POST
+/// /webhooks`, a switch-on).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_dry_run_watch_round_makes_no_webhook_call() -> erris::Result<()> {
+    let rig = crate::test_rig::dry_hooks_rig(HOOKS_URL).await?;
+    rig.connect("U1", "O1").await?;
+    let second = rig.connect("U2", "O2").await?;
+    rig.store.set_webhook(second.id, Some(&Hook { id: "w2".to_owned(), secret: SECRET.to_owned() })).await?;
+    let switched_off = json!({ "id": "w2", "url": HOOKS_URL, "events": EVENTS, "enabled": false });
+    rig.world().webhooks.insert("w2".to_owned(), switched_off);
+    rig.fleet.watch_round(&rig.store).await;
+    let hook_calls: Vec<String> = requests(&rig.opentodo)
+        .into_iter()
+        .filter(|seen| seen.path.starts_with("/api/v1/webhooks"))
+        .map(|seen| format!("{} {}", seen.method, seen.path))
+        .collect();
+    be::empty!(hook_calls)?;
+    be::none!(current(&rig).await?.webhook)?;
+    let enabled = rig.world().webhooks.get("w2").and_then(|webhook| webhook.get("enabled").cloned());
+    be::eq!(enabled, Some(json!(false)))?;
+    Ok(())
+}
+
 /// With `HOOKS_URL` the watch round still sends a change no delivery announced, and keeps the person's webhook: it
 /// makes one, and switches it on again once OpenTodo switched it off. OpenTodo refusing the address as private does
 /// not stop the round. Mutations: the watch skipped when webhooks are on, the webhook not kept by the round, a

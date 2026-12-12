@@ -359,6 +359,11 @@ pub async fn dry_rig() -> erris::Result<Rig> {
     built_rig(Duration::ZERO, Duration::ZERO, None, true, CONTINUE_AFTER).await
 }
 
+/// [`dry_rig`] whose watch would keep every person's webhook pointed at `hooks_url`.
+pub async fn dry_hooks_rig(hooks_url: &str) -> erris::Result<Rig> {
+    built_rig(Duration::ZERO, Duration::ZERO, Some(hooks_url.to_owned()), true, CONTINUE_AFTER).await
+}
+
 async fn built_rig(
     cooldown: Duration,
     pace: Duration,

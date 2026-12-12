@@ -867,6 +867,35 @@ async fn connecting_lets_ai_apps_change_tasks_when_the_setting_says_so() -> erri
     Ok(())
 }
 
+/// In a dry run, connecting with `HOOKS_URL` and `OPENTODO_ALLOW_AGENT_CHANGES` set asks nothing of the agent access
+/// and makes no webhook call: the replaced connection's webhook is not deleted and no new one is made or stored. The
+/// person is connected and the first pass still runs. Mutations: the dry run not read for the switch (a `PUT` to the
+/// agent access), or for the webhooks (`POST /webhooks`, a `DELETE` of the old one).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_dry_run_connect_turns_on_no_switch_and_makes_no_webhook() -> erris::Result<()> {
+    let hooks_url = "https://todo.example.com/api/slack-sync/hooks/opentodo";
+    let rig = crate::test_rig::dry_rig().await?;
+    let old = rig.connect("U7", "O7").await?;
+    rig.store
+        .set_webhook(old.id, Some(&store::Hook { id: "w-old".to_owned(), secret: "whsec_old".to_owned() }))
+        .await?;
+    rig.world().webhooks.insert("w-old".to_owned(), json!({ "id": "w-old", "url": hooks_url, "events": [] }));
+    be::eq!(finish_with(&rig, Some(hooks_url), true).await?, reqwest::StatusCode::OK)?;
+    let touched: Vec<String> = requests(&rig.opentodo)
+        .into_iter()
+        .filter(|seen| seen.path == "/api/v1/me/agent-access" || seen.path.starts_with("/api/v1/webhooks"))
+        .map(|seen| format!("{} {}", seen.method, seen.path))
+        .collect();
+    be::empty!(touched)?;
+    let connection = be::some!(rig.store.connection_by_slack_user("U7").await?)?;
+    be::none!(connection.webhook)?;
+    be::sure!(!connection.agent_changes_set, "a dry run marked the connection")?;
+    be::sure!(rig.world().webhooks.contains_key("w-old"), "a dry run deleted the old webhook")?;
+    be::sure!(until(|| !rig.slack_calls("todos.list").is_empty()).await, "no first pass")?;
+    Ok(())
+}
+
 /// With `HOOKS_URL`, a reconnect deletes the webhook of the connection it replaced, with the new token, and the new
 /// connection gets a webhook of its own, made for that address and stored; OpenTodo refusing the webhook leaves the
 /// person connected, without one, with the first pass still run. Mutations: the old webhook read after the row is

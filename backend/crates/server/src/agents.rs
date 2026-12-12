@@ -5,6 +5,7 @@
 //! it, so it turns that switch on as the installation's policy:
 //!
 //! - once per connection, when the person connects, and at start for those connected before the setting was on;
+//! - never in a dry run (`DRY_RUN`): neither at connecting nor at start;
 //! - never watched: a person who switches it off afterwards keeps it off until they connect again;
 //! - OpenTodo refusing (403) stores nothing, so the next start asks again;
 //! - nothing here fails or holds up anything else: a failure, a dead token included, is a warning only, and disabling
@@ -45,8 +46,12 @@ pub async fn allow(store: &Store, opentodo: &opentodo::Client, connection: &Conn
 }
 
 /// [`allow`] for every active connection not set yet, one after another, then ends. Once `stop` turns it ends at
-/// once, a request in flight dropped: that connection stays unset and is asked again at the next start.
-pub async fn catch_up(store: Store, opentodo_url: String, mut stop: watch::Receiver<bool>) {
+/// once, a request in flight dropped: that connection stays unset and is asked again at the next start. In a dry run
+/// (`dry_run`) it asks nobody and ends; the start-up line says so.
+pub async fn catch_up(store: Store, opentodo_url: String, dry_run: bool, mut stop: watch::Receiver<bool>) {
+    if dry_run {
+        return;
+    }
     let listed = store.active_connections().await;
     let connections = match listed {
         Ok(connections) => connections,

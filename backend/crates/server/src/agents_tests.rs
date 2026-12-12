@@ -34,7 +34,7 @@ async fn the_start_up_task_sets_only_the_unset_connections() -> erris::Result<()
     rig.store.disable(disabled.id, "token_revoked").await?;
 
     let (_stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(catch_up(rig.store.clone(), rig.opentodo_base.clone(), stopped));
+    let task = tokio::spawn(catch_up(rig.store.clone(), rig.opentodo_base.clone(), false, stopped));
     tokio::time::timeout(Duration::from_secs(5), task).await??;
 
     let bearer = |user: &str| format!("Bearer ot-secret-{user}");
@@ -66,12 +66,12 @@ async fn the_start_up_task_ends_early_on_a_stop() -> erris::Result<()> {
 
     let (stop, stopped) = watch::channel(false);
     stop.send_replace(true);
-    let task = tokio::spawn(catch_up(rig.store.clone(), rig.opentodo_base.clone(), stopped));
+    let task = tokio::spawn(catch_up(rig.store.clone(), rig.opentodo_base.clone(), false, stopped));
     tokio::time::timeout(Duration::from_secs(1), task).await??;
     be::eq!(agent_calls(&rig.opentodo).len(), 0)?;
 
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(catch_up(rig.store.clone(), rig.opentodo_base.clone(), stopped));
+    let task = tokio::spawn(catch_up(rig.store.clone(), rig.opentodo_base.clone(), false, stopped));
     let opentodo = rig.opentodo.clone();
     be::sure!(crate::test_rig::until(|| !agent_calls(&opentodo).is_empty()).await, "nobody was asked")?;
     stop.send_replace(true);
@@ -79,5 +79,21 @@ async fn the_start_up_task_ends_early_on_a_stop() -> erris::Result<()> {
     be::eq!(agent_calls(&rig.opentodo), vec![("GET".to_owned(), "Bearer ot-secret-O1".to_owned())])?;
     let set = rig.store.active_connections().await?.iter().any(|connection| connection.agent_changes_set);
     be::sure!(!set, "a stopped request was stored")?;
+    Ok(())
+}
+
+/// In a dry run the task asks nobody, marks nobody and ends on its own. Mutation: the dry run not passed on or not
+/// read, so every unset person's switch is turned on.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn the_start_up_task_asks_nobody_in_a_dry_run() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    let (_stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(catch_up(rig.store.clone(), rig.opentodo_base.clone(), true, stopped));
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    be::empty!(agent_calls(&rig.opentodo))?;
+    let set = rig.store.active_connections().await?.iter().any(|connection| connection.agent_changes_set);
+    be::sure!(!set, "a dry run marked a connection")?;
     Ok(())
 }
