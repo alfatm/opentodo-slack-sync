@@ -708,6 +708,56 @@ async fn a_failed_lookup_leaves_the_task_to_a_later_reimport_pass() -> erris::Re
     Ok(())
 }
 
+/// A person whose token lacks `users:read` (Slack answers every `users.info` with `missing_scope`) still gets their
+/// re-import: its tasks are rewritten without the author, it is over in one pass, and no message says it was given
+/// up. A `users.info` that answers HTTP 500 instead still leaves the task as it was, put off to a later pass.
+/// Mutations: every error of a lookup taken as failed (nothing rewritten, the re-import given up after three
+/// passes), a refusal taken as a rate limit, a server error taken as Slack's refusal (the task rewritten without its
+/// author for good).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_refusal_to_name_the_author_does_not_hold_the_reimport() -> erris::Result<()> {
+    let authored_by_a_user = |rig: &Rig, count: usize, refusal: (axum::http::StatusCode, &'static str)| {
+        old_message_tasks(rig, count);
+        let mut world = rig.world();
+        for n in 1..=count {
+            world.authors.insert(stamp(n), json!({ "user": "UA" }));
+        }
+        world.users_refusal = Some(refusal);
+    };
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    authored_by_a_user(&rig, 2, (axum::http::StatusCode::OK, "missing_scope"));
+    rig.ask_reimport("U1").await;
+    let without_author = |ts: &str| {
+        let header = "2023.11.14 · #general";
+        let link = format!("[Открыть в Slack]({})", crate::test_rig::permalink("C1", ts));
+        json!({
+            "title": format!("{header}: Call Bob"),
+            "description": format!("{link}\n\n{header}\n\nCall Bob"),
+            "project_id": null,
+            "section_id": null,
+        })
+    };
+    let want = vec![("k1".to_owned(), without_author(&stamp(1))), ("k2".to_owned(), without_author(&stamp(2)))];
+    be::eq!(rig.rewrites(), want)?;
+    be::sure!(rig.fleet.person(connection.id).await.reimport.is_none(), "the re-import outlived its one pass")?;
+    be::eq!(
+        dm_texts(&rig),
+        vec!["Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 2.".to_owned()]
+    )?;
+
+    let broken = crate::test_rig::rig(Duration::ZERO).await?;
+    let connection = broken.connect("U1", "O1").await?;
+    authored_by_a_user(&broken, 1, (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal"));
+    broken.ask_reimport("U1").await;
+    be::empty!(broken.rewrites())?;
+    be::sure!(broken.fleet.person(connection.id).await.reimport.is_some(), "a server error ended the re-import")?;
+    let summary = dm_texts(&broken).last().cloned().unwrap_or_default();
+    be::contains!(summary, "Отложено сообщений — 1")?;
+    Ok(())
+}
+
 /// A saved message of `user` in the workspace `T1`: a quiet full pass.
 fn star_added(user: &str) -> Incoming {
     Incoming::StarAdded {
@@ -778,6 +828,68 @@ async fn a_reimport_without_progress_is_given_up_after_three_passes() -> erris::
     Ok(())
 }
 
+/// Three passes that fail before the re-import step (Slack limits the listing of to-dos) give the re-import up with the
+/// message that names no number, since no pass counted what was left; so does a re-import whose first pass counted one
+/// task left and whose two following passes failed that early. Mutations: the count read as 0 when no pass counted
+/// it, an older pass's count kept by a pass that never reached the re-import.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_reimport_given_up_unread_names_no_count() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    stuck_reimport(&rig);
+    rig.world().listing_limited = true;
+    rig.ask_reimport("U1").await;
+    rig.commands.handle(sync_all("U1")).await;
+    rig.commands.handle(sync_all("U1")).await;
+    let unnumbered = "Переимпорт задач остановлен: несколько сверок подряд не смогли его продвинуть. Чтобы попробовать \
+                      снова, нажмите «Переимпортировать задачи» на вкладке Home.";
+    let stopped = |rig: &Rig| -> Vec<String> {
+        dm_texts(rig).into_iter().filter(|text| text.starts_with("Переимпорт")).collect()
+    };
+    be::eq!(stopped(&rig), vec![unnumbered.to_owned()])?;
+
+    rig.world().listing_limited = false;
+    rig.ask_reimport("U1").await;
+    be::len!(rig.rewrites(), 1)?;
+    rig.world().listing_limited = true;
+    rig.commands.handle(sync_all("U1")).await;
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(stopped(&rig), vec![unnumbered.to_owned(), unnumbered.to_owned()])?;
+    Ok(())
+}
+
+/// A re-import whose passes only wait behind new tasks (the lookup of a new message's author is limited, so the
+/// re-import gets none) keeps its mark through three of them in a row with no message, and a pass that has the lookups
+/// rewrites its task. Mutation: a pass that never gave the re-import a lookup counted as idle (the re-import of a
+/// person with many new saved messages given up).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn passes_that_wait_behind_new_tasks_are_not_idle() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    old_message_tasks(&rig, 1);
+    {
+        let mut world = rig.world();
+        let ts = stamp(100);
+        world.todos.push(todo("N1", "pending", "Call Ann", Some(("C1", &ts))));
+        world.authors.insert(ts.clone(), json!({ "username": "Jira" }));
+        world.limited.insert(ts);
+    }
+    rig.ask_reimport("U1").await;
+    rig.commands.handle(sync_all("U1")).await;
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(rig.histories(), vec![stamp(100); 3])?;
+    be::empty!(rig.rewrites())?;
+    be::sure!(rig.fleet.person(connection.id).await.reimport.is_some(), "waiting passes gave the re-import up")?;
+    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("Переимпорт")), "told it was given up")?;
+
+    rig.world().limited.clear();
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(rig.rewrites(), vec![rewrite_of("k1", &stamp(1))])?;
+    Ok(())
+}
+
 /// Sync all pressed while a re-import's next pass waits: that pass then finds the cooldown running, and waits for its
 /// end instead of ending, so the re-import still finishes by itself. Mutation: the delayed pass ending on a running
 /// cooldown, while Sync all's own pass could not schedule one because it was scheduled already.
@@ -805,5 +917,70 @@ async fn sync_all_during_the_wait_does_not_break_the_reimport() -> erris::Result
     let finished = crate::test_rig::until(|| rig.rewrites().iter().any(|(task, _)| task == "k1")).await;
     be::sure!(finished, "the re-import stopped after Sync all was pressed during its wait")?;
     be::eq!(rig.rewrites().last().cloned(), Some(rewrite_of("k1", &stamp(1))))?;
+    Ok(())
+}
+
+/// A hand-typed to-do with an old-worded task whose rewrite OpenTodo refuses: a re-import that never moves forward.
+fn stuck_reimport(rig: &Rig) {
+    let mut world = rig.world();
+    world.todos.push(todo("T1", "pending", "Call Bob", None));
+    world.tasks.push(old_task("k1", "Call Bob", "T1"));
+    world.task_refusal = Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// Whether the person of connection `id` is free now and `check` holds of them.
+fn person_is(rig: &Rig, id: i64, check: impl Fn(&crate::fleet::Person) -> bool) -> bool {
+    rig.fleet.person_now(id).is_some_and(|person| check(&person))
+}
+
+/// A re-import's delayed passes that cannot read the connection (the store fails) each count as a pass without
+/// progress and schedule the next one a continuation later, so after the pass that asked, two of them give the
+/// re-import up with the message. Mutations: returning on a failed read with the mark set and nothing scheduled (the
+/// mark left to resume days later), the failed read not counted, the next one scheduled after `Duration::ZERO`
+/// (given up at once instead of a continuation apart).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_delayed_pass_that_cannot_read_the_connection_counts_as_idle() -> erris::Result<()> {
+    let second = Duration::from_secs(1);
+    let rig = crate::test_rig::continued_rig(Duration::ZERO, second).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    stuck_reimport(&rig);
+    rig.ask_reimport("U1").await;
+    let asked = std::time::Instant::now();
+    sqlx::query("ALTER TABLE connection RENAME TO connection_away").execute(&rig.pool).await?;
+    let counted = crate::test_rig::until(|| {
+        person_is(&rig, connection.id, |person| {
+            person.delayed && person.reimport.as_ref().is_some_and(|reimport| reimport.idle == 2)
+        })
+    })
+    .await;
+    be::sure!(counted, "a delayed pass that could not read the connection was not counted or scheduled no next")?;
+    let given_up = crate::test_rig::until(|| person_is(&rig, connection.id, |person| person.reimport.is_none())).await;
+    be::sure!(given_up, "the re-import outlived three passes without progress")?;
+    be::sure!(asked.elapsed() >= Duration::from_millis(1500), "the next pass did not wait a continuation")?;
+    be::len!(rig.rewrites(), 1)?;
+    let stopped = dm_texts(&rig).into_iter().filter(|text| text.contains("Переимпорт задач остановлен")).count();
+    be::eq!(stopped, 1)?;
+    Ok(())
+}
+
+/// A re-import whose connection is replaced before its delayed pass ends there: the pass does not run and the mark of
+/// the old connection is cleared. Mutation: returning with the mark kept, to resume if that person entry ever passes.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_replaced_connection_ends_its_reimport() -> erris::Result<()> {
+    let rig = crate::test_rig::continued_rig(Duration::ZERO, Duration::from_millis(300)).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    stuck_reimport(&rig);
+    rig.ask_reimport("U1").await;
+    let replaced = rig.connect("U1", "O2").await?;
+    be::sure!(replaced.id != connection.id, "the reconnect kept the row")?;
+    let ended = crate::test_rig::until(|| {
+        person_is(&rig, connection.id, |person| !person.delayed && person.reimport.is_none())
+    })
+    .await;
+    be::sure!(ended, "the re-import of a replaced connection was kept")?;
+    be::len!(rig.rewrites(), 1)?;
+    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("Переимпорт")), "told about a reconnect")?;
     Ok(())
 }

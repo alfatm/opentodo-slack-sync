@@ -282,7 +282,8 @@ impl Fleet {
     /// the person's [`Person::last_done`]. New tasks of messages are worded by the person's template
     /// ([`crate::pass::template_of`]); a pass that cannot read it is not run. A [`Person::reimport`] is carried on by
     /// the pass and cleared once it is done; a pass that fails or is given up keeps it as far as it got, and every
-    /// pass that made no progress on it, whatever its end, counts towards giving it up ([`Reimport::stalled`]).
+    /// pass that made no progress on it, whatever its end, counts towards giving it up ([`Reimport::stalled`]), but
+    /// one in which it only waited behind new tasks ([`Reimport::waited`]).
     pub async fn full_pass(
         &self,
         store: &Store,
@@ -293,7 +294,7 @@ impl Fleet {
         person.last_pass = Some(self.clock.now());
         person.refused.clear();
         let mut reimport = person.reimport.take();
-        let handled_before = reimport.as_ref().map_or(0, |reimport| reimport.handled.len());
+        let handled_before = reimport.as_mut().map_or(0, Reimport::start_pass);
         let (verdict, end) = self.pass_one(store, connection, person, reimport.as_mut()).await;
         if let Some(reimport) = reimport.as_mut() {
             reimport.count_pass(handled_before);
