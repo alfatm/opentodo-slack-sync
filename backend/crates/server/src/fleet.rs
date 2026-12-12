@@ -293,7 +293,7 @@ impl Fleet {
         person.last_pass = Some(self.clock.now());
         person.refused.clear();
         let mut reimport = person.reimport.take();
-        let handled_before = reimport.as_ref().map_or(0, |reimport| reimport.handled.len());
+        let handled_before = reimport.as_mut().map_or(0, Reimport::start_pass);
         let (verdict, end) = self.pass_one(store, connection, person, reimport.as_mut()).await;
         if let Some(reimport) = reimport.as_mut() {
             reimport.count_pass(handled_before);

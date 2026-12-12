@@ -230,8 +230,9 @@ pub struct Reimport {
     /// Full passes in a row in which the re-import made no progress: nothing rewritten and nothing newly found right.
     /// At [`STALLED_PASSES`] the re-import is given up.
     pub idle: u32,
-    /// The tasks the last pass that reached the re-import left as they were: put off, or their rewrite failed.
-    pub left: usize,
+    /// The tasks the last pass left as they were: put off, or their rewrite failed. `None` when that pass did not reach
+    /// the re-import (it failed before): how many are left is then not known.
+    pub left: Option<usize>,
 }
 
 /// Full passes in a row without progress after which a re-import is given up, so one lookup or rewrite that keeps
@@ -239,6 +240,13 @@ pub struct Reimport {
 pub const STALLED_PASSES: u32 = 3;
 
 impl Reimport {
+    /// Readies the re-import for one more pass, forgetting what the last one counted; gives back the size of
+    /// [`Reimport::handled`] for [`Reimport::count_pass`].
+    pub fn start_pass(&mut self) -> usize {
+        self.left = None;
+        self.handled.len()
+    }
+
     /// Counts one full pass that ran with this re-import, `handled_before` being [`Reimport::handled`]'s size before
     /// it: a pass that handled anything new starts the count of idle passes over.
     pub fn count_pass(&mut self, handled_before: usize) {
@@ -326,7 +334,7 @@ impl Sides {
         let rewords = sync::rewords(&todos, &tasks, &self.context(&names, memory, &sources, now_ms, template));
         let handled_before = reimport.handled.len();
         let failed = self.rewrite(&rewords, &ready, reimport, &mut outcome).await;
-        reimport.left = candidates.len().saturating_sub(reimport.handled.len().saturating_sub(handled_before));
+        reimport.left = Some(candidates.len().saturating_sub(reimport.handled.len().saturating_sub(handled_before)));
         outcome.postponed += put_off;
         reimport.done = self.dry_run || (put_off == 0 && failed == 0);
         Ok(outcome)

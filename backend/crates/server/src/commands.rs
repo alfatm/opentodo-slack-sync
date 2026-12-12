@@ -69,6 +69,8 @@ const LOOKUP_FAILED: &str = "Не получилось. Попробуйте п�
 const TASK_UNAVAILABLE: &str = "Не получилось: задача недоступна.";
 const REMOVED: &str = "Убрано в корзину.";
 const QUEUED: &str = "Сверка в очереди: сейчас сверяется другой человек.";
+const REIMPORT_STOPPED: &str = "Переимпорт задач остановлен: несколько сверок подряд не смогли его продвинуть.";
+const REIMPORT_AGAIN: &str = "Чтобы попробовать снова, нажмите «Переимпортировать задачи» на вкладке Home.";
 const DRY_RUN_NOTE: &str = "\n_Пробный запуск: ничего не создано и не отправлено._";
 
 /// Everything a person can trigger. Cheap to clone: clones share one state.
@@ -628,7 +630,7 @@ impl Commands {
     /// than resuming on some pass days later.
     async fn unread_connection(&self, connection_id: i64, user: &str, person: &mut Person) {
         let Some(reimport) = person.reimport.as_mut() else { return };
-        let handled = reimport.handled.len();
+        let handled = reimport.start_pass();
         reimport.count_pass(handled);
         self.give_up_stalled(user, person).await;
         if person.reimport.is_some() {
@@ -645,18 +647,19 @@ impl Commands {
         }
     }
 
-    /// Tells the person their re-import was given up after passes without progress, `left` tasks left as they were.
-    async fn reimport_stopped(&self, slack_user: &str, left: usize) {
+    /// Tells the person their re-import was given up after passes without progress, with `left`, the tasks left as
+    /// they were, when the last pass counted them; when it failed before the re-import, the message names no number.
+    async fn reimport_stopped(&self, slack_user: &str, left: Option<usize>) {
         tracing::warn!(
             %slack_user,
-            left,
+            ?left,
             passes = crate::pass::STALLED_PASSES,
             "a re-import made no progress in passes in a row; given up",
         );
-        let text = format!(
-            "Переимпорт задач остановлен: несколько сверок подряд не смогли его продвинуть. Осталось как было задач — \
-             {left}. Чтобы попробовать снова, нажмите «Переимпортировать задачи» на вкладке Home."
-        );
+        let text = match left {
+            Some(left) => format!("{REIMPORT_STOPPED} Осталось как было задач — {left}. {REIMPORT_AGAIN}"),
+            None => format!("{REIMPORT_STOPPED} {REIMPORT_AGAIN}"),
+        };
         self.answer(slack_user, To::Dm, &plain(text)).await;
     }
 

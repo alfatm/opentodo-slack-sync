@@ -828,6 +828,37 @@ async fn a_reimport_without_progress_is_given_up_after_three_passes() -> erris::
     Ok(())
 }
 
+/// Three passes that fail before the re-import step (Slack limits the listing of to-dos) give the re-import up with the
+/// message that names no number, since no pass counted what was left; so does a re-import whose first pass counted one
+/// task left and whose two following passes failed that early. Mutations: the count read as 0 when no pass counted
+/// it, an older pass's count kept by a pass that never reached the re-import.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_reimport_given_up_unread_names_no_count() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    stuck_reimport(&rig);
+    rig.world().listing_limited = true;
+    rig.ask_reimport("U1").await;
+    rig.commands.handle(sync_all("U1")).await;
+    rig.commands.handle(sync_all("U1")).await;
+    let unnumbered = "Переимпорт задач остановлен: несколько сверок подряд не смогли его продвинуть. Чтобы попробовать \
+                      снова, нажмите «Переимпортировать задачи» на вкладке Home.";
+    let stopped = |rig: &Rig| -> Vec<String> {
+        dm_texts(rig).into_iter().filter(|text| text.starts_with("Переимпорт")).collect()
+    };
+    be::eq!(stopped(&rig), vec![unnumbered.to_owned()])?;
+
+    rig.world().listing_limited = false;
+    rig.ask_reimport("U1").await;
+    be::len!(rig.rewrites(), 1)?;
+    rig.world().listing_limited = true;
+    rig.commands.handle(sync_all("U1")).await;
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(stopped(&rig), vec![unnumbered.to_owned(), unnumbered.to_owned()])?;
+    Ok(())
+}
+
 /// Sync all pressed while a re-import's next pass waits: that pass then finds the cooldown running, and waits for its
 /// end instead of ending, so the re-import still finishes by itself. Mutation: the delayed pass ending on a running
 /// cooldown, while Sync all's own pass could not schedule one because it was scheduled already.
