@@ -396,6 +396,23 @@ impl Store {
         }
     }
 
+    /// The active connection `id`, tokens and secret opened, as it is now; `None` when there is no such row or it is
+    /// disabled. A row whose token or secret does not open is an error naming the row, never a credential.
+    pub async fn connection_by_id(&self, id: i64) -> erris::Result<Option<Connection>> {
+        let row: Option<ConnectionRow> = sqlx::query_as(
+            "SELECT id, slack_user_id, slack_team_id, slack_token, opentodo_user_id, opentodo_token, app_links, \
+             agent_changes_set, webhook_id, webhook_secret FROM connection WHERE id = $1 AND disabled_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .wrap_report(format_args!("reading connection {id}"))?;
+        match row {
+            Some(row) => self.open_connection(row).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// A `connection` row with both tokens and the webhook's secret opened; the error names the row and the column,
     /// never a credential. The webhook is `Some` only when both its id and its secret are set.
     fn open_connection(&self, row: ConnectionRow) -> erris::Result<Connection> {

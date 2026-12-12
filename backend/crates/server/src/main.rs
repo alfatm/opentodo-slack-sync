@@ -109,6 +109,20 @@ async fn run(env: &Env) -> erris::Result<()> {
     let last_round = Arc::new(AtomicI64::new(0));
     let metrics = Arc::new(Metrics::new());
     let health = web::Health { last_round: Arc::clone(&last_round), stale_after, metrics: Arc::clone(&metrics) };
+    let fleet = Arc::new(Fleet::new(
+        fleet::Settings {
+            slack_api_url: env.slack.api_url.clone(),
+            opentodo_url: env.opentodo.url.clone(),
+            zone,
+            dry_run: env.dry_run,
+            cooldown: Duration::from_secs(env.sync_cooldown_seconds),
+            continue_after: fleet::CONTINUE_AFTER,
+            hooks_url: hooks_url.map(str::to_owned),
+            metrics: Arc::clone(&metrics),
+        },
+        last_round,
+        Clock::default(),
+    ));
     let (connected, first_passes) = mpsc::unbounded_channel();
     let routes = web::router(
         web::Web::new(
@@ -120,7 +134,7 @@ async fn run(env: &Env) -> erris::Result<()> {
             connected,
             hooks_url.map(str::to_owned),
             env.opentodo.allow_agent_changes,
-            Arc::clone(&metrics),
+            Arc::clone(&fleet),
         ),
         health,
     );
@@ -149,20 +163,6 @@ async fn run(env: &Env) -> erris::Result<()> {
         None => None,
     };
 
-    let fleet = Arc::new(Fleet::new(
-        fleet::Settings {
-            slack_api_url: env.slack.api_url.clone(),
-            opentodo_url: env.opentodo.url.clone(),
-            zone,
-            dry_run: env.dry_run,
-            cooldown: Duration::from_secs(env.sync_cooldown_seconds),
-            continue_after: fleet::CONTINUE_AFTER,
-            hooks_url: hooks_url.map(str::to_owned),
-            metrics: Arc::clone(&metrics),
-        },
-        last_round,
-        Clock::default(),
-    ));
     let working = tokio::spawn(hooks::work(
         Arc::clone(&fleet),
         store.clone(),

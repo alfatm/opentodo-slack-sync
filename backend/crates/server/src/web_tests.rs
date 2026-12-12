@@ -1,6 +1,8 @@
 //! Tests of the HTTP side. The cookie, origin and state helpers and the static routes are pure; the flow tests need
 //! PostgreSQL (`just test-db`) and run against stand-ins for Slack and OpenTodo on loopback ports.
 
+use crate::config::Zone;
+use crate::fleet::{CONTINUE_AFTER, Clock, Fleet, Settings};
 use crate::metrics::Metrics;
 use crate::test_rig::until;
 use crate::test_support::{Log, Seen, browser, count, fresh_store, header_values, requests, serve, stand_in};
@@ -25,6 +27,7 @@ use axum::http::header::{COOKIE, ORIGIN};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use erris::be;
 use erris::prelude::*;
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -352,17 +355,21 @@ async fn rig_at(public: &str) -> erris::Result<Rig> {
     let (connected, _) = mpsc::unbounded_channel();
     let public = Public::parse(public)?;
     let metrics = Arc::new(Metrics::new());
-    let web = Web::new(
-        store.clone(),
-        Arc::new(app),
-        public,
-        opentodo_base,
-        slack_api,
-        connected,
-        None,
-        false,
-        Arc::clone(&metrics),
-    );
+    let fleet = Arc::new(Fleet::new(
+        Settings {
+            slack_api_url: slack_api.clone(),
+            opentodo_url: opentodo_base.clone(),
+            zone: Zone { tz: TimeZone::UTC, name: "UTC".to_owned(), default_time: jiff::civil::time(9, 0, 0, 0) },
+            dry_run: false,
+            cooldown: Duration::ZERO,
+            continue_after: CONTINUE_AFTER,
+            hooks_url: None,
+            metrics: Arc::clone(&metrics),
+        },
+        Arc::new(AtomicI64::new(0)),
+        Clock::default(),
+    ));
+    let web = Web::new(store.clone(), Arc::new(app), public, opentodo_base, slack_api, connected, None, false, fleet);
     let health = Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240, metrics };
     let base = serve(router(web, health)).await?;
     Ok(Rig { base, store, pool, slack, opentodo, client: browser()? })
@@ -764,7 +771,7 @@ async fn finish_with(
         connected,
         hooks_url.map(str::to_owned),
         agent_changes,
-        Arc::clone(&rig.metrics),
+        Arc::clone(&rig.fleet),
     );
     let health =
         Health { last_round: Arc::new(AtomicI64::new(0)), stale_after: 240, metrics: Arc::clone(&rig.metrics) };

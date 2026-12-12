@@ -380,6 +380,10 @@ async fn work_one(fleet: &Fleet, store: &Store, person: &mut Person, work: Work)
 ///
 /// A webhook made but not stored is deleted again, so it does not deliver under an id nobody owns. What was done, or
 /// a failure, is counted in `metrics`.
+///
+/// `connection` may be a snapshot older than the webhook: its row is read again first, and a connection no longer
+/// active is left alone. The caller holds the person ([`crate::fleet::Fleet::person`]), so the connect step and the
+/// watch never both make one for the same connection.
 pub async fn ensure(
     store: &Store,
     opentodo: &opentodo::Client,
@@ -387,7 +391,16 @@ pub async fn ensure(
     hooks_url: Option<&str>,
     metrics: &Metrics,
 ) -> erris::Result<()> {
-    let kept = keep(store, opentodo, connection, hooks_url).await;
+    let read = store.connection_by_id(connection.id).await;
+    let current = match read {
+        Ok(Some(current)) => current,
+        Ok(None) => return Ok(()),
+        Err(report) => {
+            metrics.webhook_repaired(Repair::Failed);
+            return Err(report);
+        }
+    };
+    let kept = keep(store, opentodo, &current, hooks_url).await;
     let (repair, kept) = match kept {
         Ok(repair) => (repair, Ok(())),
         Err(report) => (Some(Repair::Failed), Err(report)),

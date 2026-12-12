@@ -33,6 +33,7 @@
 //! | `GET {BASE}/slack/callback` | keeps the Slack half, then a redirect back to the page |
 //! | `POST {BASE}/finish` | `{"token": …}`: joins the OpenTodo token to the Slack half into a connection |
 
+use crate::fleet::Fleet;
 use crate::metrics::{Metrics, Repair};
 use aws_lc_rs::{constant_time, digest, rand};
 use axum::body::Bytes;
@@ -168,14 +169,14 @@ struct Inner {
     hooks_url: Option<String>,
     /// `OPENTODO_ALLOW_AGENT_CHANGES`: a finished connection lets AI assistants change the person's tasks.
     allow_agent_changes: bool,
-    /// Counts what keeping the webhook of a finished connection did.
-    metrics: Arc<Metrics>,
+    /// Holds the person while their webhook is kept, as the watch does, and counts what that did.
+    fleet: Arc<Fleet>,
 }
 
 impl Web {
     /// `connected` hears the Slack user id of every connection finished, for its first full pass; with `hooks_url`
-    /// a finished connection gets its OpenTodo webhook, counted in `metrics`; with `allow_agent_changes` it turns on
-    /// the person's switch that lets AI assistants change their tasks.
+    /// a finished connection gets its OpenTodo webhook, holding the person in `fleet` meanwhile and counted in its
+    /// metrics; with `allow_agent_changes` it turns on the person's switch that lets AI assistants change their tasks.
     #[expect(clippy::too_many_arguments, reason = "each is one setting of the connect flow, read once at start")]
     pub fn new(
         store: Store,
@@ -186,19 +187,10 @@ impl Web {
         connected: mpsc::UnboundedSender<String>,
         hooks_url: Option<String>,
         allow_agent_changes: bool,
-        metrics: Arc<Metrics>,
+        fleet: Arc<Fleet>,
     ) -> Self {
-        let inner = Inner {
-            store,
-            app,
-            public,
-            opentodo_url,
-            slack_api_url,
-            connected,
-            hooks_url,
-            allow_agent_changes,
-            metrics,
-        };
+        let inner =
+            Inner { store, app, public, opentodo_url, slack_api_url, connected, hooks_url, allow_agent_changes, fleet };
         Self { inner: Arc::new(inner) }
     }
 
@@ -467,8 +459,7 @@ async fn finish(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Resp
             );
             allow_app_links(&web.inner.store, &opentodo, &connection).await;
             let hooks_url = web.inner.hooks_url.as_deref();
-            keep_hook(&web.inner.store, &opentodo, &connection, &replaced_webhooks, hooks_url, &web.inner.metrics)
-                .await;
+            keep_hook(&web.inner.store, &opentodo, &connection, &replaced_webhooks, hooks_url, &web.inner.fleet).await;
             let asked = web.inner.connected.send(connection.slack_user_id.clone());
             if asked.is_err() {
                 tracing::warn!(slack_user = %connection.slack_user_id, "no first pass: the passes are not listening");
@@ -526,17 +517,21 @@ async fn allow_app_links(store: &Store, opentodo: &opentodo::Client, connection:
 }
 
 /// Deletes the webhooks of the connections this one replaced (`replaced`), with the new token, and gives the new one
-/// its webhook as `hooks_url` asks, counting both in `metrics`. A webhook OpenTodo no longer has counts as deleted.
-/// Nothing here fails the connection: an old webhook that stays only answers 401 until OpenTodo switches it off, and
-/// the watch carries the changes while the new one is missing, its next round trying again.
+/// its webhook as `hooks_url` asks, counting both in the metrics of `fleet`. A webhook OpenTodo no longer has counts as
+/// deleted. Nothing here fails the connection: an old webhook that stays only answers 401 until OpenTodo switches it
+/// off, and the watch carries the changes while the new one is missing, its next round trying again.
+///
+/// The person is held only while the new webhook is kept, so a watch round cannot make a second one meanwhile; the
+/// connection was just made, so no pass of it holds them for long.
 async fn keep_hook(
     store: &Store,
     opentodo: &opentodo::Client,
     connection: &Connection,
     replaced: &[String],
     hooks_url: Option<&str>,
-    metrics: &Metrics,
+    fleet: &Fleet,
 ) {
+    let metrics = fleet.metrics();
     let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
     for old in replaced {
         let deleted = opentodo.delete_webhook(old).await;
@@ -548,7 +543,9 @@ async fn keep_hook(
             }
         }
     }
+    let person = fleet.person(connection.id).await;
     let kept = crate::hooks::ensure(store, opentodo, connection, hooks_url, metrics).await;
+    drop(person);
     if let Err(report) = kept {
         tracing::warn!(%slack_user, %opentodo_user, hooks_url, error = ?report, "the webhook could not be made");
     }

@@ -483,6 +483,24 @@ async fn ensure_keeps_the_webhook_as_hooks_url_asks() -> erris::Result<()> {
     Ok(())
 }
 
+/// `ensure` called twice for a new connection, the second time with the snapshot taken before the first made the
+/// webhook (as the watch round holds one while the connect step makes it), leaves one webhook in OpenTodo and that
+/// one stored. Mutation: the snapshot trusted, so the second call makes another webhook and overwrites the first.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn ensure_with_a_stale_snapshot_makes_no_second_webhook() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let stale = rig.connect("U1", "O1").await?;
+    let client = opentodo::Client::new(&rig.opentodo_base, "ot-secret-O1")?;
+    ensure(&rig.store, &client, &stale, Some(HOOKS_URL), &rig.metrics).await?;
+    ensure(&rig.store, &client, &stale, Some(HOOKS_URL), &rig.metrics).await?;
+    let made: Vec<String> = rig.world().webhooks.keys().cloned().collect();
+    be::len!(made, 1)?;
+    let stored = be::some!(current(&rig).await?.webhook)?;
+    be::eq!(made, vec![stored.id])?;
+    Ok(())
+}
+
 /// With `HOOKS_URL` the watch round still sends a change no delivery announced, and keeps the person's webhook: it
 /// makes one, and switches it on again once OpenTodo switched it off. OpenTodo refusing the address as private does
 /// not stop the round. Mutations: the watch skipped when webhooks are on, the webhook not kept by the round, a
