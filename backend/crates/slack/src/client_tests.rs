@@ -1,7 +1,7 @@
 //! Tests of [`crate::Client`] against a loopback stand-in for Slack's Web API that records each request and answers
 //! as the test scripts it.
 
-use crate::Client;
+use crate::{Author, Channel, Client, Lookup};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -511,5 +511,197 @@ async fn a_permalink_is_looked_up_as_the_person() -> erris::Result<()> {
         be::eq!(request.path(), "/api/chat.getPermalink")?;
         be::eq!(request.authorization.clone(), Some(format!("Bearer {TOKEN}")))?;
     }
+    Ok(())
+}
+
+/// The value of the query parameter `name` as the stand-in saw it, still percent-encoded.
+fn param<'a>(seen: &'a Seen, name: &str) -> Option<&'a str> {
+    let (_, query) = seen.uri.split_once('?')?;
+    query.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+const TS: &str = "1700000000.000100";
+
+/// The author of a channel message is its `user`, read with one GET of `conversations.history` as the person, with
+/// the window of exactly that message; the thread is not asked. Mutations: a POST, a parameter missing, renamed or
+/// valued otherwise (`inclusive` left out, a wider `limit`, the window around another stamp), `username` preferred
+/// over `user`, `conversations.replies` asked although the history had the message, the token missing.
+#[tokio::test]
+async fn a_message_author_is_read_from_the_channel_history() -> erris::Result<()> {
+    let (base, log) = stand_in(|seen| {
+        match seen.path() {
+            "/api/conversations.history" => {
+                ok(json!({ "ok": true, "messages": [{ "ts": TS, "user": "U1", "username": "ann", "text": "hi" }] }))
+            }
+            _ => ok(json!({ "ok": false, "error": "invalid_auth" })),
+        }
+    })
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    be::eq!(client.message_author("C1", TS).await?, Lookup::Found(Author::User("U1".to_owned())))?;
+    let seen = requests(&log);
+    be::len!(seen, 1)?;
+    for request in &seen {
+        be::eq!(request.method.clone(), Method::GET)?;
+        be::eq!(
+            request.uri.as_str(),
+            "/api/conversations.history?channel=C1&latest=1700000000.000100&oldest=1700000000.000100\
+             &inclusive=true&limit=1"
+        )?;
+        be::eq!(request.authorization.clone(), Some(format!("Bearer {TOKEN}")))?;
+    }
+    Ok(())
+}
+
+/// A thread reply, which a channel's history does not hold, is read from `conversations.replies` with the window of
+/// exactly that message; only the message with the very stamp counts, in either answer, and when neither holds it
+/// the author is `Unknown`. Mutations: the thread not asked, its query wrong (`ts` left out), the first message of
+/// an answer taken whatever its stamp (the thread's parent, a neighbour), a message missing from both read as an
+/// error.
+#[tokio::test]
+async fn a_thread_reply_is_read_from_its_thread() -> erris::Result<()> {
+    let (base, log) = stand_in(|seen| {
+        let channel = param(seen, "channel").unwrap_or_default();
+        match (seen.path(), channel) {
+            ("/api/conversations.history", "C1") => ok(json!({ "ok": true, "messages": [] })),
+            ("/api/conversations.history", _) => {
+                ok(json!({ "ok": true, "messages": [{ "ts": "1700000000.000099", "user": "U8" }] }))
+            }
+            ("/api/conversations.replies", "C1") => {
+                ok(json!({
+                    "ok": true,
+                    "messages": [{ "ts": "1699999999.000001", "user": "U7" }, { "ts": TS, "user": "U2" }]
+                }))
+            }
+            _ => ok(json!({ "ok": true, "messages": [{ "ts": "1699999999.000001", "user": "U7" }] })),
+        }
+    })
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    be::eq!(client.message_author("C1", TS).await?, Lookup::Found(Author::User("U2".to_owned())))?;
+    be::eq!(client.message_author("C2", TS).await?, Lookup::Unknown)?;
+    let uris: Vec<String> = requests(&log).into_iter().map(|seen| seen.uri).collect();
+    let want = vec![
+        "/api/conversations.history?channel=C1&latest=1700000000.000100\
+         &oldest=1700000000.000100&inclusive=true&limit=1",
+        "/api/conversations.replies?channel=C1&ts=1700000000.000100&latest=1700000000.000100\
+         &oldest=1700000000.000100&inclusive=true&limit=1",
+        "/api/conversations.history?channel=C2&latest=1700000000.000100\
+         &oldest=1700000000.000100&inclusive=true&limit=1",
+        "/api/conversations.replies?channel=C2&ts=1700000000.000100&latest=1700000000.000100\
+         &oldest=1700000000.000100&inclusive=true&limit=1",
+    ];
+    be::eq!(uris, want)?;
+    Ok(())
+}
+
+/// A message without a user is named by its `username`, else by its bot's `bot_profile.name`; empty values do not
+/// count, and a message naming no author is `Unknown` without asking the thread. Mutations: an empty `user` or
+/// `username` taken, `bot_profile.name` preferred over `username`, either name left unread, an authorless message
+/// sent on to `conversations.replies`.
+#[tokio::test]
+async fn a_bot_message_is_named_by_the_name_it_posted_under() -> erris::Result<()> {
+    let (base, log) = stand_in(|seen| {
+        let message = match param(seen, "channel") {
+            Some("C1") => {
+                json!({ "ts": TS, "user": "", "username": "deploy-bot", "bot_profile": { "name": "Deploy" } })
+            }
+            Some("C2") => json!({ "ts": TS, "username": "", "bot_id": "B1", "bot_profile": { "name": "Jira" } }),
+            _ => json!({ "ts": TS, "user": "", "username": "", "bot_id": "B2", "bot_profile": { "name": "" } }),
+        };
+        ok(json!({ "ok": true, "messages": [message] }))
+    })
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    be::eq!(client.message_author("C1", TS).await?, Lookup::Found(Author::Named("deploy-bot".to_owned())))?;
+    be::eq!(client.message_author("C2", TS).await?, Lookup::Found(Author::Named("Jira".to_owned())))?;
+    be::eq!(client.message_author("C3", TS).await?, Lookup::Unknown)?;
+    let seen = requests(&log);
+    be::len!(seen, 3)?;
+    be::sure!(seen.iter().all(|request| request.path() == "/api/conversations.history"), "the thread was asked")?;
+    Ok(())
+}
+
+/// A conversation is called by its name, a direct one by the other person's user id, and one Slack names neither way
+/// is `Unknown`; it is read with a GET of `conversations.info` as the person. Mutations: `is_im` not read (a channel
+/// with a `user` called by it), the name taken for a direct conversation, an empty name taken, the channel under
+/// another parameter, a POST.
+#[tokio::test]
+async fn a_channel_is_called_by_its_name_or_the_other_person() -> erris::Result<()> {
+    let (base, log) = stand_in(|seen| {
+        let channel = match param(seen, "channel") {
+            Some("C1") => json!({ "id": "C1", "name": "general", "is_im": false, "user": "U3" }),
+            Some("D1") => json!({ "id": "D1", "is_im": true, "user": "U9", "name": "U9-im" }),
+            _ => json!({ "id": "G1", "is_im": false, "name": "" }),
+        };
+        ok(json!({ "ok": true, "channel": channel }))
+    })
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    be::eq!(client.channel("C1").await?, Lookup::Found(Channel::Named("general".to_owned())))?;
+    be::eq!(client.channel("D1").await?, Lookup::Found(Channel::Direct("U9".to_owned())))?;
+    be::eq!(client.channel("G1").await?, Lookup::Unknown)?;
+    let seen = requests(&log);
+    be::len!(seen, 3)?;
+    let uris: Vec<&str> = seen.iter().map(|request| request.uri.as_str()).collect();
+    be::eq!(
+        uris,
+        vec![
+            "/api/conversations.info?channel=C1",
+            "/api/conversations.info?channel=D1",
+            "/api/conversations.info?channel=G1"
+        ]
+    )?;
+    for request in &seen {
+        be::eq!(request.method.clone(), Method::GET)?;
+        be::eq!(request.authorization.clone(), Some(format!("Bearer {TOKEN}")))?;
+    }
+    Ok(())
+}
+
+/// A lookup Slack will not answer (`channel_not_found`, `not_in_channel`, `message_not_found`, `thread_not_found`,
+/// `missing_scope`) is `Unknown`, and a refused history does not send the lookup on to the thread; a rate limit (HTTP
+/// 429 or `ratelimited`, from the history, the thread or the conversation) is `Limited`; any other refusal is an error
+/// naming the method and the code, which [`crate::dead_token`] reads. Mutations: a listed code made an error or a
+/// `Limited`, a 429 or `ratelimited` made an error or `Unknown`, the thread's 429 dropped, `invalid_auth` read as
+/// `Unknown`, a refused history sent on to the thread, the method left out of the error.
+#[tokio::test]
+async fn a_lookup_slack_refuses_is_unknown_limited_or_an_error() -> erris::Result<()> {
+    let (base, log) = stand_in(|seen| {
+        let channel = param(seen, "channel").unwrap_or_default();
+        match (seen.path(), channel) {
+            (_, "http429") => {
+                Answer { status: StatusCode::TOO_MANY_REQUESTS, retry_after: Some("30"), body: json!({}) }
+            }
+            ("/api/conversations.history", "thread429" | "threadauth") => ok(json!({ "ok": true, "messages": [] })),
+            ("/api/conversations.replies", "thread429") => {
+                Answer { status: StatusCode::TOO_MANY_REQUESTS, retry_after: None, body: json!({}) }
+            }
+            ("/api/conversations.replies", "threadauth") => ok(json!({ "ok": false, "error": "invalid_auth" })),
+            (_, code) => ok(json!({ "ok": false, "error": code })),
+        }
+    })
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    for code in ["channel_not_found", "not_in_channel", "message_not_found", "thread_not_found", "missing_scope"] {
+        be::eq!(client.message_author(code, TS).await?, Lookup::Unknown, "{code}")?;
+        be::eq!(client.channel(code).await?, Lookup::Unknown, "{code}")?;
+    }
+    for code in ["http429", "ratelimited"] {
+        be::eq!(client.message_author(code, TS).await?, Lookup::Limited, "{code}")?;
+        be::eq!(client.channel(code).await?, Lookup::Limited, "{code}")?;
+    }
+    be::eq!(client.message_author("thread429", TS).await?, Lookup::Limited)?;
+
+    let history = be::err!(client.message_author("invalid_auth", TS).await)?;
+    be::contains!(history.to_string(), "conversations.history answered invalid_auth")?;
+    be::sure!(crate::dead_token(&history), "{history:?} not read as a dead token")?;
+    let thread = be::err!(client.message_author("threadauth", TS).await)?;
+    be::contains!(thread.to_string(), "conversations.replies answered invalid_auth")?;
+    let info = be::err!(client.channel("invalid_auth").await)?;
+    be::contains!(info.to_string(), "conversations.info answered invalid_auth")?;
+
+    let threads = requests(&log).into_iter().filter(|seen| seen.path() == "/api/conversations.replies").count();
+    be::eq!(threads, 2, "a refused history was sent on to the thread")?;
     Ok(())
 }

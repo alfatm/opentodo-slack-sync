@@ -8,9 +8,10 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use serde::Deserialize;
 use std::result::Result as StdResult;
 
-/// The user scopes the app asks a person for: their to-dos, names of the people a to-do mentions, and the messages
-/// they save.
-const USER_SCOPES: &str = "todos:read,todos:write,users:read,stars:read";
+/// The user scopes the app asks a person for: their to-dos, names of the people a to-do mentions, the messages they
+/// save, and who wrote a message and what its conversation is called, in every kind of conversation.
+const USER_SCOPES: &str = "todos:read,todos:write,users:read,stars:read,channels:history,groups:history,im:history,\
+    mpim:history,channels:read,groups:read,im:read,mpim:read";
 /// The body type of the methods that take no JSON.
 pub(crate) const FORM: &str = "application/x-www-form-urlencoded";
 /// The one host a `response_url` from Slack lives on.

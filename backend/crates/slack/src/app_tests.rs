@@ -159,6 +159,8 @@ async fn the_authorize_url_encodes_every_value() -> erris::Result<()> {
     let url = app.authorize_url(REDIRECT, "é ü&/ z");
     let want = "https://slack.example/oauth/v2/authorize?client_id=123.456\
         &user_scope=todos%3Aread%2Ctodos%3Awrite%2Cusers%3Aread%2Cstars%3Aread\
+        %2Cchannels%3Ahistory%2Cgroups%3Ahistory%2Cim%3Ahistory%2Cmpim%3Ahistory\
+        %2Cchannels%3Aread%2Cgroups%3Aread%2Cim%3Aread%2Cmpim%3Aread\
         &redirect_uri=https%3A%2F%2Fsync.example%2Fslack%2Fcallback%3Ffrom%3Da%20b%26x%3D%2Fy\
         &state=%C3%A9%20%C3%BC%26%2F%20z";
     be::eq!(url.as_str(), want)?;

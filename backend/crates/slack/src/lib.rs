@@ -30,6 +30,6 @@ mod socket;
 mod socket_tests;
 
 pub use app::{App, OAuthGrant, refused};
-pub use client::{Client, dead_token};
+pub use client::{Author, Channel, Client, Lookup, dead_token};
 pub use reply::{Reply, ReplyButton};
 pub use socket::{Incoming, Socket};

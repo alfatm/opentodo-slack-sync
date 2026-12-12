@@ -32,6 +32,39 @@ pub struct Client {
     max_pages: usize,
 }
 
+/// The answer of a lookup that may be refused or put off without being a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup<T> {
+    Found(T),
+    /// Slack will not say: the message or channel is gone or hidden from the person, or the token lacks the scope.
+    Unknown,
+    /// Slack rate-limited the call (HTTP 429, or `ok:false` with `ratelimited`); asking again later can work.
+    Limited,
+}
+
+/// Who wrote a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Author {
+    /// A Slack user id.
+    User(String),
+    /// A bot or integration, by the name it posted under.
+    Named(String),
+}
+
+/// What a conversation is called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Channel {
+    /// A channel or group conversation, by its name without `#`.
+    Named(String),
+    /// A direct conversation, by the other person's user id.
+    Direct(String),
+}
+
+/// Slack's codes for a lookup it will not answer: the message, thread or channel is gone or hidden from the person,
+/// or the token lacks the scope.
+const UNKNOWN_CODES: [&str; 5] =
+    ["channel_not_found", "not_in_channel", "message_not_found", "thread_not_found", "missing_scope"];
+
 /// Names the base only: the token stays out of every log line and error that prints the client.
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -153,6 +186,112 @@ impl Client {
         Ok(Some(permalink))
     }
 
+    /// Who wrote the message `message_ts` of `channel_id`, a thread reply included: a user id, else the name a bot or
+    /// integration posted under. `Unknown` when Slack does not hand the message over (deleted, hidden from the
+    /// person, a scope missing) or names no author. Takes the `*:history` user scope of the conversation's kind.
+    pub async fn message_author(&self, channel_id: &str, message_ts: &str) -> erris::Result<Lookup<Author>> {
+        let history = [
+            ("channel", channel_id),
+            ("latest", message_ts),
+            ("oldest", message_ts),
+            ("inclusive", "true"),
+            ("limit", "1"),
+        ];
+        let found = self.message_in("conversations.history", &history, message_ts).await?;
+        // A thread reply is not in its channel's history; the thread hands it over.
+        let found = match found {
+            Lookup::Found(None) => {
+                let thread = [
+                    ("channel", channel_id),
+                    ("ts", message_ts),
+                    ("latest", message_ts),
+                    ("oldest", message_ts),
+                    ("inclusive", "true"),
+                    ("limit", "1"),
+                ];
+                self.message_in("conversations.replies", &thread, message_ts).await?
+            }
+            other => other,
+        };
+        let author = match found {
+            Lookup::Found(Some(message)) => message.author(),
+            Lookup::Found(None) | Lookup::Unknown => None,
+            Lookup::Limited => return Ok(Lookup::Limited),
+        };
+        Ok(author.map_or(Lookup::Unknown, Lookup::Found))
+    }
+
+    /// What the conversation `channel_id` is called: its name, or for a direct conversation the other person's user
+    /// id. `Unknown` when Slack does not hand the conversation over (gone, hidden from the person, a scope missing)
+    /// or names it neither way. Takes the `*:read` user scope of the conversation's kind.
+    pub async fn channel(&self, channel_id: &str) -> erris::Result<Lookup<Channel>> {
+        let answer: Lookup<ChannelAnswer> = self.look_up("conversations.info", &[("channel", channel_id)]).await?;
+        let channel = match answer {
+            Lookup::Found(answer) => answer.channel,
+            Lookup::Unknown => return Ok(Lookup::Unknown),
+            Lookup::Limited => return Ok(Lookup::Limited),
+        };
+        let ChannelWire { is_im, user, name } = channel;
+        let direct = user.filter(|user| is_im && !user.is_empty());
+        let named = name.filter(|name| !name.is_empty());
+        let called = match (direct, named) {
+            (Some(user), _) => Lookup::Found(Channel::Direct(user)),
+            (None, Some(name)) => Lookup::Found(Channel::Named(name)),
+            (None, None) => Lookup::Unknown,
+        };
+        Ok(called)
+    }
+
+    /// The message stamped `message_ts` in the answer of `method` (one of the `conversations.*` readers of messages),
+    /// `Found(None)` when Slack answered without it.
+    async fn message_in(
+        &self,
+        method: &'static str,
+        query: &[(&str, &str)],
+        message_ts: &str,
+    ) -> erris::Result<Lookup<Option<MessageWire>>> {
+        let answer: Lookup<MessagesAnswer> = self.look_up(method, query).await?;
+        let found = match answer {
+            Lookup::Found(answer) => {
+                Lookup::Found(answer.messages.into_iter().find(|message| message.ts.as_deref() == Some(message_ts)))
+            }
+            Lookup::Unknown => Lookup::Unknown,
+            Lookup::Limited => Lookup::Limited,
+        };
+        Ok(found)
+    }
+
+    /// GETs `method` with `query` as the person and reads Slack's answer as `T`. A refusal of [`UNKNOWN_CODES`] is
+    /// `Unknown`, a rate limit (HTTP 429 or `ratelimited`) is `Limited`; any other refusal is an error naming the
+    /// method and the code.
+    async fn look_up<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        query: &[(&str, &str)],
+    ) -> erris::Result<Lookup<T>> {
+        let url = format!("{}/{method}?{}", self.base, encode_pairs(query));
+        let request = self.http.get(url).header(AUTHORIZATION, self.authorization.clone());
+        let sent = send_once(method, request).await?;
+        let body = match sent {
+            Answer::Read(body) => body,
+            Answer::Limited(_) => return Ok(Lookup::Limited),
+        };
+        let verdict: Verdict =
+            serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {method} answer"))?;
+        if !verdict.ok {
+            let code = verdict.error.as_deref().unwrap_or_default();
+            if code == "ratelimited" {
+                return Ok(Lookup::Limited);
+            }
+            if UNKNOWN_CODES.contains(&code) {
+                return Ok(Lookup::Unknown);
+            }
+            return Err(answered(method, verdict.error));
+        }
+        let read: T = serde_json::from_slice(&body).wrap_report(format_args!("reading Slack's {method} answer"))?;
+        Ok(Lookup::Found(read))
+    }
+
     /// A new manual to-do titled `title` (Slack takes 1 to 500 characters), due at `date_due` (unix seconds) or
     /// without a due date; the to-do as Slack stored it.
     pub async fn create(&self, title: &str, date_due: Option<i64>) -> erris::Result<SlackTodo> {
@@ -223,33 +362,42 @@ impl Client {
     ) -> erris::Result<Answer<T>> {
         let body = serde_json::to_vec(args).wrap_report(format_args!("writing the arguments of {method}"))?;
         let url = format!("{}/{method}", self.base);
-        let sent = self
+        let request = self
             .http
             .post(&url)
             .header(AUTHORIZATION, self.authorization.clone())
             .header(CONTENT_TYPE, JSON_UTF8)
-            .body(body)
-            .send()
-            .await;
-        let response = sent.wrap_report(format_args!("calling Slack's {method}"))?;
-        let status = response.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let retry_after =
-                response.headers().get(RETRY_AFTER).map(|value| value.to_str().unwrap_or("unreadable").to_owned());
-            return Ok(Answer::Limited(RateLimited { retry_after }));
+            .body(body);
+        let sent = send_once(method, request).await?;
+        match sent {
+            Answer::Read(body) => Ok(Answer::Read(read_answer(method, &body)?)),
+            Answer::Limited(limited) => Ok(Answer::Limited(limited)),
         }
-        if !status.is_success() {
-            return Err(erris::report!("Slack answered {method} with HTTP {status}"));
-        }
-        let body = response.bytes().await.wrap_report(format_args!("reading Slack's {method} answer"))?;
-        let read = read_answer(method, &body)?;
-        Ok(Answer::Read(read))
     }
 }
 
 enum Answer<T> {
     Read(T),
     Limited(RateLimited),
+}
+
+/// [`send`], but an HTTP 429 is an answer, not an error: the body of a 2xx answer, or the rate limit. Any other
+/// status is an error naming itself; nothing is retried. An error may name the request's address, so only ids go in
+/// it.
+async fn send_once(method: &str, request: reqwest::RequestBuilder) -> erris::Result<Answer<Vec<u8>>> {
+    let sent = request.send().await;
+    let response = sent.wrap_report(format_args!("calling Slack's {method}"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after =
+            response.headers().get(RETRY_AFTER).map(|value| value.to_str().unwrap_or("unreadable").to_owned());
+        return Ok(Answer::Limited(RateLimited { retry_after }));
+    }
+    if !status.is_success() {
+        return Err(erris::report!("Slack answered {method} with HTTP {status}"));
+    }
+    let body = response.bytes().await.wrap_report(format_args!("reading Slack's {method} answer"))?;
+    Ok(Answer::Read(body.to_vec()))
 }
 
 /// Slack's HTTP 429 and what its `Retry-After` header said.
@@ -360,6 +508,64 @@ struct PermalinkAnswer {
     error: Option<String>,
     #[serde(default)]
     permalink: Option<String>,
+}
+
+/// The messages of `conversations.history` and `conversations.replies`. `messages` is required: an answer without it
+/// is no empty window.
+#[derive(Deserialize)]
+struct MessagesAnswer {
+    messages: Vec<MessageWire>,
+}
+
+/// A message as Slack sends it, by the fields that name its author.
+#[derive(Deserialize)]
+struct MessageWire {
+    #[serde(default)]
+    ts: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    bot_profile: Option<BotProfileWire>,
+}
+
+#[derive(Deserialize)]
+struct BotProfileWire {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+impl MessageWire {
+    /// The user who wrote it, else the name a bot or integration posted under.
+    fn author(self) -> Option<Author> {
+        let MessageWire { ts: _, user, username, bot_profile } = self;
+        let user = user.filter(|user| !user.is_empty()).map(Author::User);
+        let named = || {
+            [username, bot_profile.and_then(|profile| profile.name)]
+                .into_iter()
+                .flatten()
+                .find(|name| !name.is_empty())
+                .map(Author::Named)
+        };
+        user.or_else(named)
+    }
+}
+
+/// The answer of `conversations.info`.
+#[derive(Deserialize)]
+struct ChannelAnswer {
+    channel: ChannelWire,
+}
+
+#[derive(Deserialize)]
+struct ChannelWire {
+    #[serde(default)]
+    is_im: bool,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 /// The fields every answer carries: whether it is a success, and Slack's code when it is not.
