@@ -19,6 +19,7 @@ jiff = { workspace = true }
 model = { workspace = true }
 opentodo = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 slack = { workspace = true }
 store = { workspace = true }
 sync = { workspace = true }
@@ -28,7 +29,6 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 reqwest = { workspace = true }
-serde_json = { workspace = true }
 sqlx = { workspace = true }
 
 [lints]

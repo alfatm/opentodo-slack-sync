@@ -8,6 +8,11 @@
 //! | a saved message (`star_added`) | a full pass, silently: its to-do carries the text the event does not |
 //! | button `task_done` / `task_remove` | the task is completed / moved to the Trash; the reply is replaced |
 //! | a connection just made on the connect page | a full pass, silently, so the person sees their to-dos at once |
+//! | the Home tab opened (`app_home_opened`) | the tab is published ([`crate::home`]) |
+//! | Home button `home_sync_all` | what `sync_all` does, then the tab is published again |
+//! | Home button `task_done` | the task is completed and the tab is published again; no reply |
+//! | Home button `task_template` | the template window opens, filled with the person's texts or the standard ones |
+//! | window `task_template` submitted | checked at once; stored, or removed when cleared or standard; tab published |
 //!
 //! - Slack's to-do list is read only by a full pass, which the cooldown and the one-at-a-time rule of
 //!   [`crate::fleet`] bound. A pass refused by the cooldown is answered with the wait; a saved message refused by it
@@ -23,30 +28,34 @@
 //! - The buttons never touch Slack: the OpenTodo watch carries the change over.
 //! - On stop nothing new starts, a delayed pass not yet begun is dropped, and the work in flight gets a deadline to
 //!   finish and answer.
-//! - The log names the Slack and OpenTodo user ids, never a token, a reply address, a message's text or a task's
-//!   title.
+//! - The log names the Slack and OpenTodo user ids, never a token, a reply address, a message's text, a task's
+//!   title or a template's text.
+//! - A Home tab that cannot be published is one warning; a submitted template window is answered within Slack's
+//!   three seconds by a check that does no I/O ([`Commands::view_errors`]), and stored afterwards.
 
 use crate::fleet::{Fleet, PassEnd, Person};
-use crate::pass::{Outcome, TEMPLATE};
+use crate::home;
+use crate::pass::{Outcome, template_of, worded_by};
 use crate::web::BASE;
 use erris::prelude::*;
 use model::{Task, TaskPatch};
 use slack::{Incoming, Reply, ReplyButton};
+use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use store::{Connection, Store};
-use sync::{SavedMessage, Source, Wording};
+use sync::{SavedMessage, Source, Template, Wording};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 
 const ADD_TASK: &str = "add_task";
 const SYNC_MESSAGE: &str = "sync_message";
 const SYNC_ALL: &str = "sync_all";
-const TASK_DONE: &str = "task_done";
+pub(crate) const TASK_DONE: &str = "task_done";
 const TASK_REMOVE: &str = "task_remove";
 /// The action ids of the link buttons: Slack reports their clicks too, and they ask for nothing.
-const OPEN_TASK: &str = "open_task";
-const CONNECT: &str = "connect";
+pub(crate) const OPEN_TASK: &str = "open_task";
+pub(crate) const CONNECT: &str = "connect";
 
 const NOT_CONNECTED: &str = "Сначала подключите OpenTodo к Slack.";
 const RECONNECT: &str = "Подключение перестало работать. Подключите заново.";
@@ -201,24 +210,183 @@ impl Commands {
                     other => tracing::debug!(callback_id = other, slack_user = %user_id, "an unknown global shortcut"),
                 }
             }
-            Incoming::Button { action_id, value, user_id, team_id, response_url, trigger_id: _, on_home: _ } => {
+            Incoming::Button { action_id, value, user_id, team_id, response_url, trigger_id, on_home } => {
+                let asker = Who { user: &user_id, team: &team_id };
                 match action_id.as_str() {
+                    TASK_DONE if on_home => self.home_done(asker, &value).await,
                     TASK_DONE | TASK_REMOVE => {
-                        let asker = Who { user: &user_id, team: &team_id };
                         self.button(asker, action_id == TASK_DONE, &value, response_url.as_deref()).await;
                     }
-                    OPEN_TASK | CONNECT => {}
+                    home::SYNC_ALL => {
+                        self.sync_all(asker).await;
+                        self.publish_home(asker).await;
+                    }
+                    home::TASK_TEMPLATE => self.open_template(asker, trigger_id.as_deref()).await,
+                    OPEN_TASK | CONNECT | home::OPEN_OPENTODO => {}
                     other => tracing::debug!(action_id = other, slack_user = %user_id, "an unknown button"),
                 }
             }
             Incoming::StarAdded { user_id, team_id, channel_id: _, message_ts: _ } => {
                 self.star_added(Who { user: &user_id, team: &team_id }).await;
             }
+            Incoming::HomeOpened { user_id, team_id } => {
+                self.publish_home(Who { user: &user_id, team: &team_id }).await
+            }
+            Incoming::ViewSubmitted { callback_id, user_id, team_id, private_metadata: _, values, envelope_id: _ } => {
+                match callback_id.as_str() {
+                    home::TASK_TEMPLATE => self.save_template(Who { user: &user_id, team: &team_id }, &values).await,
+                    other => tracing::debug!(callback_id = other, slack_user = %user_id, "an unknown window"),
+                }
+            }
             Incoming::Other { kind } => tracing::debug!(%kind, "passed by"),
-            unread @ (Incoming::HomeOpened { .. } | Incoming::ViewSubmitted { .. }) => {
-                tracing::debug!(incoming = ?unread, "passed by");
+        }
+    }
+
+    /// The errors to answer a submitted window with, by input `block_id`; none closes it. Pure and fast: Slack waits
+    /// three seconds for the answer, so this does no I/O, and the storing comes after ([`Commands::start`]). A window
+    /// this build does not know is answered with none.
+    pub fn view_errors(
+        callback_id: &str,
+        values: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> BTreeMap<String, String> {
+        match callback_id {
+            home::TASK_TEMPLATE => home::read_template(values).err().unwrap_or_default(),
+            _ => BTreeMap::new(),
+        }
+    }
+
+    /// Publishes the Home tab of the person `asker`: the connected page, or the button to connect. A failure is one
+    /// warning; when the store cannot tell who they are, nothing is published.
+    async fn publish_home(&self, asker: Who<'_>) {
+        let asked = self.asker(asker.user, Some(asker.team)).await;
+        let view = match asked {
+            Asker::Connected(connection) => self.home_view(&connection).await,
+            Asker::Stranger => home::stranger(&self.inner.origin),
+            Asker::Unknown => return,
+        };
+        let published = self.inner.app.publish_home(asker.user, &view).await;
+        if let Err(report) = published {
+            tracing::warn!(slack_user = %asker.user, error = ?report, "the Home tab could not be published");
+        }
+    }
+
+    /// The Home tab of a connected person. Tasks that cannot be listed are one line of it; a dead token is the
+    /// "connect again" tab instead.
+    async fn home_view(&self, connection: &Connection) -> serde_json::Value {
+        let read = self.inner.store.template(&connection.slack_team_id, &connection.slack_user_id).await;
+        let stored = match read {
+            Ok(stored) => Some(stored),
+            Err(report) => {
+                warn_failed(connection, &report, "the task template could not be read for the Home tab");
+                None
+            }
+        };
+        let own = stored.as_ref().and_then(Option::as_ref);
+        let template = worded_by(own, &connection.slack_team_id, &connection.slack_user_id);
+        let shown = match &stored {
+            Some(Some(own)) => home::Shown::Own(own),
+            Some(None) => home::Shown::Standard,
+            None => home::Shown::Unreadable,
+        };
+        let fleet = &self.inner.fleet;
+        let mut person = fleet.person(connection.id).await;
+        let last_done = person.last_done;
+        let built = fleet.sides(&mut person, connection);
+        let sides = match built {
+            Ok(sides) => sides,
+            Err(report) => {
+                warn_failed(connection, &report, "the clients could not start");
+                return home::not_connected(LOOKUP_FAILED, &self.inner.origin);
+            }
+        };
+        let listed = sides.opentodo.list_tasks().await;
+        let tasks = match listed {
+            Ok(tasks) => Some(tasks),
+            Err(report) => {
+                warn_failed(connection, &report, "the tasks could not be listed for the Home tab");
+                if opentodo::dead_token(&report) {
+                    return home::not_connected(RECONNECT, &self.inner.origin);
+                }
+                None
+            }
+        };
+        let tz = sides.zone.tz.clone();
+        drop(person);
+        let summary = last_done.map(|done| self.summary(done.outcome));
+        let page = home::Page {
+            origin: &self.inner.origin,
+            tz: &tz,
+            last_pass: last_done.zip(summary.as_deref()).map(|(done, summary)| (done.at, summary)),
+            tasks: tasks.as_deref().map_or(home::Listed::Failed, home::Listed::Tasks),
+            template: shown,
+            example: &home::example(&template, &tz),
+        };
+        home::connected(&page)
+    }
+
+    /// `task_done` on the Home tab: the task is completed with the person's own token and the tab is published again;
+    /// nothing is replied. A failure is a warning and the tab shows the task still open.
+    async fn home_done(&self, asker: Who<'_>, task_id: &str) {
+        let asked = self.asker(asker.user, Some(asker.team)).await;
+        if let Asker::Connected(connection) = asked {
+            let fleet = &self.inner.fleet;
+            let mut person = fleet.person(connection.id).await;
+            if task_id.is_empty() {
+                tracing::warn!(slack_user = %asker.user, "a Home button named no task; nothing was done");
+            } else if fleet.dry_run() {
+                let slack_user = &connection.slack_user_id;
+                tracing::info!(%slack_user, task = %task_id, "dry run: would complete a task");
+            } else {
+                // The reply is for a message; on the Home tab the published tab is the answer.
+                let _reply = self.change_task(&connection, &mut person, true, task_id).await;
             }
         }
+        self.publish_home(asker).await;
+    }
+
+    /// Opens the template window with the click's `trigger_id`, filled with the person's texts, or the standard ones
+    /// when they have none. Without a trigger, or when the store cannot be read, nothing opens and a warning says why.
+    async fn open_template(&self, asker: Who<'_>, trigger_id: Option<&str>) {
+        let Some(trigger_id) = trigger_id else {
+            tracing::warn!(slack_user = %asker.user, "the template button came without a trigger; no window opens");
+            return;
+        };
+        let read = self.inner.store.template(asker.team, asker.user).await;
+        let (title, description) = match read {
+            Ok(Some(own)) => (own.title, own.description),
+            Ok(None) => (Template::STANDARD_TITLE.to_owned(), Template::STANDARD_DESCRIPTION.to_owned()),
+            Err(report) => {
+                tracing::warn!(slack_user = %asker.user, error = ?report, "the task template could not be read");
+                return;
+            }
+        };
+        let view = home::template_window(&title, &description);
+        let opened = self.inner.app.open_modal(trigger_id, &view).await;
+        if let Err(report) = opened {
+            tracing::warn!(slack_user = %asker.user, error = ?report, "the template window could not be opened");
+        }
+    }
+
+    /// Stores what a submitted template window asks for, already answered by [`Commands::view_errors`], and publishes
+    /// the Home tab again. A window with errors stores nothing. A failure to store is a warning.
+    async fn save_template(&self, asker: Who<'_>, values: &BTreeMap<String, BTreeMap<String, String>>) {
+        let read = home::read_template(values);
+        let stored = match read {
+            core::result::Result::Ok(home::Submitted::Standard) => {
+                self.inner.store.set_template(asker.team, asker.user, None).await
+            }
+            core::result::Result::Ok(home::Submitted::Own(template)) => {
+                self.inner.store.set_template(asker.team, asker.user, Some(&template)).await
+            }
+            core::result::Result::Err(_) => return,
+        };
+        match stored {
+            Ok(()) => tracing::info!(slack_user = %asker.user, "the task template was saved"),
+            Err(report) => {
+                tracing::warn!(slack_user = %asker.user, error = ?report, "the task template could not be saved");
+            }
+        }
+        self.publish_home(asker).await;
     }
 
     async fn add_task(&self, asker: Who<'_>, message: &Message, response_url: &str) {
@@ -473,9 +641,10 @@ impl Commands {
         }
     }
 
-    /// The task that stands for `message`, made when there is none, and the message's web address. Slack's to-do
-    /// list is not read. Only a task about to be made asks Slack who wrote the message and where; when Slack limits
-    /// that, the task is made without them.
+    /// The task that stands for `message`, made when there is none and worded by the person's template, and the
+    /// message's web address. Slack's to-do list is not read. Only a task about to be made asks Slack who wrote the
+    /// message and where; when Slack limits that, the task is made without them. A template that cannot be read
+    /// makes no task.
     async fn ensure_task(
         &self,
         connection: &Connection,
@@ -519,12 +688,13 @@ impl Commands {
             permalink: permalink.clone(),
             source,
         };
+        let template = template_of(&self.inner.store, &connection.slack_team_id, slack_user).await?;
         let wording = Wording {
             team_id: &connection.slack_team_id,
             names: &names,
             tz: &sides.zone.tz,
             app_links: sides.app_links,
-            template: &TEMPLATE,
+            template: &template,
         };
         let new = sync::task_for_message(&saved, &wording);
         if fleet.dry_run() {
@@ -642,22 +812,20 @@ impl Commands {
     }
 
     fn open_button(&self, task_id: &str) -> ReplyButton {
-        let url = format!("{}/?task={}", self.inner.origin, query_value(task_id));
         ReplyButton {
             text: "Открыть".to_owned(),
             action_id: OPEN_TASK.to_owned(),
             value: String::new(),
-            url: Some(url),
+            url: Some(task_url(&self.inner.origin, task_id)),
         }
     }
 
     fn connect_reply(&self, text: &str) -> Reply {
-        let url = format!("{}{BASE}/connect", self.inner.origin);
         let button = ReplyButton {
             text: CONNECT_BUTTON.to_owned(),
             action_id: CONNECT.to_owned(),
             value: String::new(),
-            url: Some(url),
+            url: Some(connect_url(&self.inner.origin)),
         };
         Reply { text: text.to_owned(), buttons: vec![button], replace_original: false }
     }
@@ -702,8 +870,18 @@ fn warn_failed(connection: &Connection, report: &erris::Report, what: &str) {
     tracing::warn!(%slack_user, %opentodo_user, error = ?report, "{what}");
 }
 
+/// The link that opens the task `task_id` in OpenTodo at `origin`.
+pub(crate) fn task_url(origin: &str, task_id: &str) -> String {
+    format!("{origin}/?task={}", query_value(task_id))
+}
+
+/// The connect page under `origin`.
+pub(crate) fn connect_url(origin: &str) -> String {
+    format!("{origin}{BASE}/connect")
+}
+
 /// `text` safe inside Slack's `mrkdwn`: its three control characters escaped as Slack asks.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 

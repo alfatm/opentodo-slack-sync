@@ -20,7 +20,7 @@
 //!   included, so a long round does not read as a stalled loop.
 
 use crate::config::Zone;
-use crate::pass::{Labels, Names, Outcome, Remembered, Sides, TEMPLATE};
+use crate::pass::{Labels, Names, Outcome, Remembered, Sides, TEMPLATE, template_of};
 use erris::prelude::*;
 use jiff::Timestamp;
 use model::TodoUpdate;
@@ -88,6 +88,15 @@ pub struct Person {
     /// The watch's updates Slack refused for good since the last full pass, by to-do id: not sent again while the
     /// task asks for the same.
     refused: BTreeMap<String, TodoUpdate>,
+    /// The last full pass that ran to the end in this process, for the Home tab; a restart forgets it.
+    pub last_done: Option<LastPass>,
+}
+
+/// A full pass that ran to the end: when it ended and what it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastPass {
+    pub at: Timestamp,
+    pub outcome: Outcome,
 }
 
 /// A connection's clients and the tokens they were built with. No `Debug`: it holds both tokens.
@@ -227,7 +236,9 @@ impl Fleet {
     /// One full pass for the person, who must be held by the caller, as must the service's pass slot
     /// ([`Fleet::pass_slot_now`], [`Fleet::pass_slot`]): lists both sides, reconciles, stores what it remembered and
     /// counts a dead token. The cooldown runs from the moment it starts, and the watch may again send every update
-    /// Slack refused before. The caller checks [`Fleet::cooldown_left`] before.
+    /// Slack refused before. The caller checks [`Fleet::cooldown_left`] before. A pass that runs to the end becomes
+    /// the person's [`Person::last_done`]. New tasks of messages are worded by the person's template
+    /// ([`crate::pass::template_of`]); a pass that cannot read it is not run.
     pub async fn full_pass(
         &self,
         store: &Store,
@@ -239,6 +250,9 @@ impl Fleet {
         person.refused.clear();
         let (verdict, end) = self.pass_one(store, connection, person).await;
         self.settle(store, connection, person, verdict).await;
+        if let PassEnd::Done(outcome) = end {
+            person.last_done = Some(LastPass { at: Timestamp::now(), outcome });
+        }
         end
     }
 
@@ -264,8 +278,16 @@ impl Fleet {
                 return (Verdict::Other, PassEnd::Failed);
             }
         };
+        let read = template_of(store, &connection.slack_team_id, slack_user).await;
+        let template = match read {
+            Ok(template) => template,
+            Err(report) => {
+                tracing::warn!(%slack_user, %opentodo_user, error = ?report, "the template could not be read; no pass");
+                return (Verdict::Other, PassEnd::Failed);
+            }
+        };
         let mut remembered: Vec<Remembered> = Vec::new();
-        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass(&memory, &mut remembered)).await;
+        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass(&memory, &template, &mut remembered)).await;
         // Stored whatever became of the pass, a timeout included: each entry is a send that was made. One that
         // cannot be stored is learnt again on the next pass, where the sides already agree.
         for Remembered { todo_id, task_id, memory } in remembered {
