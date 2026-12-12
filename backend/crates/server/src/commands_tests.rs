@@ -69,8 +69,8 @@ fn star(user: &str, team: &str) -> Incoming {
     }
 }
 
-const QUEUED: &str = "Сверка в очереди: сейчас сверяется другой человек.";
-const NOTHING_DONE: &str = "Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0.";
+const QUEUED: &str = "Your sync is queued: someone else's is running.";
+const NOTHING_DONE: &str = "Synced. New tasks: 0, sent to Slack: 0, updated in OpenTodo: 0.";
 
 fn last(seen: &[Seen]) -> erris::Result<&Seen> {
     be::some!(seen.last()).track()
@@ -79,14 +79,14 @@ fn last(seen: &[Seen]) -> erris::Result<&Seen> {
 /// The buttons of a reply naming the open task `id`.
 fn task_buttons(id: &str) -> Vec<(String, String, String)> {
     vec![
-        button("Открыть", "open_task", &format!("{ORIGIN}/?task={id}")),
-        button("Выполнено", "task_done", id),
-        button("Убрать", "task_remove", id),
+        button("Open", "open_task", &format!("{ORIGIN}/?task={id}")),
+        button("Done", "task_done", id),
+        button("Remove", "task_remove", id),
     ]
 }
 
 fn connect_button() -> Vec<(String, String, String)> {
-    vec![button("Подключить", "connect", &format!("{ORIGIN}/api/slack-sync/connect"))]
+    vec![button("Connect", "connect", &format!("{ORIGIN}/api/slack-sync/connect"))]
 }
 
 fn origin_field(seen: &Seen, name: &str) -> String {
@@ -94,7 +94,7 @@ fn origin_field(seen: &Seen, name: &str) -> String {
 }
 
 /// `add_task` makes one task in the Inbox under the message's key, with the message's web address as its origin
-/// address, and answers privately with the title and the buttons Открыть / Выполнено / Убрать naming the new task;
+/// address, and answers privately with the title and the buttons Open / Done / Remove naming the new task;
 /// asked again for the same message it makes nothing and says the task exists. Slack's to-do list is never read.
 /// Mutations: the origin keyed by anything but the message, the permalink dropped, the existing task not looked for
 /// (a second POST), a button missing or naming another task, a listing of Slack.
@@ -113,7 +113,7 @@ async fn add_task_makes_one_task_per_message_and_answers_with_its_buttons() -> e
     be::eq!(created.body.get("title"), Some(&json!("2023.11.14: Call Bob")))?;
     let replies = rig.replies();
     let reply = last(&replies)?;
-    be::eq!(text(reply), "Добавлено в OpenTodo: 2023.11.14: Call Bob")?;
+    be::eq!(text(reply), "Added to OpenTodo: 2023.11.14: Call Bob")?;
     be::eq!(buttons(reply), task_buttons("k1"))?;
     be::eq!(reply.body.get("replace_original"), Some(&json!(false)))?;
 
@@ -122,7 +122,7 @@ async fn add_task_makes_one_task_per_message_and_answers_with_its_buttons() -> e
     let replies = rig.replies();
     be::len!(replies, 2)?;
     let reply = last(&replies)?;
-    be::eq!(text(reply), "Эта задача уже есть в OpenTodo: 2023.11.14: Call Bob")?;
+    be::eq!(text(reply), "This task is already in OpenTodo: 2023.11.14: Call Bob")?;
     be::eq!(buttons(reply), task_buttons("k1"))?;
     be::eq!(rig.listings(), 0)?;
     Ok(())
@@ -145,14 +145,14 @@ async fn add_task_says_who_wrote_the_message_and_where() -> erris::Result<()> {
         world.limited.insert("1700000060.000200".to_owned());
     }
     rig.commands.handle(rig.message_shortcut("add_task", "U1", "1700000000.000100", "Call Bob")).await;
-    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 2023.11.14 · #general · Ann: Call Bob")?;
+    be::eq!(text(last(&rig.replies())?), "Added to OpenTodo: 2023.11.14 · #general · Ann: Call Bob")?;
     rig.commands.handle(rig.message_shortcut("add_task", "U1", "1700000000.000100", "Call Bob")).await;
-    be::eq!(text(last(&rig.replies())?), "Эта задача уже есть в OpenTodo: 2023.11.14 · #general · Ann: Call Bob")?;
+    be::eq!(text(last(&rig.replies())?), "This task is already in OpenTodo: 2023.11.14 · #general · Ann: Call Bob")?;
     be::eq!(rig.histories(), vec!["1700000000.000100".to_owned()])?;
     be::len!(rig.slack_calls("conversations.info"), 1)?;
 
     rig.commands.handle(rig.message_shortcut("add_task", "U1", "1700000060.000200", "Call Ann")).await;
-    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 2023.11.14: Call Ann")?;
+    be::eq!(text(last(&rig.replies())?), "Added to OpenTodo: 2023.11.14: Call Ann")?;
     be::eq!(rig.titles(), vec!["2023.11.14 · #general · Ann: Call Bob", "2023.11.14: Call Ann"])?;
     Ok(())
 }
@@ -172,7 +172,7 @@ async fn someone_not_connected_is_told_to_connect_and_nothing_else_happens() -> 
         rig.commands.handle(rig.message_shortcut("add_task", user, "1.1", "Call Bob")).await;
         let replies = rig.replies();
         let reply = last(&replies)?;
-        be::eq!(text(reply), "Сначала подключите OpenTodo к Slack.")?;
+        be::eq!(text(reply), "Connect OpenTodo to Slack first.")?;
         be::eq!(buttons(reply), connect_button())?;
     }
     rig.sync_all("U9").await;
@@ -181,7 +181,7 @@ async fn someone_not_connected_is_told_to_connect_and_nothing_else_happens() -> 
     be::len!(dms, 1)?;
     let dm = last(&dms)?;
     be::eq!(dm.body.get("channel"), Some(&json!("U9")))?;
-    be::eq!(text(dm), "Сначала подключите OpenTodo к Slack.")?;
+    be::eq!(text(dm), "Connect OpenTodo to Slack first.")?;
     be::eq!(buttons(dm), connect_button())?;
     be::empty!(requests(&rig.opentodo))?;
     let other_calls = requests(&rig.slack)
@@ -206,17 +206,17 @@ async fn sync_all_passes_and_answers_and_waits_out_the_cooldown() -> erris::Resu
     rig.sync_all("U1").await;
     be::eq!(rig.listings(), 1)?;
     let dms = rig.dms();
-    be::eq!(text(last(&dms)?), "Сверено: новых задач — 1, отправлено в Slack — 0, обновлено в OpenTodo — 0.")?;
+    be::eq!(text(last(&dms)?), "Synced. New tasks: 1, sent to Slack: 0, updated in OpenTodo: 0.")?;
     be::eq!(last(&dms)?.body.get("channel"), Some(&json!("U1")))?;
 
     rig.sync_all("U1").await;
     be::eq!(rig.listings(), 1)?;
-    be::eq!(text(last(&rig.dms())?), "Сверка была только что. Повторите через 30 с.")?;
+    be::eq!(text(last(&rig.dms())?), "A sync just ran. Try again in 30 s.")?;
 
     rig.clock.advance(Duration::from_secs(30));
     rig.sync_all("U1").await;
     be::eq!(rig.listings(), 2)?;
-    be::eq!(text(last(&rig.dms())?), "Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0.")?;
+    be::eq!(text(last(&rig.dms())?), "Synced. New tasks: 0, sent to Slack: 0, updated in OpenTodo: 0.")?;
     be::len!(rig.creations(), 1)?;
     Ok(())
 }
@@ -237,7 +237,7 @@ async fn sync_message_ensures_the_task_then_passes() -> erris::Result<()> {
     be::eq!(rig.listings(), 1)?;
     let replies = rig.replies();
     let reply = last(&replies)?;
-    be::eq!(text(reply), "Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0.")?;
+    be::eq!(text(reply), "Synced. New tasks: 0, sent to Slack: 0, updated in OpenTodo: 0.")?;
     be::eq!(buttons(reply), task_buttons("k1"))?;
 
     rig.commands.handle(rig.message_shortcut("sync_message", "U1", "2.2", "Call Ann")).await;
@@ -245,7 +245,7 @@ async fn sync_message_ensures_the_task_then_passes() -> erris::Result<()> {
     be::len!(creations, 2)?;
     be::eq!(origin_field(last(&creations)?, "id"), "message:C1:2.2")?;
     be::eq!(rig.listings(), 1)?;
-    be::eq!(text(last(&rig.replies())?), "Сверка была только что. Повторите через 3600 с.")?;
+    be::eq!(text(last(&rig.replies())?), "A sync just ran. Try again in 3600 s.")?;
     Ok(())
 }
 
@@ -275,9 +275,9 @@ async fn saved_messages_inside_the_cooldown_give_one_delayed_pass() -> erris::Re
     Ok(())
 }
 
-/// `task_done` completes the task with the person's token and replaces the reply with «Выполнено» and the one button
-/// Открыть; `task_remove` moves the task to the Trash and replaces the reply with no button; a task OpenTodo refuses
-/// (403) is answered «недоступна». Slack's to-dos are not touched. Mutations: no `completed_at` sent, the wrong
+/// `task_done` completes the task with the person's token and replaces the reply with "Done" and the one button
+/// Open; `task_remove` moves the task to the Trash and replaces the reply with no button; a task OpenTodo refuses
+/// (403) is answered "unavailable". Slack's to-dos are not touched. Mutations: no `completed_at` sent, the wrong
 /// task, the reply added instead of replacing, a refusal read as success, Slack updated by a button.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
@@ -294,8 +294,8 @@ async fn the_buttons_complete_or_remove_the_task_and_replace_the_reply() -> erri
     be::eq!(patch.authorization.as_deref(), Some("Bearer ot-secret-O1"))?;
     let replies = rig.replies();
     let reply = last(&replies)?;
-    be::eq!(text(reply), "Выполнено: Call Bob")?;
-    be::eq!(buttons(reply), vec![button("Открыть", "open_task", &format!("{ORIGIN}/?task=k1"))])?;
+    be::eq!(text(reply), "Done: Call Bob")?;
+    be::eq!(buttons(reply), vec![button("Open", "open_task", &format!("{ORIGIN}/?task=k1"))])?;
     be::eq!(reply.body.get("replace_original"), Some(&json!(true)))?;
 
     rig.commands.handle(rig.button("task_remove", "U1", "k2")).await;
@@ -307,20 +307,20 @@ async fn the_buttons_complete_or_remove_the_task_and_replace_the_reply() -> erri
     be::eq!(deletes, vec!["/api/v1/tasks/k2".to_owned()])?;
     let replies = rig.replies();
     let reply = last(&replies)?;
-    be::eq!(text(reply), "Убрано в корзину.")?;
+    be::eq!(text(reply), "Moved to Trash.")?;
     be::empty!(buttons(reply))?;
     be::eq!(reply.body.get("replace_original"), Some(&json!(true)))?;
 
     rig.world().task_refusal = Some(StatusCode::FORBIDDEN);
     rig.commands.handle(rig.button("task_done", "U1", "k1")).await;
-    be::eq!(text(last(&rig.replies())?), "Не получилось: задача недоступна.")?;
+    be::eq!(text(last(&rig.replies())?), "That did not work: the task is unavailable.")?;
     let slack_calls = requests(&rig.slack).into_iter().filter(|seen| !seen.path.starts_with("/hooks/")).count();
     be::eq!(slack_calls, 0)?;
     Ok(())
 }
 
-/// A full pass Slack rate-limits is answered «Slack просит подождать»; one whose token Slack refuses as revoked is
-/// answered «Подключение перестало работать» with the connect button, and three such passes in a row disable the
+/// A full pass Slack rate-limits is answered "Slack asks to wait"; one whose token Slack refuses as revoked is
+/// answered "The connection stopped working" with the connect button, and three such passes in a row disable the
 /// connection, while a pass that works between them starts the count over. Mutations: the rate limit or the dead
 /// token answered as a plain failure, the connect button missing, the count kept across a working pass, a single
 /// dead pass disabling.
@@ -331,7 +331,7 @@ async fn a_failed_full_pass_says_why_and_dead_passes_disable_the_connection() ->
     let connection = rig.connect("U1", "O1").await?;
     rig.world().listing_limited = true;
     rig.sync_all("U1").await;
-    be::eq!(text(last(&rig.dms())?), "Slack просит подождать. Попробуйте через минуту.")?;
+    be::eq!(text(last(&rig.dms())?), "Slack asks to wait. Try again in a minute.")?;
     rig.world().listing_limited = false;
 
     for dead in [true, true, false, true, true] {
@@ -341,7 +341,7 @@ async fn a_failed_full_pass_says_why_and_dead_passes_disable_the_connection() ->
     be::eq!(rig.active().await?, vec![connection.id])?;
     let dms = rig.dms();
     let dm = last(&dms)?;
-    be::eq!(text(dm), "Подключение перестало работать. Подключите заново.")?;
+    be::eq!(text(dm), "The connection stopped working. Connect again.")?;
     be::eq!(buttons(dm), connect_button())?;
     rig.sync_all("U1").await;
     be::empty!(rig.active().await?)?;
@@ -366,8 +366,8 @@ async fn two_requests_of_one_person_do_not_overlap() -> erris::Result<()> {
     be::eq!(
         said,
         vec![
-            "Добавлено в OpenTodo: 1970.01.01: Call Bob".to_owned(),
-            "Эта задача уже есть в OpenTodo: 1970.01.01: Call Bob".to_owned(),
+            "Added to OpenTodo: 1970.01.01: Call Bob".to_owned(),
+            "This task is already in OpenTodo: 1970.01.01: Call Bob".to_owned(),
         ]
     )?;
     Ok(())
@@ -447,10 +447,10 @@ async fn an_item_from_another_workspace_is_not_connected() -> erris::Result<()> 
     let replies = rig.replies();
     be::len!(replies, 2)?;
     for reply in &replies {
-        be::eq!(text(reply), "Сначала подключите OpenTodo к Slack.")?;
+        be::eq!(text(reply), "Connect OpenTodo to Slack first.")?;
         be::eq!(buttons(reply), connect_button())?;
     }
-    be::eq!(rig.dms_to("U1"), vec!["Сначала подключите OpenTodo к Slack.".to_owned()])?;
+    be::eq!(rig.dms_to("U1"), vec!["Connect OpenTodo to Slack first.".to_owned()])?;
     be::empty!(requests(&rig.opentodo))?;
     be::eq!(rig.listings(), 0)?;
     Ok(())
@@ -501,7 +501,7 @@ async fn a_stop_lets_the_work_in_flight_finish() -> erris::Result<()> {
     let drained = tokio::time::timeout(Duration::from_secs(10), rig.commands.drain(Duration::from_secs(25))).await;
     be::sure!(drained.is_ok(), "the stop waited for a delayed pass")?;
     be::len!(rig.creations(), 1)?;
-    be::eq!(text(last(&rig.replies())?), "Добавлено в OpenTodo: 1970.01.01: Call Bob")?;
+    be::eq!(text(last(&rig.replies())?), "Added to OpenTodo: 1970.01.01: Call Bob")?;
 
     rig.commands.start(rig.message_shortcut("add_task", "U1", "2.2", "Call Ann"));
     tokio::time::sleep(Duration::from_millis(800)).await;

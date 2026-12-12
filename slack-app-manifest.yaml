@@ -19,18 +19,18 @@ features:
     home_tab_enabled: true
   # The callback ids are what the service answers to.
   shortcuts:
-    - name: Добавить в OpenTodo
+    - name: Add to OpenTodo
       type: message
       callback_id: add_task
-      description: Сделать из сообщения задачу в OpenTodo
-    - name: Sync с OpenTodo
+      description: Make an OpenTodo task from this message
+    - name: Sync with OpenTodo
       type: message
       callback_id: sync_message
-      description: Сверить задачу этого сообщения и мои To-dos
-    - name: Sync all с OpenTodo
+      description: Sync this message's task and my To-dos
+    - name: Sync all with OpenTodo
       type: global
       callback_id: sync_all
-      description: Сверить все мои To-dos и задачи OpenTodo
+      description: Sync all my To-dos with OpenTodo tasks
 oauth_config:
   redirect_urls:
     - https://todo.example.com/api/slack-sync/slack/callback

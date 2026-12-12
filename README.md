@@ -7,17 +7,17 @@ Turns Slack messages into [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) ta
 
 | In Slack | What happens |
 |---|---|
-| **Добавить в OpenTodo** in a message's menu | a task for the message in their Inbox; a private reply with **Открыть**, **Выполнено**, **Убрать** |
+| **Add to OpenTodo** in a message's menu | a task for the message in their Inbox; a private reply with **Open**, **Done**, **Remove** |
 | saves a message (the flag "Save for later") | the same task, without a reply |
 | **Sync** in a message's menu | the message gets its task if it has none, then their to-dos and tasks are brought in step |
 | **Sync all** among the global shortcuts | their to-dos and tasks are brought in step; the bot writes a summary |
 | completes, reschedules or trashes a task in OpenTodo | its to-do in Slack follows within seconds; within a minute when `HOOKS_URL` is unset |
 | completes or reschedules a to-do in Slack | nothing until **Sync** or **Sync all** |
 | opens the app's **Home** tab | their connection, last tasks and task template, see [The Home tab](#the-home-tab) |
-| **Переимпортировать задачи** on the Home tab, and confirms | their open tasks from Slack get today's wording and move to the Inbox, see [Re-import](#re-import) |
+| **Re-import tasks** on the Home tab, and confirms | their open tasks from Slack get today's wording and move to the Inbox, see [Re-import](#re-import) |
 
 To get there, a person connects once: the bot writes to them after their first sign-in to OpenTodo, with a button
-to the connect page: **Allow** in Slack, then **Завершить подключение**. Their to-dos and tasks are brought in
+to the connect page: **Allow** in Slack, then **Finish connecting**. Their to-dos and tasks are brought in
 step once right after that. When somebody else's sync is running, a person's own waits its turn and the bot says
 so.
 
@@ -109,25 +109,25 @@ The app's **Home** tab in Slack is drawn again each time the person opens it, an
 
 | The person | The tab shows |
 |---|---|
-| not connected, or acting from another workspace | what the app does and **Подключить**, the link to the connect page |
-| whose token stopped working | that the connection stopped working, and **Подключить** |
+| not connected, or acting from another workspace | what the app does and **Connect**, the link to the connect page |
+| whose token stopped working | that the connection stopped working, and **Connect** |
 | connected | the parts below |
 
 | Part | What it holds |
 |---|---|
-| Status | **Подключено.**, and once this process has run a full pass for them, its time (`YYYY.MM.DD HH:MM` in `TIMEZONE`) and the summary **Sync all** writes. Kept in memory: after a restart the line is gone until the next pass |
-| Buttons | **Sync all**: what the shortcut does, its answers still by direct message; **Открыть OpenTodo**; **Подключить заново**, the connect page; **Шаблон задачи**, the template window; **Переимпортировать задачи**, after Slack's confirm dialog: **Sync all** that starts a [re-import](#re-import) |
-| Последние задачи | the five newest open tasks this service made (not completed, not in the Trash), each with **Открыть** and **Выполнено**; «Пока нет задач из Slack.» when there are none, one line saying so when OpenTodo cannot list them |
-| Ваш шаблон | the person's title and description texts, or «Стандартный», and the template rendered on a sample message |
-| Как пользоваться | the two message shortcuts, **Sync all** and a saved message |
+| Status | **Connected.**, and once this process has run a full pass for them, its time (`YYYY.MM.DD HH:MM` in `TIMEZONE`) and the summary **Sync all** writes. Kept in memory: after a restart the line is gone until the next pass |
+| Buttons | **Sync all**: what the shortcut does, its answers still by direct message; **Open OpenTodo**; **Connect again**, the connect page; **Task template**, the template window; **Re-import tasks**, after Slack's confirm dialog: **Sync all** that starts a [re-import](#re-import) |
+| Recent tasks | the five newest open tasks this service made (not completed, not in the Trash), each with **Open** and **Done**; "No tasks from Slack yet." when there are none, one line saying so when OpenTodo cannot list them |
+| Your template | the person's title and description texts, or "Standard", and the template rendered on a sample message |
+| How to use | the two message shortcuts, **Sync all** and a saved message |
 
 Long titles and template texts are cut for display only: Slack takes at most 3000 characters in a section and 100
 blocks in a tab.
 
 ## How a task is worded
 
-A task made from a message (**Добавить в OpenTodo**, **Sync**, a saved message, any to-do of a message) is worded by
-the person's task template: a title and a description, each a text with placeholders. **Шаблон задачи** on the Home
+A task made from a message (**Add to OpenTodo**, **Sync**, a saved message, any to-do of a message) is worded by
+the person's task template: a title and a description, each a text with placeholders. **Task template** on the Home
 tab edits it; each person has their own, and it outlives a reconnect.
 
 | Placeholder | What it holds | In the title |
@@ -137,7 +137,7 @@ tab edits it; each person has their own, and it outlives a reconnect.
 | `{author}` | the name Slack shows for the person, or the name a bot or an integration posted under | yes |
 | `{short-text}` | the message's first line, at most 200 characters, with Slack's link and mention markup read as text | yes |
 | `{text}` | the message's full text, markup read as text | no |
-| `{link}` | the link **Открыть в Slack**, see below | no |
+| `{link}` | the link **Open in Slack**, see below | no |
 
 | Template | Standard text | Limit |
 |---|---|---|
@@ -160,10 +160,10 @@ closes after the placeholder stays.
 
 | Template | Missing | Title |
 |---|---|---|
-| `{date} · {channel} · {author}: {short-text}` | `{author}` | `2026.12.12 · #general: Позвонить Бобу` |
-| `{date} · {channel} · {author}: {short-text}` | `{channel}` and `{author}` | `2026.12.12: Позвонить Бобу` |
-| `{author}: {short-text}` | `{author}` | `Позвонить Бобу` |
-| `{short-text} ({author})` | `{author}` | `Позвонить Бобу)` |
+| `{date} · {channel} · {author}: {short-text}` | `{author}` | `2026.12.12 · #general: Call Bob` |
+| `{date} · {channel} · {author}: {short-text}` | `{channel}` and `{author}` | `2026.12.12: Call Bob` |
+| `{author}: {short-text}` | `{author}` | `Call Bob` |
+| `{short-text} ({author})` | `{author}` | `Call Bob)` |
 
 When Slack gives no value:
 
@@ -173,7 +173,7 @@ When Slack gives no value:
 | `{channel}` | the conversation is hidden from the person, they lack its `*:read` scope, the other person of a direct conversation has no name, or the lookup failed |
 | both | a person connected before these scopes existed, until they connect again |
 
-The link **Открыть в Slack**:
+The link **Open in Slack**:
 
 | The person's OpenTodo | The link opens |
 |---|---|
@@ -183,6 +183,9 @@ The link **Открыть в Slack**:
 The answer is kept with the connection; the person allowing or removing `slack` by hand later is not seen until
 they connect again.
 
+Tasks made by earlier versions keep the link text of the version that made them until the person
+[re-imports](#re-import) them.
+
 **When there are many new messages.** A new task of a message asks Slack for the history of its conversation (or
 its thread, for a reply) to learn the author, and for the names of the author and of the conversation, each name
 once while the service runs. Slack allows about fifty such requests a minute, so one full pass looks up at most 40
@@ -191,12 +194,12 @@ the summary of **Sync all** says how many were put off, and the service runs the
 until none is left. A task's text is written once, so one made without its header would stay without it. A
 hand-typed to-do needs no lookup and is never put off. A group conversation is called by the handles of its people
 (`@ann, @bob, @carl`). A task asked for by
-**Добавить в OpenTodo** or **Sync** is made at once, without the parts Slack did not give.
+**Add to OpenTodo** or **Sync** is made at once, without the parts Slack did not give.
 
 ### Re-import
 
 Tasks made by an earlier version, or before the person changed their template, keep the wording they were made with,
-and those of earlier versions sit in a project. **Переимпортировать задачи** on the Home tab, once confirmed in
+and those of earlier versions sit in a project. **Re-import tasks** on the Home tab, once confirmed in
 Slack's dialog, gives the person's tasks of this service today's wording and moves them to the Inbox:
 
 | The task | What the re-import does |
@@ -222,10 +225,10 @@ Slack's dialog, gives the person's tasks of this service today's wording and mov
   next pass, counted as put off: rewritten without the part, it would read poorer for good.
 - **Given up when it cannot move.** After three passes in a row that could not move it forward (nothing rewritten,
   nothing newly found right), the re-import stops and the person gets a direct message saying so, with how many
-  tasks were left when the last pass could count them; pressing **Переимпортировать задачи** again starts it afresh.
+  tasks were left when the last pass could count them; pressing **Re-import tasks** again starts it afresh.
   A pass in which the re-import only waited behind new tasks (they spent the lookups, or Slack limited theirs) does
   not count. A reconnect ends a running re-import without a message.
-- **The summary** of the passes counts the rewritten tasks («переписано — N»); a rewrite OpenTodo refused counts as
+- **The summary** of the passes counts the rewritten tasks ("rewritten: N"); a rewrite OpenTodo refused counts as
   failed and is tried again on the next pass.
 - **A task completed meanwhile.** A task the person completes while a re-import pass is running keeps its
   completion, but may still get the new title, description and place: the pass read it open.

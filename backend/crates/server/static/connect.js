@@ -9,9 +9,9 @@
 const BASE = '/api/slack-sync';
 
 const SLACK_OUTCOMES = {
-  denied: 'Вы не разрешили доступ в Slack',
-  failed: 'Slack не ответил, попробуйте ещё раз',
-  scopes: 'Нужны оба разрешения: чтение и изменение To-dos',
+  denied: 'You did not allow access in Slack',
+  failed: 'Slack did not answer, try again',
+  scopes: 'Both permissions are needed: reading and changing To-dos',
 };
 
 function paragraph(text) {
@@ -43,7 +43,7 @@ function show(...nodes) {
 }
 
 function slackButton() {
-  return button('Подключить Slack', () => location.assign(BASE + '/slack/start'));
+  return button('Connect Slack', () => location.assign(BASE + '/slack/start'));
 }
 
 // The `error.code` of OpenTodo's refusal body, or the status when the body has none.
@@ -91,13 +91,13 @@ async function revokeToken(tokenId) {
 // navigation, and OpenTodo returns from it to its own Settings, never here, so it happens in a window of its own
 // that this page watches and closes once it is back on this origin.
 function confirmButton() {
-  return button('Подтвердить вход', () => {
+  return button('Confirm sign-in', () => {
     const popup = window.open('/api/v1/auth/oidc/start', '_blank');
     if (!popup) {
-      show(paragraph('Браузер не открыл окно подтверждения. Разрешите всплывающие окна для этого сайта.'), confirmButton());
+      show(paragraph('The browser did not open the confirmation window. Allow pop-ups for this site.'), confirmButton());
       return;
     }
-    show(paragraph('Подтвердите вход в открывшемся окне…'));
+    show(paragraph('Confirm sign-in in the window that opened…'));
     let ticks = 0;
     const timer = setInterval(() => {
       ticks += 1;
@@ -116,18 +116,18 @@ function confirmButton() {
       }
       clearInterval(timer);
       if (!returned) {
-        show(paragraph('Вход не подтверждён.'), confirmButton());
+        show(paragraph('Sign-in not confirmed.'), confirmButton());
         return;
       }
       popup.close();
       if (refused) {
         show(
-          paragraph('Этот аккаунт OpenTodo не связан со входом через провайдера. Войдите в OpenTodo заново и откройте эту страницу в течение 10 минут.'),
-          link('/', 'Открыть OpenTodo'),
+          paragraph('This OpenTodo account is not linked to sign-in through a provider. Sign in to OpenTodo again and open this page within 10 minutes.'),
+          link('/', 'Open OpenTodo'),
         );
         return;
       }
-      show(paragraph('Вход подтверждён.'), button('Завершить подключение', finishConnection));
+      show(paragraph('Sign-in confirmed.'), button('Finish connecting', finishConnection));
     }, 500);
   });
 }
@@ -135,7 +135,7 @@ function confirmButton() {
 // Step 4: mint an OpenTodo token and hand it to the service. Runs only from a click on a button: nothing calls it
 // when the page loads, so a page opened by someone else's link connects nothing.
 async function finishConnection() {
-  show(paragraph('Подключаем…'));
+  show(paragraph('Connecting…'));
   let created;
   try {
     created = await fetch('/api/v1/tokens', {
@@ -145,16 +145,16 @@ async function finishConnection() {
       body: JSON.stringify({ name: 'Slack To-dos sync' }),
     });
   } catch (_) {
-    show(paragraph('Не удалось создать токен OpenTodo: network'));
+    show(paragraph('Could not create an OpenTodo token: network'));
     return;
   }
   if (created.status !== 201) {
     const code = await openTodoCode(created);
     if (created.status === 403 && code === 'reauth_required') {
-      show(paragraph('OpenTodo просит подтвердить вход: это нужно, чтобы выдать доступ к вашим задачам.'), confirmButton());
+      show(paragraph('OpenTodo asks to confirm sign-in: this is needed to grant access to your tasks.'), confirmButton());
       return;
     }
-    show(paragraph('Не удалось создать токен OpenTodo: ' + code));
+    show(paragraph('Could not create an OpenTodo token: ' + code));
     return;
   }
   let minted;
@@ -169,7 +169,7 @@ async function finishConnection() {
     if (tokenId !== undefined) {
       await revokeToken(tokenId);
     }
-    show(paragraph('Не удалось создать токен OpenTodo: no_secret'));
+    show(paragraph('Could not create an OpenTodo token: no_secret'));
     return;
   }
   let saved;
@@ -184,11 +184,11 @@ async function finishConnection() {
     if (tokenId !== undefined) {
       await revokeToken(tokenId);
     }
-    show(paragraph('Не удалось сохранить подключение: network'));
+    show(paragraph('Could not save the connection: network'));
     return;
   }
   if (saved.ok) {
-    show(paragraph('Готово. To-dos из Slack появятся в проекте «Slack» в течение пары минут.'));
+    show(paragraph('Done. Your Slack To-dos will show up in your OpenTodo Inbox within a couple of minutes.'));
     return;
   }
   const code = await serviceCode(saved);
@@ -196,10 +196,10 @@ async function finishConnection() {
     await revokeToken(tokenId);
   }
   if (code === 'no_slack' || code === 'slack_expired') {
-    show(paragraph('Вход в Slack устарел'), slackButton());
+    show(paragraph('The Slack sign-in has expired'), slackButton());
     return;
   }
-  show(paragraph('Не удалось сохранить подключение: ' + code));
+  show(paragraph('Could not save the connection: ' + code));
 }
 
 async function main() {
@@ -207,11 +207,11 @@ async function main() {
   try {
     me = await fetch('/api/v1/me', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
   } catch (_) {
-    show(paragraph('OpenTodo недоступен, попробуйте позже'));
+    show(paragraph('OpenTodo is unavailable, try again later'));
     return;
   }
   if (me.status === 401) {
-    show(paragraph('Сначала войдите в OpenTodo'), link('/', 'Войти в OpenTodo'));
+    show(paragraph('Sign in to OpenTodo first'), link('/', 'Sign in to OpenTodo'));
     return;
   }
   let user;
@@ -221,11 +221,11 @@ async function main() {
     user = undefined;
   }
   if (!user) {
-    show(paragraph('OpenTodo недоступен, попробуйте позже'));
+    show(paragraph('OpenTodo is unavailable, try again later'));
     return;
   }
   const who = user.name || user.email || '';
-  document.getElementById('greeting').textContent = 'Здравствуйте, ' + who + '!';
+  document.getElementById('greeting').textContent = 'Hello, ' + who + '.';
 
   // `slack=ok` after Slack's redirect asks for nothing by itself: the status below decides what the page offers.
   const outcome = new URLSearchParams(location.search).get('slack');
@@ -242,7 +242,7 @@ async function main() {
     status = undefined;
   }
   if (!status) {
-    show(paragraph('Сервис синхронизации недоступен, попробуйте позже'));
+    show(paragraph('The sync service is unavailable, try again later'));
     return;
   }
   if (!status.slack) {
@@ -252,7 +252,7 @@ async function main() {
   const slackUser = typeof status.slack_user === 'string' ? status.slack_user : '';
   show(
     paragraph('Slack: ' + slackUser + ' → OpenTodo: ' + who),
-    button('Завершить подключение', finishConnection),
+    button('Finish connecting', finishConnection),
   );
 }
 

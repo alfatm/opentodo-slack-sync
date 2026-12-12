@@ -11,7 +11,7 @@ use model::{SlackTodo, TodoSource, TodoStatus};
 use std::collections::BTreeMap;
 
 const DATE: &str = "2026.12.12";
-const LINK: &str = "[Открыть в Slack](https://acme.slack.com/archives/C1/p1)";
+const LINK: &str = "[Open in Slack](https://acme.slack.com/archives/C1/p1)";
 
 /// A template the test expects to be taken.
 fn parsed(title: &str, description: &str) -> erris::Result<Template> {
@@ -43,12 +43,12 @@ fn the_standard_template_is_its_source() -> erris::Result<()> {
 #[test]
 fn a_missing_value_goes_with_one_separator() -> erris::Result<()> {
     let standard = Template::standard();
-    let (date, channel, author) = (Some(DATE), Some("#general"), Some("Анна"));
+    let (date, channel, author) = (Some(DATE), Some("#general"), Some("Ann"));
     let titles = [
-        (values(date, channel, author), "2026.12.12 · #general · Анна: Call"),
+        (values(date, channel, author), "2026.12.12 · #general · Ann: Call"),
         (values(date, channel, None), "2026.12.12 · #general: Call"),
-        (values(date, None, author), "2026.12.12 · Анна: Call"),
-        (values(None, channel, author), "#general · Анна: Call"),
+        (values(date, None, author), "2026.12.12 · Ann: Call"),
+        (values(None, channel, author), "#general · Ann: Call"),
         (values(None, channel, None), "#general: Call"),
         (values(None, None, None), "Call"),
     ];
@@ -56,7 +56,7 @@ fn a_missing_value_goes_with_one_separator() -> erris::Result<()> {
         be::eq!(standard.render(&given).0, want)?;
     }
 
-    let header = "2026.12.12 · #general · Анна";
+    let header = "2026.12.12 · #general · Ann";
     be::eq!(standard.render(&values(date, channel, author)).1, Some(format!("{LINK}\n\n{header}\n\nCall\nmore")))?;
     be::eq!(standard.render(&values(None, None, None)).1, Some(format!("{LINK}\n\nCall\nmore")))?;
     let unlinked = Values { link: None, ..values(None, None, None) };
@@ -65,7 +65,7 @@ fn a_missing_value_goes_with_one_separator() -> erris::Result<()> {
     be::eq!(standard.render(&unlinked).1, Some(format!("{header}\n\nCall\nmore")))?;
 
     let tagged = parsed("[Slack] {date} · {author}: {short-text}", "")?;
-    be::eq!(tagged.render(&values(None, None, author)).0, "[Slack] Анна: Call")?;
+    be::eq!(tagged.render(&values(None, None, author)).0, "[Slack] Ann: Call")?;
     be::eq!(tagged.render(&values(None, None, None)).0, "[Slack] Call")?;
     be::eq!(tagged.render(&values(date, None, None)).0, "[Slack] 2026.12.12: Call")?;
     be::eq!(parsed("{date}", "")?.render(&values(None, None, None)).0, "Call")?;
@@ -133,7 +133,7 @@ fn a_custom_template_words_the_task_of_a_message() -> erris::Result<()> {
     let template = parsed("{short-text} — {author}", "{text}\n\n{link}")?;
     let wording = Wording { team_id: "T0TEAM", names: &names, tz: &tz, app_links: false, template: &template };
     let permalink = "https://acme.slack.com/archives/C1/p1";
-    let anna = Source { author: Some("Анна".into()), channel: Some("#general".into()) };
+    let anna = Source { author: Some("Ann".into()), channel: Some("#general".into()) };
     let message = |source: Source, permalink: Option<&str>| {
         SavedMessage {
             channel_id: "C1".into(),
@@ -145,8 +145,8 @@ fn a_custom_template_words_the_task_of_a_message() -> erris::Result<()> {
     };
 
     let task = task_for_message(&message(anna.clone(), Some(permalink)), &wording);
-    let want = format!("Call Bob\nabout it\n\n[Открыть в Slack]({permalink})");
-    be::eq!((task.title, task.description), ("Call Bob — Анна".to_owned(), Some(want.clone())))?;
+    let want = format!("Call Bob\nabout it\n\n[Open in Slack]({permalink})");
+    be::eq!((task.title, task.description), ("Call Bob — Ann".to_owned(), Some(want.clone())))?;
     let task = task_for_message(&message(Source::default(), None), &wording);
     be::eq!((task.title, task.description), ("Call Bob".to_owned(), Some("Call Bob\nabout it".to_owned())))?;
 
@@ -176,6 +176,6 @@ fn a_custom_template_words_the_task_of_a_message() -> erris::Result<()> {
         template: &template,
     };
     let made = be::some!(plan(&[todo], &[], &ctx).create.into_iter().next())?.task;
-    be::eq!((made.title, made.description), ("Call Bob — Анна".to_owned(), Some(want)))?;
+    be::eq!((made.title, made.description), ("Call Bob — Ann".to_owned(), Some(want)))?;
     Ok(())
 }

@@ -23,9 +23,9 @@ pub const TASK_TEMPLATE: &str = "task_template";
 /// The action id of the button that starts a re-import: open tasks made from Slack get today's wording and the Inbox.
 pub const REIMPORT: &str = "reimport";
 /// What Slack's confirm dialog of the re-import says before anything is done.
-const REIMPORT_WARNING: &str = "Заголовки и описания открытых задач, сделанных из Slack, будут переписаны по текущему \
-                                шаблону, а сами задачи переедут во «Входящие». Ручные правки этих текстов пропадут. \
-                                Выполненные задачи не изменятся.";
+const REIMPORT_WARNING: &str = "The titles and descriptions of open tasks made from Slack will be rewritten by the \
+                                current template, and the tasks will move to the Inbox. Hand edits of these texts will \
+                                be lost. Completed tasks will not change.";
 /// The `block_id` and `action_id` of the window's title input.
 pub const TITLE: &str = "title";
 /// The `block_id` and `action_id` of the window's description input.
@@ -37,22 +37,23 @@ pub const RECENT_TASKS: usize = 5;
 const TITLE_LIMIT: usize = 300;
 const DESCRIPTION_LIMIT: usize = 2000;
 
-const INTRO: &str = "Это приложение делает задачи OpenTodo из сообщений Slack и сверяет ваши To-dos Slack с задачами \
-                     OpenTodo. Чтобы начать, подключите OpenTodo.";
-const HOW_TO: &str = "*Как пользоваться*\n\
-    • *Добавить в OpenTodo* в меню сообщения: задача из сообщения во «Входящих».\n\
-    • *Sync с OpenTodo* в меню сообщения: задача сообщения, если её нет, и сверка To-dos с задачами.\n\
-    • *Sync all с OpenTodo* среди ярлыков или кнопка *Sync all* выше: сверка всех To-dos с задачами.\n\
-    • Сохранённое сообщение («Save for later») тоже становится задачей.";
-const PLACEHOLDERS: &str = "Подстановки: `{date}` `{channel}` `{author}` `{short-text}` `{text}` `{link}`; в заголовке \
-                            только первые четыре. Чтобы написать саму фигурную скобку, удвойте её: `{{`. Очистите оба \
-                            поля, чтобы вернуть стандартный шаблон.";
+const INTRO: &str = "This app makes OpenTodo tasks from Slack messages and syncs your Slack To-dos with OpenTodo \
+                     tasks. To start, connect OpenTodo.";
+const HOW_TO: &str = "*How to use*\n\
+    • *Add to OpenTodo* in a message's menu: a task from the message in the Inbox.\n\
+    • *Sync with OpenTodo* in a message's menu: a task for the message if it has none, and a sync of To-dos with \
+    tasks.\n\
+    • *Sync all with OpenTodo* among the shortcuts, or the *Sync all* button above: a sync of all To-dos with tasks.\n\
+    • A saved message (\"Save for later\") becomes a task too.";
+const PLACEHOLDERS: &str = "Placeholders: `{date}` `{channel}` `{author}` `{short-text}` `{text}` `{link}`; the title \
+                            takes only the first four. To write a brace itself, double it: `{{`. Clear both fields to \
+                            go back to the standard template.";
 const ALL_PLACEHOLDERS: &str = "{date}, {channel}, {author}, {short-text}, {text}, {link}";
 const TITLE_PLACEHOLDERS: &str = "{date}, {channel}, {author}, {short-text}";
 
 /// The sample message the Home tab renders the person's template on.
-const SAMPLE_TEXT: &str = "Позвонить Бобу\nДо пятницы, про бюджет";
-const SAMPLE_AUTHOR: &str = "Анна";
+const SAMPLE_TEXT: &str = "Call Bob\nBy Friday, about the budget";
+const SAMPLE_AUTHOR: &str = "Ann";
 const SAMPLE_CHANNEL: &str = "#general";
 /// 2026-12-12 12:00 UTC, for a zone that cannot place noon of that day.
 const SAMPLE_UTC_NOON: i64 = 1_797_076_800;
@@ -96,7 +97,7 @@ pub enum Submitted {
 
 /// The Home tab of someone the app cannot work for: `text` (why) and the one button that opens the connect page.
 pub fn not_connected(text: &str, origin: &str) -> Value {
-    let connect = link_button("Подключить", crate::commands::CONNECT, &connect_url(origin));
+    let connect = link_button("Connect", crate::commands::CONNECT, &connect_url(origin));
     json!({
         "type": "home",
         "blocks": [section(&escape(text)), { "type": "actions", "elements": [connect] }],
@@ -110,9 +111,9 @@ pub fn stranger(origin: &str) -> Value {
 
 /// The Home tab of a connected person.
 pub fn connected(page: &Page<'_>) -> Value {
-    let mut status = "Подключено.".to_owned();
+    let mut status = "Connected.".to_owned();
     if let Some((at, summary)) = page.last_pass {
-        status.push_str(&format!("\nПоследняя сверка {}. {}", wall_time(at, page.tz), summary));
+        status.push_str(&format!("\nLast sync {}. {}", wall_time(at, page.tz), summary));
     }
     let mut blocks = vec![
         json!({ "type": "header", "text": plain("OpenTodo") }),
@@ -121,29 +122,29 @@ pub fn connected(page: &Page<'_>) -> Value {
             "type": "actions",
             "elements": [
                 action_button("Sync all", SYNC_ALL, ""),
-                link_button("Открыть OpenTodo", OPEN_OPENTODO, page.origin),
-                link_button("Подключить заново", crate::commands::CONNECT, &connect_url(page.origin)),
-                action_button("Шаблон задачи", TASK_TEMPLATE, ""),
+                link_button("Open OpenTodo", OPEN_OPENTODO, page.origin),
+                link_button("Connect again", crate::commands::CONNECT, &connect_url(page.origin)),
+                action_button("Task template", TASK_TEMPLATE, ""),
                 reimport_button(),
             ],
         }),
         json!({ "type": "divider" }),
-        section("*Последние задачи*"),
+        section("*Recent tasks*"),
     ];
     match page.tasks {
-        Listed::Failed => blocks.push(section("Не получилось загрузить задачи. Попробуйте позже.")),
+        Listed::Failed => blocks.push(section("Could not load the tasks. Try again later.")),
         Listed::Tasks(tasks) => {
             let recent = recent(tasks);
             if recent.is_empty() {
-                blocks.push(section("Пока нет задач из Slack."));
+                blocks.push(section("No tasks from Slack yet."));
             }
             for task in recent {
                 blocks.push(section(&fit(&task.title, 1000)));
                 blocks.push(json!({
                     "type": "actions",
                     "elements": [
-                        link_button("Открыть", crate::commands::OPEN_TASK, &task_url(page.origin, &task.id)),
-                        action_button("Выполнено", crate::commands::TASK_DONE, &task.id),
+                        link_button("Open", crate::commands::OPEN_TASK, &task_url(page.origin, &task.id)),
+                        action_button("Done", crate::commands::TASK_DONE, &task.id),
                     ],
                 }));
             }
@@ -151,17 +152,17 @@ pub fn connected(page: &Page<'_>) -> Value {
     }
     blocks.push(json!({ "type": "divider" }));
     match page.template {
-        Shown::Standard => blocks.push(section("*Ваш шаблон*\nСтандартный")),
-        Shown::Unreadable => blocks.push(section("*Ваш шаблон*\nНе получилось прочитать. Попробуйте позже.")),
+        Shown::Standard => blocks.push(section("*Your template*\nStandard")),
+        Shown::Unreadable => blocks.push(section("*Your template*\nCould not read it. Try again later.")),
         Shown::Own(template) => {
-            blocks.push(section(&format!("*Ваш шаблон*\nЗаголовок:\n{}", code(&template.title, 2500))));
-            blocks.push(section(&format!("Описание:\n{}", code(&template.description, 2900))));
+            blocks.push(section(&format!("*Your template*\nTitle:\n{}", code(&template.title, 2500))));
+            blocks.push(section(&format!("Description:\n{}", code(&template.description, 2900))));
         }
     }
     let (title, description) = page.example;
-    let description = description.as_deref().map_or_else(|| "_без описания_".to_owned(), |text| code(text, 2300));
+    let description = description.as_deref().map_or_else(|| "_no description_".to_owned(), |text| code(text, 2300));
     blocks.push(section(&format!(
-        "*Пример* на сообщении Анны в {SAMPLE_CHANNEL}\nЗаголовок:\n{}\nОписание:\n{description}",
+        "*Example* on a message by {SAMPLE_AUTHOR} in {SAMPLE_CHANNEL}\nTitle:\n{}\nDescription:\n{description}",
         code(title, 600),
     )));
     blocks.push(json!({ "type": "divider" }));
@@ -182,7 +183,7 @@ pub fn recent(tasks: &[Task]) -> Vec<&Task> {
     live
 }
 
-/// `template` rendered on the sample message: written by Анна in #general on 2026.12.12 (in `tz`), its link the one
+/// `template` rendered on the sample message: written by Ann in #general on 2026.12.12 (in `tz`), its link the one
 /// into the Slack app.
 pub fn example(template: &Template, tz: &TimeZone) -> (String, Option<String>) {
     let noon = civil::date(2026, 12, 12).at(12, 0, 0, 0);
@@ -205,12 +206,12 @@ pub fn template_window(title: &str, description: &str) -> Value {
     json!({
         "type": "modal",
         "callback_id": TASK_TEMPLATE,
-        "title": plain("Шаблон задачи"),
-        "submit": plain("Сохранить"),
-        "close": plain("Отмена"),
+        "title": plain("Task template"),
+        "submit": plain("Save"),
+        "close": plain("Cancel"),
         "blocks": [
-            input(TITLE, "Заголовок", title, false),
-            input(DESCRIPTION, "Описание", description, true),
+            input(TITLE, "Title", title, false),
+            input(DESCRIPTION, "Description", description, true),
             { "type": "context", "elements": [{ "type": "mrkdwn", "text": PLACEHOLDERS }] },
         ],
     })
@@ -248,30 +249,32 @@ pub fn read_template(
 fn title_error(error: &TemplateError, title: &str) -> String {
     match error {
         TemplateError::UnknownPlaceholder(word) => {
-            format!("Нет подстановки {{{word}}}. В заголовке можно: {TITLE_PLACEHOLDERS}.")
+            format!("Unknown placeholder {{{word}}}. The title takes: {TITLE_PLACEHOLDERS}.")
         }
         TemplateError::NotInTitle(word) => {
-            format!("{{{word}}} нельзя в заголовке. В заголовке можно: {TITLE_PLACEHOLDERS}.")
+            format!("{{{word}}} is not allowed in the title. The title takes: {TITLE_PLACEHOLDERS}.")
         }
         TemplateError::Unclosed => unclosed(),
-        TemplateError::BadTitle if title.trim().is_empty() => "Заголовок не может быть пустым.".to_owned(),
-        TemplateError::BadTitle => "Заголовок должен быть одной строкой.".to_owned(),
-        TemplateError::TooLong => format!("Заголовок длиннее {TITLE_LIMIT} символов."),
+        TemplateError::BadTitle if title.trim().is_empty() => "The title cannot be empty.".to_owned(),
+        TemplateError::BadTitle => "The title must be one line.".to_owned(),
+        TemplateError::TooLong => format!("The title is longer than {TITLE_LIMIT} characters."),
     }
 }
 
 fn description_error(error: &TemplateError) -> String {
     match error {
-        TemplateError::UnknownPlaceholder(word) => format!("Нет подстановки {{{word}}}. Можно: {ALL_PLACEHOLDERS}."),
+        TemplateError::UnknownPlaceholder(word) => {
+            format!("Unknown placeholder {{{word}}}. Allowed: {ALL_PLACEHOLDERS}.")
+        }
         TemplateError::Unclosed => unclosed(),
-        TemplateError::TooLong => format!("Описание длиннее {DESCRIPTION_LIMIT} символов."),
+        TemplateError::TooLong => format!("The description is longer than {DESCRIPTION_LIMIT} characters."),
         // Parsed against the standard title, the description raises neither.
-        TemplateError::NotInTitle(_) | TemplateError::BadTitle => "Описание не подходит.".to_owned(),
+        TemplateError::NotInTitle(_) | TemplateError::BadTitle => "The description is not valid.".to_owned(),
     }
 }
 
 fn unclosed() -> String {
-    "Не закрыта фигурная скобка «{». Чтобы написать саму скобку, удвойте её: {{.".to_owned()
+    "A brace \"{\" is not closed. To write a brace itself, double it: {{.".to_owned()
 }
 
 /// `at` in `tz` as `YYYY.MM.DD HH:MM`.
@@ -298,10 +301,10 @@ fn fit(raw: &str, max: usize) -> String {
     out
 }
 
-/// `raw` in a code block, cut to fit `max` characters with the fences; an empty text reads `_пусто_`.
+/// `raw` in a code block, cut to fit `max` characters with the fences; an empty text reads `_empty_`.
 fn code(raw: &str, max: usize) -> String {
     if raw.is_empty() {
-        return "_пусто_".to_owned();
+        return "_empty_".to_owned();
     }
     format!("```{}```", fit(raw, max.saturating_sub(6)))
 }
@@ -325,18 +328,18 @@ fn action_button(label: &str, action_id: &str, value: &str) -> Value {
     Value::Object(button)
 }
 
-/// «Переимпортировать задачи», behind Slack's confirm dialog: the click reaches the service only once the person
-/// confirms what will be rewritten.
+/// "Re-import tasks", behind Slack's confirm dialog: the click reaches the service only once the person confirms what
+/// will be rewritten.
 fn reimport_button() -> Value {
     json!({
         "type": "button",
-        "text": plain("Переимпортировать задачи"),
+        "text": plain("Re-import tasks"),
         "action_id": REIMPORT,
         "confirm": {
-            "title": plain("Переимпортировать задачи?"),
+            "title": plain("Re-import tasks?"),
             "text": plain(REIMPORT_WARNING),
-            "confirm": plain("Переимпортировать"),
-            "deny": plain("Отмена"),
+            "confirm": plain("Re-import"),
+            "deny": plain("Cancel"),
         },
     })
 }

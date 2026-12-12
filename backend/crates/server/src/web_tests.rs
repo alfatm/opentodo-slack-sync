@@ -198,7 +198,7 @@ async fn metrics_are_served_beside_health() -> erris::Result<()> {
 }
 
 /// The page asks for no file of its own: OpenTodo's service worker answers a script or a stylesheet from a server
-/// address with an empty 404, which left the page at «Загрузка…» in every browser that had opened OpenTodo. The
+/// address with an empty 404, which left the page at "Loading…" in every browser that had opened OpenTodo. The
 /// script and the style are inside it, whole, and the policy's hashes are theirs. Mutations: a `src` or `href` to
 /// a file, a placeholder left in, a hash of other text (the browser would then refuse to run the script).
 #[test]
@@ -290,7 +290,7 @@ fn slack_script(seen: &Seen) -> (StatusCode, Value) {
         let named = seen.authorization.as_deref() == Some(format!("Bearer {SLACK_USER_TOKEN}").as_str())
             && seen.param("user").as_deref() == Some("U1");
         if named {
-            let user = json!({ "id": "U1", "name": "anna", "profile": { "display_name": "Анна С." } });
+            let user = json!({ "id": "U1", "name": "anna", "profile": { "display_name": "Ann S." } });
             return (StatusCode::OK, json!({ "ok": true, "user": user }));
         }
         return (StatusCode::OK, json!({ "ok": false, "error": "missing_scope" }));
@@ -322,7 +322,7 @@ fn opentodo_script(seen: &Seen) -> (StatusCode, Value) {
     }
     let bearer = |token: &str| seen.authorization.as_deref() == Some(format!("Bearer {token}").as_str());
     if bearer(GOOD_TOKEN) {
-        return (StatusCode::OK, json!({ "user": { "id": "O1", "email": "anna@example.com", "name": "Анна" } }));
+        return (StatusCode::OK, json!({ "user": { "id": "O1", "email": "anna@example.com", "name": "Ann" } }));
     }
     if bearer(FLAKY_TOKEN) {
         return (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": { "code": "internal", "message": "down" } }));
@@ -474,7 +474,7 @@ async fn start_callback_finish_make_one_connection() -> erris::Result<()> {
 
     let cookies = format!("session=opentodo; __Host-sss_pending={pending_id}");
     let status: Value = rig.get(&format!("{BASE}/status"), Some(&cookies)).await?.json().await?;
-    be::eq!(status, json!({ "slack": true, "slack_user": "Анна С." }))?;
+    be::eq!(status, json!({ "slack": true, "slack_user": "Ann S." }))?;
 
     let body = json!({ "token": GOOD_TOKEN }).to_string();
     let finished = rig.finish(Some(PUBLIC), "application/json", Some(&cookies), &body).await?;
@@ -485,7 +485,7 @@ async fn start_callback_finish_make_one_connection() -> erris::Result<()> {
         vec!["__Host-sss_pending=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"]
     )?;
     let answer: Value = finished.json().await?;
-    be::eq!(answer, json!({ "ok": true, "name": "Анна" }))?;
+    be::eq!(answer, json!({ "ok": true, "name": "Ann" }))?;
     let asked = requests(&rig.opentodo);
     let bearer = Some(format!("Bearer {GOOD_TOKEN}"));
     be::eq!(
@@ -663,7 +663,7 @@ async fn the_status_names_the_slack_half_from_the_store() -> erris::Result<()> {
     for _ in 0..2 {
         let (body, cookies) =
             status(rig.get(&format!("{BASE}/status"), Some(&format!("__Host-sss_pending={named}"))).await?).await?;
-        be::eq!(body, json!({ "slack": true, "slack_user": "Анна С." }))?;
+        be::eq!(body, json!({ "slack": true, "slack_user": "Ann S." }))?;
         be::empty!(cookies)?;
     }
     let (body, cookies) =
@@ -718,7 +718,7 @@ async fn a_local_run_keeps_the_plain_cookies() -> erris::Result<()> {
     )?;
     let status: Value =
         rig.get(&format!("{BASE}/status"), Some(&format!("sss_pending={pending_id}"))).await?.json().await?;
-    be::eq!(status, json!({ "slack": true, "slack_user": "Анна С." }))?;
+    be::eq!(status, json!({ "slack": true, "slack_user": "Ann S." }))?;
     let status: Value =
         rig.get(&format!("{BASE}/status"), Some(&format!("__Host-sss_pending={pending_id}"))).await?.json().await?;
     be::eq!(status, json!({ "slack": false }))?;
@@ -802,8 +802,8 @@ async fn finish_with(
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn connecting_allows_the_slack_links_where_opentodo_lets_it() -> erris::Result<()> {
-    let app_link = "[Открыть в Slack](slack://channel?team=T1&id=C1&message=1700000000.000100)";
-    let web_link = "[Открыть в Slack](https://x.slack.com/archives/C1/p1700000000000100)";
+    let app_link = "[Open in Slack](slack://channel?team=T1&id=C1&message=1700000000.000100)";
+    let web_link = "[Open in Slack](https://x.slack.com/archives/C1/p1700000000000100)";
     let cases = [
         ("allowed", false, "", true, app_link, r#"["slack"]"#),
         ("refused", false, "sealed:x", false, web_link, "sealed:x"),

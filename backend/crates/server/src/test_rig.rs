@@ -533,7 +533,7 @@ impl Rig {
         world.tasks.iter().filter_map(|task| task.get("title").and_then(Value::as_str)).map(str::to_owned).collect()
     }
 
-    /// `user` clicks «Переимпортировать задачи» on the Home tab, after Slack's confirm dialog.
+    /// `user` clicks "Re-import tasks" on the Home tab, after Slack's confirm dialog.
     pub async fn ask_reimport(&self, user: &str) {
         self.commands.handle(self.home_button("reimport", user, "", Some("TR1"))).await;
     }

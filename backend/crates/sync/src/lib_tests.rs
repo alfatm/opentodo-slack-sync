@@ -324,7 +324,7 @@ fn the_slack_app_link_encodes_its_values() -> erris::Result<()> {
     let made = be::some!(got.create.first())?;
     be::eq!(
         made.task.description.as_deref().and_then(|description| description.lines().next()),
-        Some("[Открыть в Slack](slack://channel?team=T-._~%20%2F%C3%BC&id=C1%3F&message=1700000000.000100%26x%3D1)")
+        Some("[Open in Slack](slack://channel?team=T-._~%20%2F%C3%BC&id=C1%3F&message=1700000000.000100%26x%3D1)")
     )?;
     Ok(())
 }
@@ -942,7 +942,7 @@ fn a_trashed_task_without_memory_leaves_its_todo_alone() -> erris::Result<()> {
 const CHANNEL: &str = "C024BE91L";
 const TS: &str = "1700000000.000100";
 const PERMALINK: &str = "https://acme.slack.com/archives/C024BE91L/p1700000000000100";
-const APP_LINK: &str = "[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=1700000000.000100)";
+const APP_LINK: &str = "[Open in Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=1700000000.000100)";
 /// When the message of [`message`] was written, in Berlin.
 const DATE: &str = "2023.11.14";
 
@@ -1096,7 +1096,7 @@ fn a_message_task_says_when_where_and_by_whom() -> erris::Result<()> {
     let message =
         SavedMessage { message_ts: ts.clone(), ..saved("Call Bob\nabout the budget", None, ann_in_general()) };
     let header = "2026.01.05 · #general · Ann";
-    let link = format!("[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message={ts})");
+    let link = format!("[Open in Slack](slack://channel?team=T0TEAM&id=C024BE91L&message={ts})");
     be::eq!(
         worded(&message, &wording(&tz, true)),
         (format!("{header}: Call Bob"), Some(format!("{link}\n\n{header}\n\nCall Bob\nabout the budget")))
@@ -1131,12 +1131,12 @@ fn a_missing_part_leaves_no_separator_behind() -> erris::Result<()> {
     ];
     for (ts, source, header) in cases {
         let message = SavedMessage { message_ts: ts.into(), ..saved("Call Bob", None, source) };
-        let link = format!("[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message={ts})");
+        let link = format!("[Open in Slack](slack://channel?team=T0TEAM&id=C024BE91L&message={ts})");
         let want = (format!("{header}: Call Bob"), Some(format!("{link}\n\n{header}\n\nCall Bob")));
         be::eq!(worded(&message, &words), want, "{ts} {header}")?;
     }
     let bare = SavedMessage { message_ts: "not-a-ts".into(), ..saved("Call Bob", None, Source::default()) };
-    let link = "[Открыть в Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=not-a-ts)";
+    let link = "[Open in Slack](slack://channel?team=T0TEAM&id=C024BE91L&message=not-a-ts)";
     be::eq!(worded(&bare, &words), ("Call Bob".to_owned(), Some(format!("{link}\n\nCall Bob"))))?;
     Ok(())
 }
@@ -1160,7 +1160,7 @@ fn a_one_line_message_keeps_its_text_in_the_description() -> erris::Result<()> {
 fn the_link_follows_what_opentodo_opens() -> erris::Result<()> {
     let tz = zone()?;
     let odd = "https://acme.slack.com/archives/C1/p1?x=(a b)<c>";
-    let encoded = "[Открыть в Slack](https://acme.slack.com/archives/C1/p1?x=%28a%20b%29%3Cc%3E)";
+    let encoded = "[Open in Slack](https://acme.slack.com/archives/C1/p1?x=%28a%20b%29%3Cc%3E)";
     let text = |message: &SavedMessage, app_links: bool| worded(message, &wording(&tz, app_links)).1;
 
     let with_permalink = saved("Call Bob", Some(odd), ann_in_general());
@@ -1168,7 +1168,7 @@ fn the_link_follows_what_opentodo_opens() -> erris::Result<()> {
     be::eq!(text(&with_permalink, true), Some(format!("{APP_LINK}\n\n{header}\n\nCall Bob")))?;
     be::eq!(text(&with_permalink, false), Some(format!("{encoded}\n\n{header}\n\nCall Bob")))?;
     let plain = saved("Call Bob", Some(PERMALINK), ann_in_general());
-    be::eq!(text(&plain, false), Some(format!("[Открыть в Slack]({PERMALINK})\n\n{header}\n\nCall Bob")))?;
+    be::eq!(text(&plain, false), Some(format!("[Open in Slack]({PERMALINK})\n\n{header}\n\nCall Bob")))?;
     let without = saved("Call Bob", None, ann_in_general());
     be::eq!(text(&without, false), Some(format!("{header}\n\nCall Bob")))?;
     let nothing = SavedMessage { message_ts: "not-a-ts".into(), ..saved("", None, Source::default()) };

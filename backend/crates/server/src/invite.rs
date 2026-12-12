@@ -19,9 +19,9 @@ use tokio::time::MissedTickBehavior;
 
 /// People handled in one round at most.
 const ROUND_LIMIT: usize = 20;
-pub const MESSAGE: &str = "Ваши To-dos из Slack могут появляться задачами в OpenTodo и закрываться с обеих сторон. \
-                           Подключение — два нажатия.";
-pub const BUTTON: &str = "Подключить";
+pub const MESSAGE: &str = "Your Slack To-dos can show up as tasks in OpenTodo and be completed on either side. \
+                           Connecting takes two clicks.";
+pub const BUTTON: &str = "Connect";
 
 /// The bot's side of the invitations.
 pub struct Inviter {

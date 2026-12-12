@@ -21,11 +21,11 @@ use sync::Template;
 
 const LONG: Duration = Duration::from_secs(3600);
 const CONNECT_URL: &str = "https://todo.example.com/api/slack-sync/connect";
-const NONE_YET: &str = "Пока нет задач из Slack.";
-const STANDARD_EXAMPLE_TITLE: &str = "2026.12.12 · #general · Анна: Позвонить Бобу";
-const STANDARD_EXAMPLE_DESCRIPTION: &str = "[Открыть в Slack](slack://channel?team=T0SAMPLE&id=C0SAMPLE&message=\
-                                            1797076800.000100)\n\n2026.12.12 · #general · Анна\n\nПозвонить Бобу\n\
-                                            До пятницы, про бюджет";
+const NONE_YET: &str = "No tasks from Slack yet.";
+const STANDARD_EXAMPLE_TITLE: &str = "2026.12.12 · #general · Ann: Call Bob";
+const STANDARD_EXAMPLE_DESCRIPTION: &str = "[Open in Slack](slack://channel?team=T0SAMPLE&id=C0SAMPLE&message=\
+                                            1797076800.000100)\n\n2026.12.12 · #general · Ann\n\nCall Bob\n\
+                                            By Friday, about the budget";
 
 type Buttons = Vec<(String, String, String)>;
 
@@ -76,15 +76,15 @@ fn a_task(id: &str, created_at: i64, provider: Option<&str>) -> Task {
 fn the_buttons() -> Buttons {
     vec![
         button("Sync all", "home_sync_all", ""),
-        button("Открыть OpenTodo", "open_opentodo", ORIGIN),
-        button("Подключить заново", "connect", CONNECT_URL),
-        button("Шаблон задачи", "task_template", ""),
-        button("Переимпортировать задачи", "reimport", ""),
+        button("Open OpenTodo", "open_opentodo", ORIGIN),
+        button("Connect again", "connect", CONNECT_URL),
+        button("Task template", "task_template", ""),
+        button("Re-import tasks", "reimport", ""),
     ]
 }
 
 fn task_buttons(id: &str) -> Buttons {
-    vec![button("Открыть", "open_task", &format!("{ORIGIN}/?task={id}")), button("Выполнено", "task_done", id)]
+    vec![button("Open", "open_task", &format!("{ORIGIN}/?task={id}")), button("Done", "task_done", id)]
 }
 
 static UTC: TimeZone = TimeZone::UTC;
@@ -101,13 +101,13 @@ fn standard_example() -> (String, Option<String>) {
 /// "connect again" tab has the same button. Mutations: another button on it, the wrong address, the text left out.
 #[test]
 fn the_not_connected_view_has_only_the_connect_button() -> erris::Result<()> {
-    for view in [home::stranger(ORIGIN), home::not_connected("Подключите заново.", ORIGIN)] {
+    for view in [home::stranger(ORIGIN), home::not_connected("Connect again.", ORIGIN)] {
         be::eq!(view.get("type"), Some(&json!("home")))?;
-        be::eq!(view_buttons(&view), vec![button("Подключить", "connect", CONNECT_URL)])?;
+        be::eq!(view_buttons(&view), vec![button("Connect", "connect", CONNECT_URL)])?;
     }
     let intro = sections(&home::stranger(ORIGIN));
-    be::sure!(intro.iter().any(|text| text.contains("подключите OpenTodo")), "{intro:?}")?;
-    be::eq!(sections(&home::not_connected("Подключите заново.", ORIGIN)), vec!["Подключите заново.".to_owned()])?;
+    be::sure!(intro.iter().any(|text| text.contains("connect OpenTodo")), "{intro:?}")?;
+    be::eq!(sections(&home::not_connected("Connect again.", ORIGIN)), vec!["Connect again.".to_owned()])?;
     Ok(())
 }
 
@@ -121,22 +121,22 @@ fn the_connected_view_has_its_buttons_and_the_last_pass_only_after_one() -> erri
     be::eq!(view.get("type"), Some(&json!("home")))?;
     be::eq!(view_buttons(&view), the_buttons())?;
     let texts = sections(&view);
-    be::eq!(texts.first().map(String::as_str), Some("Подключено."))?;
-    be::sure!(!texts.iter().any(|text| text.contains("Последняя сверка")), "{texts:?}")?;
+    be::eq!(texts.first().map(String::as_str), Some("Connected."))?;
+    be::sure!(!texts.iter().any(|text| text.contains("Last sync")), "{texts:?}")?;
 
     let berlin = TimeZone::get("Europe/Berlin")?;
     let at: Timestamp = "2026-12-12T13:05:00Z".parse()?;
-    let summary = "Сверено: новых задач — 2, отправлено в Slack — 1, обновлено в OpenTodo — 0.";
+    let summary = "Synced. New tasks: 2, sent to Slack: 1, updated in OpenTodo: 0.";
     let with_pass = Page { tz: &berlin, last_pass: Some((at, summary)), ..page(Listed::Tasks(&[]), &example) };
     let texts = sections(&home::connected(&with_pass));
     be::eq!(
         texts.first().map(String::as_str),
-        Some(format!("Подключено.\nПоследняя сверка 2026.12.12 14:05. {summary}").as_str())
+        Some(format!("Connected.\nLast sync 2026.12.12 14:05. {summary}").as_str())
     )?;
     Ok(())
 }
 
-/// «Переимпортировать задачи» carries Slack's confirm dialog, in Russian: the titles and descriptions of open tasks
+/// "Re-import tasks" carries Slack's confirm dialog: the titles and descriptions of open tasks
 /// made from Slack are rewritten by the current template, hand edits of those texts are lost, the tasks move to the
 /// Inbox, completed ones are not touched; within Slack's 300 characters. Mutations: the dialog dropped (one stray
 /// click would rewrite every task), a part of the warning left out, a text over its limit.
@@ -152,17 +152,14 @@ fn the_reimport_button_asks_before_anything_is_rewritten() -> erris::Result<()> 
         .find(|element| element.get("action_id") == Some(&json!("reimport")));
     let confirm = be::some!(button.and_then(|button| button.get("confirm")).cloned())?;
     let text = |name: &str| confirm.pointer(&format!("/{name}/text")).and_then(Value::as_str).unwrap_or_default();
-    be::eq!(
-        (text("title"), text("confirm"), text("deny")),
-        ("Переимпортировать задачи?", "Переимпортировать", "Отмена")
-    )?;
+    be::eq!((text("title"), text("confirm"), text("deny")), ("Re-import tasks?", "Re-import", "Cancel"))?;
     let warning = text("text");
     for part in [
-        "Заголовки и описания открытых задач, сделанных из Slack",
-        "переписаны по текущему шаблону",
-        "Ручные правки этих текстов пропадут",
-        "переедут во «Входящие»",
-        "Выполненные задачи не изменятся",
+        "The titles and descriptions of open tasks made from Slack",
+        "rewritten by the current template",
+        "Hand edits of these texts will be lost",
+        "move to the Inbox",
+        "Completed tasks will not change",
     ] {
         be::contains!(warning, part)?;
     }
@@ -170,7 +167,7 @@ fn the_reimport_button_asks_before_anything_is_rewritten() -> erris::Result<()> 
     Ok(())
 }
 
-/// The tab lists the five newest live tasks of this service, newest first, each with Открыть and Выполнено; a
+/// The tab lists the five newest live tasks of this service, newest first, each with Open and Done; a
 /// completed task, one in the Trash and one of another origin are left out. With none it says so; when the tasks could
 /// not be listed it says that, and the rest of the tab is still there. Mutations: the filter of completed, deleted
 /// or foreign tasks dropped, the oldest first, more than five, the "none" line missing, the tab cut short on a failure.
@@ -208,15 +205,15 @@ fn the_connected_view_lists_the_five_newest_live_tasks_of_slack() -> erris::Resu
 
     let failed = home::connected(&page(Listed::Failed, &example));
     let texts = sections(&failed);
-    be::sure!(texts.iter().any(|text| text == "Не получилось загрузить задачи. Попробуйте позже."), "{texts:?}")?;
+    be::sure!(texts.iter().any(|text| text == "Could not load the tasks. Try again later."), "{texts:?}")?;
     be::sure!(!texts.iter().any(|text| text == NONE_YET), "{texts:?}")?;
-    be::sure!(texts.iter().any(|text| text.starts_with("*Ваш шаблон*")), "{texts:?}")?;
-    be::sure!(texts.iter().any(|text| text.starts_with("*Как пользоваться*")), "{texts:?}")?;
+    be::sure!(texts.iter().any(|text| text.starts_with("*Your template*")), "{texts:?}")?;
+    be::sure!(texts.iter().any(|text| text.starts_with("*How to use*")), "{texts:?}")?;
     be::eq!(view_buttons(&failed), the_buttons())?;
     Ok(())
 }
 
-/// The template section reads «Стандартный» without a template of the person's own, and shows their two texts in code
+/// The template section reads "Standard" without a template of the person's own, and shows their two texts in code
 /// blocks with one; under it the template is rendered on the sample message, its date taken in the service's zone
 /// and its link into the Slack app. Mutations: the person's texts not shown or not escaped, the example rendered with
 /// the standard template for a custom one, the sample's date read in UTC, a web link instead of the app link.
@@ -226,9 +223,9 @@ fn the_template_section_shows_the_template_and_an_example() -> erris::Result<()>
     be::eq!(example.0, STANDARD_EXAMPLE_TITLE)?;
     be::eq!(example.1.as_deref(), Some(STANDARD_EXAMPLE_DESCRIPTION))?;
     let texts = sections(&home::connected(&page(Listed::Tasks(&[]), &example)));
-    be::sure!(texts.iter().any(|text| text == "*Ваш шаблон*\nСтандартный"), "{texts:?}")?;
+    be::sure!(texts.iter().any(|text| text == "*Your template*\nStandard"), "{texts:?}")?;
     let shown = format!(
-        "*Пример* на сообщении Анны в #general\nЗаголовок:\n```{STANDARD_EXAMPLE_TITLE}```\nОписание:\n```{}```",
+        "*Example* on a message by Ann in #general\nTitle:\n```{STANDARD_EXAMPLE_TITLE}```\nDescription:\n```{}```",
         STANDARD_EXAMPLE_DESCRIPTION.replace('&', "&amp;"),
     );
     be::sure!(texts.contains(&shown), "{texts:?}")?;
@@ -241,19 +238,16 @@ fn the_template_section_shows_the_template_and_an_example() -> erris::Result<()>
     let own = store::Template { title: "{short-text} <{author}>".to_owned(), description: "{text}".to_owned() };
     let parsed = be::some!(Template::parse(&own.title, &own.description).ok())?;
     let example = home::example(&parsed, &TimeZone::UTC);
-    be::eq!(
-        &example,
-        &("Позвонить Бобу <Анна>".to_owned(), Some("Позвонить Бобу\nДо пятницы, про бюджет".to_owned()))
-    )?;
+    be::eq!(&example, &("Call Bob <Ann>".to_owned(), Some("Call Bob\nBy Friday, about the budget".to_owned())))?;
     let custom = Page { template: Shown::Own(&own), ..page(Listed::Tasks(&[]), &example) };
     let texts = sections(&home::connected(&custom));
     be::sure!(
-        texts.iter().any(|text| text == "*Ваш шаблон*\nЗаголовок:\n```{short-text} &lt;{author}&gt;```"),
+        texts.iter().any(|text| text == "*Your template*\nTitle:\n```{short-text} &lt;{author}&gt;```"),
         "{texts:?}"
     )?;
-    be::sure!(texts.iter().any(|text| text == "Описание:\n```{text}```"), "{texts:?}")?;
-    be::sure!(texts.iter().any(|text| text.contains("```Позвонить Бобу &lt;Анна&gt;```")), "{texts:?}")?;
-    be::sure!(!texts.iter().any(|text| text.contains("Стандартный")), "{texts:?}")?;
+    be::sure!(texts.iter().any(|text| text == "Description:\n```{text}```"), "{texts:?}")?;
+    be::sure!(texts.iter().any(|text| text.contains("```Call Bob &lt;Ann&gt;```")), "{texts:?}")?;
+    be::sure!(!texts.iter().any(|text| text.contains("Standard")), "{texts:?}")?;
     Ok(())
 }
 
@@ -284,11 +278,11 @@ fn long_texts_are_cut_and_the_view_stays_within_slacks_limits() -> erris::Result
         be::sure!(title.ends_with('…'), "a cut title without its mark")?;
     }
     be::sure!(
-        texts.iter().any(|text| text.starts_with("*Ваш шаблон*\nЗаголовок:\n```&lt;") && text.ends_with("…```")),
+        texts.iter().any(|text| text.starts_with("*Your template*\nTitle:\n```&lt;") && text.ends_with("…```")),
         "the title source"
     )?;
     be::sure!(
-        texts.iter().any(|text| text.starts_with("Описание:\n```{text}") && text.ends_with("…```")),
+        texts.iter().any(|text| text.starts_with("Description:\n```{text}") && text.ends_with("…```")),
         "the description source"
     )?;
     be::eq!(own.title.chars().count(), 5000)?;
@@ -303,17 +297,17 @@ fn the_template_window_is_filled_with_the_texts() -> erris::Result<()> {
     let window = home::template_window("{short-text}", "");
     be::eq!(window.get("type"), Some(&json!("modal")))?;
     be::eq!(window.get("callback_id"), Some(&json!("task_template")))?;
-    be::eq!(window.pointer("/submit/text"), Some(&json!("Сохранить")))?;
-    be::eq!(window.pointer("/close/text"), Some(&json!("Отмена")))?;
+    be::eq!(window.pointer("/submit/text"), Some(&json!("Save")))?;
+    be::eq!(window.pointer("/close/text"), Some(&json!("Cancel")))?;
     be::eq!(window.pointer("/blocks/0/block_id"), Some(&json!("title")))?;
     be::eq!(window.pointer("/blocks/0/optional"), Some(&json!(true)))?;
-    be::eq!(window.pointer("/blocks/0/label/text"), Some(&json!("Заголовок")))?;
+    be::eq!(window.pointer("/blocks/0/label/text"), Some(&json!("Title")))?;
     be::eq!(window.pointer("/blocks/0/element/action_id"), Some(&json!("title")))?;
     be::eq!(window.pointer("/blocks/0/element/initial_value"), Some(&json!("{short-text}")))?;
     be::eq!(window.pointer("/blocks/0/element/multiline"), Some(&json!(false)))?;
     be::eq!(window.pointer("/blocks/1/block_id"), Some(&json!("description")))?;
     be::eq!(window.pointer("/blocks/1/optional"), Some(&json!(true)))?;
-    be::eq!(window.pointer("/blocks/1/label/text"), Some(&json!("Описание")))?;
+    be::eq!(window.pointer("/blocks/1/label/text"), Some(&json!("Description")))?;
     be::eq!(window.pointer("/blocks/1/element/multiline"), Some(&json!(true)))?;
     be::none!(window.pointer("/blocks/1/element/initial_value"))?;
     let help = window.pointer("/blocks/2/elements/0/text").and_then(Value::as_str).unwrap_or_default();
@@ -344,38 +338,37 @@ fn a_submitted_template_is_checked_field_by_field() -> erris::Result<()> {
         (
             "{nope}",
             "",
-            one_error("title", "Нет подстановки {nope}. В заголовке можно: {date}, {channel}, {author}, {short-text}."),
+            one_error(
+                "title",
+                "Unknown placeholder {nope}. The title takes: {date}, {channel}, {author}, {short-text}.",
+            ),
         ),
         (
             "{text}",
             "",
             one_error(
                 "title",
-                "{text} нельзя в заголовке. В заголовке можно: {date}, {channel}, {author}, {short-text}.",
+                "{text} is not allowed in the title. The title takes: {date}, {channel}, {author}, {short-text}.",
             ),
         ),
-        (
-            "{date",
-            "",
-            one_error("title", "Не закрыта фигурная скобка «{». Чтобы написать саму скобку, удвойте её: {{."),
-        ),
-        ("", "{text}", one_error("title", "Заголовок не может быть пустым.")),
-        ("a\nb", "", one_error("title", "Заголовок должен быть одной строкой.")),
-        (&*"a".repeat(301), "", one_error("title", "Заголовок длиннее 300 символов.")),
+        ("{date", "", one_error("title", "A brace \"{\" is not closed. To write a brace itself, double it: {{.")),
+        ("", "{text}", one_error("title", "The title cannot be empty.")),
+        ("a\nb", "", one_error("title", "The title must be one line.")),
+        (&*"a".repeat(301), "", one_error("title", "The title is longer than 300 characters.")),
         (
             title_only,
             "{nope}",
             one_error(
                 "description",
-                "Нет подстановки {nope}. Можно: {date}, {channel}, {author}, {short-text}, {text}, {link}.",
+                "Unknown placeholder {nope}. Allowed: {date}, {channel}, {author}, {short-text}, {text}, {link}.",
             ),
         ),
         (
             title_only,
             "{link",
-            one_error("description", "Не закрыта фигурная скобка «{». Чтобы написать саму скобку, удвойте её: {{."),
+            one_error("description", "A brace \"{\" is not closed. To write a brace itself, double it: {{."),
         ),
-        (title_only, &*"a".repeat(2001), one_error("description", "Описание длиннее 2000 символов.")),
+        (title_only, &*"a".repeat(2001), one_error("description", "The description is longer than 2000 characters.")),
     ];
     for (title, description, errors) in cases {
         be::eq!(home::read_template(&values(title, description)), core::result::Result::Err(errors))?;
@@ -456,12 +449,12 @@ async fn opening_the_home_tab_publishes_it_for_that_person() -> erris::Result<()
     rig.opened("U9").await;
     let (user, view) = rig.last_view()?;
     be::eq!(user, "U9")?;
-    be::eq!(view_buttons(&view), vec![button("Подключить", "connect", CONNECT_URL)])?;
+    be::eq!(view_buttons(&view), vec![button("Connect", "connect", CONNECT_URL)])?;
 
     rig.commands.handle(Incoming::HomeOpened { user_id: "U1".to_owned(), team_id: "T2".to_owned() }).await;
     let (user, view) = rig.last_view()?;
     be::eq!(user, "U1")?;
-    be::eq!(view_buttons(&view), vec![button("Подключить", "connect", CONNECT_URL)])?;
+    be::eq!(view_buttons(&view), vec![button("Connect", "connect", CONNECT_URL)])?;
     be::len!(rig.published(), 3)?;
     Ok(())
 }
@@ -476,21 +469,21 @@ async fn the_home_sync_all_runs_a_pass_and_publishes_again() -> erris::Result<()
     rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
     rig.opened("U1").await;
     let before = sections(&rig.last_view()?.1);
-    be::eq!(before.first().map(String::as_str), Some("Подключено."))?;
+    be::eq!(before.first().map(String::as_str), Some("Connected."))?;
 
     rig.commands.handle(rig.home_button("home_sync_all", "U1", "", Some("TR1"))).await;
     be::len!(rig.slack_calls("todos.list"), 1)?;
-    let summary = "Сверено: новых задач — 1, отправлено в Slack — 0, обновлено в OpenTodo — 0.";
+    let summary = "Synced. New tasks: 1, sent to Slack: 0, updated in OpenTodo: 0.";
     let dms: Vec<String> = rig.slack_calls("chat.postMessage").iter().map(|seen| text(seen).to_owned()).collect();
     be::eq!(dms, vec![summary.to_owned()])?;
     be::len!(rig.published(), 2)?;
     let status = sections(&rig.last_view()?.1).into_iter().next().unwrap_or_default();
-    be::sure!(status.starts_with("Подключено.\nПоследняя сверка "), "{status}")?;
+    be::sure!(status.starts_with("Connected.\nLast sync "), "{status}")?;
     be::sure!(status.ends_with(summary), "{status}")?;
     Ok(())
 }
 
-/// A click on «Переимпортировать задачи» runs a full pass that rewrites the person's old task with today's wording and
+/// A click on "Re-import tasks" runs a full pass that rewrites the person's old task with today's wording and
 /// moves it to the Inbox, answers by direct message with the count, and publishes the tab again; inside the cooldown
 /// it lists nothing, rewrites nothing and says how long to wait. Mutations: the click passed by, no rewrite, the
 /// count left out of the summary, the tab not published again, the cooldown not checked.
@@ -504,7 +497,7 @@ async fn the_reimport_button_rewrites_the_tasks_and_publishes_again() -> erris::
     rig.ask_reimport("U1").await;
     let inbox = json!({ "title": "Call Bob", "description": "", "project_id": null, "section_id": null });
     be::eq!(rig.rewrites(), vec![("k1".to_owned(), inbox)])?;
-    let summary = "Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 1.";
+    let summary = "Synced. New tasks: 0, sent to Slack: 0, updated in OpenTodo: 0, rewritten: 1.";
     let dms: Vec<String> = rig.slack_calls("chat.postMessage").iter().map(|seen| text(seen).to_owned()).collect();
     be::eq!(dms, vec![summary.to_owned()])?;
     be::len!(rig.published(), 1)?;
@@ -515,12 +508,12 @@ async fn the_reimport_button_rewrites_the_tasks_and_publishes_again() -> erris::
     be::len!(rig.slack_calls("todos.list"), 1)?;
     be::len!(rig.rewrites(), 1)?;
     let dms: Vec<String> = rig.slack_calls("chat.postMessage").iter().map(|seen| text(seen).to_owned()).collect();
-    be::sure!(dms.last().is_some_and(|dm| dm.starts_with("Сверка была только что.")), "{dms:?}")?;
+    be::sure!(dms.last().is_some_and(|dm| dm.starts_with("A sync just ran.")), "{dms:?}")?;
     be::len!(rig.published(), 2)?;
     Ok(())
 }
 
-/// The Home Выполнено completes the task with the person's token and publishes the tab again without the task, with
+/// The Home Done completes the task with the person's token and publishes the tab again without the task, with
 /// no reply address and no reply; the same button on a message still replies and publishes nothing. Mutations: the
 /// Home click refused for lacking a reply address, the tab not published again, a message button publishing.
 #[tokio::test]
@@ -546,7 +539,7 @@ async fn the_home_done_completes_the_task_and_publishes_again() -> erris::Result
     Ok(())
 }
 
-/// «Шаблон задачи» opens the window with the click's trigger, filled with the standard texts for someone without a
+/// "Task template" opens the window with the click's trigger, filled with the standard texts for someone without a
 /// template and with theirs once they have one; a click without a trigger opens nothing. Mutations: the wrong
 /// trigger, the person's texts not read, a window opened without a trigger.
 #[tokio::test]
@@ -628,7 +621,7 @@ async fn a_submitted_template_is_answered_first_then_stored_and_words_the_next_t
     dispatch(submitted("other_window", "U1", "{nope}", ""), &rig.commands, &mut answers).await?;
     let nothing = BTreeMap::new();
     let first_error =
-        one_error("title", "Нет подстановки {nope}. В заголовке можно: {date}, {channel}, {author}, {short-text}.");
+        one_error("title", "Unknown placeholder {nope}. The title takes: {date}, {channel}, {author}, {short-text}.");
     let expected = vec![
         ("E6".to_owned(), first_error, false),
         ("E23".to_owned(), nothing.clone(), false),

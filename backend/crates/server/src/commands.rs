@@ -59,19 +59,19 @@ const TASK_REMOVE: &str = "task_remove";
 pub(crate) const OPEN_TASK: &str = "open_task";
 pub(crate) const CONNECT: &str = "connect";
 
-const NOT_CONNECTED: &str = "Сначала подключите OpenTodo к Slack.";
-const RECONNECT: &str = "Подключение перестало работать. Подключите заново.";
-const CONNECT_BUTTON: &str = "Подключить";
-const PASS_FAILED: &str = "Не получилось сверить. Попробуйте позже.";
-const SLACK_WAIT: &str = "Slack просит подождать. Попробуйте через минуту.";
-const ADD_FAILED: &str = "Не получилось добавить задачу. Попробуйте позже.";
-const LOOKUP_FAILED: &str = "Не получилось. Попробуйте позже.";
-const TASK_UNAVAILABLE: &str = "Не получилось: задача недоступна.";
-const REMOVED: &str = "Убрано в корзину.";
-const QUEUED: &str = "Сверка в очереди: сейчас сверяется другой человек.";
-const REIMPORT_STOPPED: &str = "Переимпорт задач остановлен: несколько сверок подряд не смогли его продвинуть.";
-const REIMPORT_AGAIN: &str = "Чтобы попробовать снова, нажмите «Переимпортировать задачи» на вкладке Home.";
-const DRY_RUN_NOTE: &str = "\n_Пробный запуск: ничего не создано и не отправлено._";
+const NOT_CONNECTED: &str = "Connect OpenTodo to Slack first.";
+const RECONNECT: &str = "The connection stopped working. Connect again.";
+const CONNECT_BUTTON: &str = "Connect";
+const PASS_FAILED: &str = "Could not sync. Try again later.";
+const SLACK_WAIT: &str = "Slack asks to wait. Try again in a minute.";
+const ADD_FAILED: &str = "Could not add the task. Try again later.";
+const LOOKUP_FAILED: &str = "That did not work. Try again later.";
+const TASK_UNAVAILABLE: &str = "That did not work: the task is unavailable.";
+const REMOVED: &str = "Moved to Trash.";
+const QUEUED: &str = "Your sync is queued: someone else's is running.";
+const REIMPORT_STOPPED: &str = "The re-import of tasks stopped: several syncs in a row could not move it forward.";
+const REIMPORT_AGAIN: &str = "To try again, press \"Re-import tasks\" on the Home tab.";
+const DRY_RUN_NOTE: &str = "\n_Dry run: nothing was created or sent._";
 
 /// Everything a person can trigger. Cheap to clone: clones share one state.
 #[derive(Clone)]
@@ -412,12 +412,14 @@ impl Commands {
         drop(person);
         let reply = match ensured {
             Ok((Ensured::Created(task), _)) => {
-                self.task_reply(&format!("Добавлено в OpenTodo: {}", escape(&task.title)), &task)
+                self.task_reply(&format!("Added to OpenTodo: {}", escape(&task.title)), &task)
             }
             Ok((Ensured::Existing(task), _)) => {
-                self.task_reply(&format!("Эта задача уже есть в OpenTodo: {}", escape(&task.title)), &task)
+                self.task_reply(&format!("This task is already in OpenTodo: {}", escape(&task.title)), &task)
             }
-            Ok((Ensured::WouldCreate, _)) => plain(format!("Задача была бы добавлена в OpenTodo.{DRY_RUN_NOTE}")),
+            Ok((Ensured::WouldCreate, _)) => {
+                plain(format!("The task would have been added to OpenTodo.{DRY_RUN_NOTE}"))
+            }
             Err(report) => {
                 warn_failed(&connection, &report, "adding a task for a message failed");
                 if dead(&report) { self.reconnect_reply() } else { plain(ADD_FAILED.to_owned()) }
@@ -657,7 +659,7 @@ impl Commands {
             "a re-import made no progress in passes in a row; given up",
         );
         let text = match left {
-            Some(left) => format!("{REIMPORT_STOPPED} Осталось как было задач — {left}. {REIMPORT_AGAIN}"),
+            Some(left) => format!("{REIMPORT_STOPPED} Tasks left as they were: {left}. {REIMPORT_AGAIN}"),
             None => format!("{REIMPORT_STOPPED} {REIMPORT_AGAIN}"),
         };
         self.answer(slack_user, To::Dm, &plain(text)).await;
@@ -680,7 +682,7 @@ impl Commands {
         } else if fleet.dry_run() {
             let slack_user = &connection.slack_user_id;
             tracing::info!(%slack_user, task = %task_id, done, "dry run: would change a task");
-            plain(format!("Задача не изменена.{DRY_RUN_NOTE}"))
+            plain(format!("The task was not changed.{DRY_RUN_NOTE}"))
         } else {
             self.change_task(&connection, &mut person, done, task_id).await
         };
@@ -702,9 +704,7 @@ impl Commands {
             let patched = sides.opentodo.patch_task(task_id, &patch).await;
             patched.map(|task| {
                 let open = vec![self.open_button(&task.id)];
-                Reply {
-                    text: format!("Выполнено: {}", escape(&task.title)), buttons: open, replace_original: true
-                }
+                Reply { text: format!("Done: {}", escape(&task.title)), buttons: open, replace_original: true }
             })
         } else {
             let deleted = sides.opentodo.delete_task(task_id).await;
@@ -862,19 +862,18 @@ impl Commands {
     /// The summary of a full pass.
     fn summary(&self, outcome: Outcome) -> String {
         let Outcome { created, to_slack, to_opentodo, skipped: _, failed, postponed, reworded } = outcome;
-        let mut text = format!(
-            "Сверено: новых задач — {created}, отправлено в Slack — {to_slack}, обновлено в OpenTodo — {to_opentodo}"
-        );
+        let mut text =
+            format!("Synced. New tasks: {created}, sent to Slack: {to_slack}, updated in OpenTodo: {to_opentodo}");
         if reworded > 0 {
-            text.push_str(&format!(", переписано — {reworded}"));
+            text.push_str(&format!(", rewritten: {reworded}"));
         }
         if failed > 0 {
-            text.push_str(&format!(", не удалось — {failed}"));
+            text.push_str(&format!(", failed: {failed}"));
         }
         text.push('.');
         if postponed > 0 {
             text.push_str(&format!(
-                " Отложено сообщений — {postponed}: Slack ограничивает число запросов. Продолжу сам через минуту."
+                " Messages put off: {postponed}. Slack limits the number of requests. I will continue in a minute."
             ));
         }
         if self.inner.fleet.dry_run() {
@@ -895,15 +894,15 @@ impl Commands {
     fn task_reply(&self, text: &str, task: &Task) -> Reply {
         let mut buttons = vec![self.open_button(&task.id)];
         if task.completed_at.is_none() {
-            buttons.push(action("Выполнено", TASK_DONE, &task.id));
+            buttons.push(action("Done", TASK_DONE, &task.id));
         }
-        buttons.push(action("Убрать", TASK_REMOVE, &task.id));
+        buttons.push(action("Remove", TASK_REMOVE, &task.id));
         Reply { text: text.to_owned(), buttons, replace_original: false }
     }
 
     fn open_button(&self, task_id: &str) -> ReplyButton {
         ReplyButton {
-            text: "Открыть".to_owned(),
+            text: "Open".to_owned(),
             action_id: OPEN_TASK.to_owned(),
             value: String::new(),
             url: Some(task_url(&self.inner.origin, task_id)),
@@ -935,7 +934,7 @@ fn action(text: &str, action_id: &str, value: &str) -> ReplyButton {
 
 fn wait_reply(left: Duration) -> Reply {
     let seconds = left.as_secs().saturating_add(u64::from(left.subsec_nanos() > 0)).max(1);
-    plain(format!("Сверка была только что. Повторите через {seconds} с."))
+    plain(format!("A sync just ran. Try again in {seconds} s."))
 }
 
 /// Whether a pass failed for a reason that may pass: anything but a dead token or a pass done.

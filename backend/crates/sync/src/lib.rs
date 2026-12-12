@@ -43,7 +43,7 @@ const ORIGIN_PROVIDER: &str = "slack";
 /// The title of a task whose to-do has none.
 const UNTITLED: &str = "Slack to-do";
 /// The text of the link that opens a saved message in Slack.
-const OPEN_IN_SLACK: &str = "Открыть в Slack";
+const OPEN_IN_SLACK: &str = "Open in Slack";
 /// The source of a message Slack told nothing about.
 static NO_SOURCE: Source = Source { author: None, channel: None };
 

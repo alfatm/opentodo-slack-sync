@@ -258,7 +258,7 @@ async fn a_new_message_todo_gets_a_task_that_says_who_wrote_it_and_where() -> er
     rig.commands.handle(sync_all("U1")).await;
     be::eq!(rig.titles(), vec!["2023.11.14 · #general · Ann: Call Bob", "2023.11.14 · #general · Jira: Call Ann"])?;
     let description = rig.world().tasks.first().and_then(|task| task.get("description").cloned());
-    let link = "[Открыть в Slack](https://x.slack.com/archives/C1/p1700000000000100)";
+    let link = "[Open in Slack](https://x.slack.com/archives/C1/p1700000000000100)";
     be::eq!(description, Some(json!(format!("{link}\n\n2023.11.14 · #general · Ann\n\nCall Bob"))))?;
     be::len!(rig.slack_calls("conversations.info"), 1)?;
     be::eq!(sample(&rig.metrics, "todosync_passes_total{end=\"done\"}")?, Some("1".to_owned()))?;
@@ -323,8 +323,8 @@ async fn a_limited_lookup_puts_the_rest_of_the_message_todos_off() -> erris::Res
     be::eq!(
         dm_texts(&rig),
         vec![
-            "Сверено: новых задач — 2, отправлено в Slack — 0, обновлено в OpenTodo — 0. Отложено сообщений — 2: Slack \
-             ограничивает число запросов. Продолжу сам через минуту."
+            "Synced. New tasks: 2, sent to Slack: 0, updated in OpenTodo: 0. Messages put off: 2. Slack limits the \
+             number of requests. I will continue in a minute."
                 .to_owned()
         ]
     )?;
@@ -342,7 +342,7 @@ async fn a_limited_lookup_puts_the_rest_of_the_message_todos_off() -> erris::Res
     )?;
     be::eq!(
         dm_texts(&rig).last().cloned(),
-        Some("Сверено: новых задач — 2, отправлено в Slack — 0, обновлено в OpenTodo — 0.".to_owned())
+        Some("Synced. New tasks: 2, sent to Slack: 0, updated in OpenTodo: 0.".to_owned())
     )?;
     Ok(())
 }
@@ -440,7 +440,7 @@ fn stamp(n: usize) -> String {
 /// words it with the web link: the body OpenTodo receives.
 fn reworded(ts: &str) -> Value {
     let header = "2023.11.14 · #general · Jira";
-    let link = format!("[Открыть в Slack]({})", crate::test_rig::permalink("C1", ts));
+    let link = format!("[Open in Slack]({})", crate::test_rig::permalink("C1", ts));
     json!({
         "title": format!("{header}: Call Bob"),
         "description": format!("{link}\n\n{header}\n\nCall Bob"),
@@ -489,7 +489,7 @@ async fn a_reimport_rewrites_old_tasks_and_leaves_right_ones_alone() -> erris::R
     be::eq!(rig.rewrites(), want)?;
     be::eq!(
         dm_texts(&rig),
-        vec!["Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 3.".to_owned()]
+        vec!["Synced. New tasks: 0, sent to Slack: 0, updated in OpenTodo: 0, rewritten: 3.".to_owned()]
     )?;
     Ok(())
 }
@@ -513,8 +513,8 @@ async fn a_reimport_goes_in_portions_within_the_lookups_budget() -> erris::Resul
     be::eq!(
         dm_texts(&rig),
         vec![format!(
-            "Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — {cap}. Отложено \
-             сообщений — 2: Slack ограничивает число запросов. Продолжу сам через минуту."
+            "Synced. New tasks: 0, sent to Slack: 0, updated in OpenTodo: 0, rewritten: {cap}. Messages put off: 2. \
+             Slack limits the number of requests. I will continue in a minute."
         )]
     )?;
 
@@ -565,8 +565,8 @@ async fn creations_come_first_and_a_limit_puts_the_reimport_off() -> erris::Resu
     be::eq!(
         dm_texts(&shared),
         vec![format!(
-            "Сверено: новых задач — {}, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 1. Отложено \
-             сообщений — 1: Slack ограничивает число запросов. Продолжу сам через минуту.",
+            "Synced. New tasks: {}, sent to Slack: 0, updated in OpenTodo: 0, rewritten: 1. Messages put off: 1. \
+             Slack limits the number of requests. I will continue in a minute.",
             cap - 1
         )]
     )?;
@@ -585,7 +585,7 @@ async fn creations_come_first_and_a_limit_puts_the_reimport_off() -> erris::Resu
     let plain = json!({ "title": "Write the report", "description": "", "project_id": null, "section_id": null });
     be::eq!(limited.rewrites(), vec![("k9".to_owned(), plain)])?;
     let summary = dm_texts(&limited).last().cloned().unwrap_or_default();
-    be::contains!(summary, "переписано — 1. Отложено сообщений — 2")?;
+    be::contains!(summary, "rewritten: 1. Messages put off: 2")?;
     Ok(())
 }
 
@@ -632,9 +632,9 @@ async fn a_reimport_touches_only_open_paired_tasks_of_those_who_asked() -> erris
     let patches = requests(&dry.opentodo).iter().filter(|seen| seen.method == reqwest::Method::PATCH).count();
     be::eq!(patches, 0)?;
     let summary = dm_texts(&dry).last().cloned().unwrap_or_default();
-    be::contains!(summary, "новых задач — 1,")?;
-    be::contains!(summary, "переписано — 1.")?;
-    be::contains!(summary, "Пробный запуск")?;
+    be::contains!(summary, "New tasks: 1,")?;
+    be::contains!(summary, "rewritten: 1.")?;
+    be::contains!(summary, "Dry run")?;
     be::eq!(sample(&dry.metrics, "todosync_passes_total{end=\"done\"}")?, Some("1".to_owned()))?;
     for series in ["tasks_created", "tasks_updated", "tasks_reworded", "todos_updated"] {
         be::eq!(sample(&dry.metrics, &format!("todosync_{series}_total"))?, Some("0".to_owned()), "{series}")?;
@@ -660,7 +660,7 @@ async fn a_failed_rewrite_is_tried_again_in_the_next_pass() -> erris::Result<()>
     be::len!(rig.rewrites(), 1)?;
     be::eq!(
         dm_texts(&rig),
-        vec!["Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, не удалось — 1.".to_owned()]
+        vec!["Synced. New tasks: 0, sent to Slack: 0, updated in OpenTodo: 0, failed: 1.".to_owned()]
     )?;
 
     rig.world().task_refusal = None;
@@ -670,7 +670,7 @@ async fn a_failed_rewrite_is_tried_again_in_the_next_pass() -> erris::Result<()>
     be::eq!(title, Some(json!("Call Bob")))?;
     be::eq!(
         dm_texts(&rig).last().cloned(),
-        Some("Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 1.".to_owned())
+        Some("Synced. New tasks: 0, sent to Slack: 0, updated in OpenTodo: 0, rewritten: 1.".to_owned())
     )?;
     {
         let mut world = rig.world();
@@ -700,7 +700,7 @@ async fn a_failed_lookup_leaves_the_task_to_a_later_reimport_pass() -> erris::Re
     be::eq!(kept.get("title"), Some(&json!("Slack: Call Bob")))?;
     be::eq!(kept.get("description"), Some(&json!("from Slack")))?;
     let summary = dm_texts(&rig).last().cloned().unwrap_or_default();
-    be::contains!(summary, "переписано — 2. Отложено сообщений — 1")?;
+    be::contains!(summary, "rewritten: 2. Messages put off: 1")?;
 
     rig.world().broken.clear();
     rig.commands.handle(sync_all("U1")).await;
@@ -731,7 +731,7 @@ async fn a_refusal_to_name_the_author_does_not_hold_the_reimport() -> erris::Res
     rig.ask_reimport("U1").await;
     let without_author = |ts: &str| {
         let header = "2023.11.14 · #general";
-        let link = format!("[Открыть в Slack]({})", crate::test_rig::permalink("C1", ts));
+        let link = format!("[Open in Slack]({})", crate::test_rig::permalink("C1", ts));
         json!({
             "title": format!("{header}: Call Bob"),
             "description": format!("{link}\n\n{header}\n\nCall Bob"),
@@ -744,7 +744,7 @@ async fn a_refusal_to_name_the_author_does_not_hold_the_reimport() -> erris::Res
     be::sure!(rig.fleet.person(connection.id).await.reimport.is_none(), "the re-import outlived its one pass")?;
     be::eq!(
         dm_texts(&rig),
-        vec!["Сверено: новых задач — 0, отправлено в Slack — 0, обновлено в OpenTodo — 0, переписано — 2.".to_owned()]
+        vec!["Synced. New tasks: 0, sent to Slack: 0, updated in OpenTodo: 0, rewritten: 2.".to_owned()]
     )?;
 
     let broken = crate::test_rig::rig(Duration::ZERO).await?;
@@ -754,7 +754,7 @@ async fn a_refusal_to_name_the_author_does_not_hold_the_reimport() -> erris::Res
     be::empty!(broken.rewrites())?;
     be::sure!(broken.fleet.person(connection.id).await.reimport.is_some(), "a server error ended the re-import")?;
     let summary = dm_texts(&broken).last().cloned().unwrap_or_default();
-    be::contains!(summary, "Отложено сообщений — 1")?;
+    be::contains!(summary, "Messages put off: 1")?;
     Ok(())
 }
 
@@ -808,16 +808,16 @@ async fn a_reimport_without_progress_is_given_up_after_three_passes() -> erris::
     rig.ask_reimport("U1").await;
     rig.commands.handle(sync_all("U1")).await;
     be::sure!(rig.fleet.person(connection.id).await.reimport.is_some(), "given up after two passes")?;
-    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("Переимпорт")), "told after two passes")?;
+    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("The re-import")), "told after two passes")?;
     rig.commands.handle(sync_all("U1")).await;
     be::len!(rig.rewrites(), 3)?;
     be::sure!(rig.fleet.person(connection.id).await.reimport.is_none(), "the mark outlived three idle passes")?;
-    let stopped: Vec<String> = dm_texts(&rig).into_iter().filter(|text| text.contains("Переимпорт")).collect();
+    let stopped: Vec<String> = dm_texts(&rig).into_iter().filter(|text| text.contains("The re-import")).collect();
     be::eq!(
         stopped,
         vec![
-            "Переимпорт задач остановлен: несколько сверок подряд не смогли его продвинуть. Осталось как было задач — \
-             1. Чтобы попробовать снова, нажмите «Переимпортировать задачи» на вкладке Home."
+            "The re-import of tasks stopped: several syncs in a row could not move it forward. Tasks left as they \
+             were: 1. To try again, press \"Re-import tasks\" on the Home tab."
                 .to_owned()
         ]
     )?;
@@ -842,10 +842,10 @@ async fn a_reimport_given_up_unread_names_no_count() -> erris::Result<()> {
     rig.ask_reimport("U1").await;
     rig.commands.handle(sync_all("U1")).await;
     rig.commands.handle(sync_all("U1")).await;
-    let unnumbered = "Переимпорт задач остановлен: несколько сверок подряд не смогли его продвинуть. Чтобы попробовать \
-                      снова, нажмите «Переимпортировать задачи» на вкладке Home.";
+    let unnumbered = "The re-import of tasks stopped: several syncs in a row could not move it forward. To try \
+                      again, press \"Re-import tasks\" on the Home tab.";
     let stopped = |rig: &Rig| -> Vec<String> {
-        dm_texts(rig).into_iter().filter(|text| text.starts_with("Переимпорт")).collect()
+        dm_texts(rig).into_iter().filter(|text| text.starts_with("The re-import")).collect()
     };
     be::eq!(stopped(&rig), vec![unnumbered.to_owned()])?;
 
@@ -882,7 +882,7 @@ async fn passes_that_wait_behind_new_tasks_are_not_idle() -> erris::Result<()> {
     be::eq!(rig.histories(), vec![stamp(100); 3])?;
     be::empty!(rig.rewrites())?;
     be::sure!(rig.fleet.person(connection.id).await.reimport.is_some(), "waiting passes gave the re-import up")?;
-    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("Переимпорт")), "told it was given up")?;
+    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("The re-import")), "told it was given up")?;
 
     rig.world().limited.clear();
     rig.commands.handle(sync_all("U1")).await;
@@ -959,7 +959,7 @@ async fn a_delayed_pass_that_cannot_read_the_connection_counts_as_idle() -> erri
     be::sure!(given_up, "the re-import outlived three passes without progress")?;
     be::sure!(asked.elapsed() >= Duration::from_millis(1500), "the next pass did not wait a continuation")?;
     be::len!(rig.rewrites(), 1)?;
-    let stopped = dm_texts(&rig).into_iter().filter(|text| text.contains("Переимпорт задач остановлен")).count();
+    let stopped = dm_texts(&rig).into_iter().filter(|text| text.contains("The re-import of tasks stopped")).count();
     be::eq!(stopped, 1)?;
     Ok(())
 }
@@ -981,6 +981,6 @@ async fn a_replaced_connection_ends_its_reimport() -> erris::Result<()> {
     .await;
     be::sure!(ended, "the re-import of a replaced connection was kept")?;
     be::len!(rig.rewrites(), 1)?;
-    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("Переимпорт")), "told about a reconnect")?;
+    be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("The re-import")), "told about a reconnect")?;
     Ok(())
 }
