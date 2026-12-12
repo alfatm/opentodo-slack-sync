@@ -11,8 +11,11 @@ use jiff::Timestamp;
 use model::SlackTodo;
 use slack::{Author, Channel, Lookup};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, PoisonError};
-use sync::{Context, Memory, PairChange, Plan, Source};
+use std::sync::{Arc, LazyLock, PoisonError};
+use sync::{Context, Memory, PairChange, Plan, Source, Template};
+
+/// The wording every task of a message is made with.
+pub static TEMPLATE: LazyLock<Template> = LazyLock::new(Template::standard);
 
 pub struct Sides {
     pub slack: slack::Client,
@@ -186,6 +189,7 @@ impl Sides {
             team_id: &self.team_id,
             sources,
             app_links: self.app_links,
+            template: &TEMPLATE,
         }
     }
 

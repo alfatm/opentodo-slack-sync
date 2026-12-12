@@ -24,8 +24,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 mod lib_tests;
+mod template;
+#[cfg(test)]
+mod template_tests;
 mod text;
 
+use template::Values;
+pub use template::{Template, TemplateError};
 pub use text::mentioned_users;
 
 /// The origin `kind` and `provider` of a task this service created.
@@ -69,6 +74,8 @@ pub struct Context<'a> {
     /// Whether OpenTodo opens this person's links into the Slack app; otherwise a task links to the message's web
     /// address.
     pub app_links: bool,
+    /// How the person's tasks of messages are worded.
+    pub template: &'a Template,
 }
 
 /// What Slack told about the message a task is made from, beyond its text. A `None` is a part Slack did not give;
@@ -89,6 +96,8 @@ pub struct Wording<'a> {
     /// The zone the message's time is written in.
     pub tz: &'a TimeZone,
     pub app_links: bool,
+    /// How the task of a message is worded; a to-do typed by hand is worded without it.
+    pub template: &'a Template,
 }
 
 /// The changes of one pass and what it left alone on doubt.
@@ -263,7 +272,13 @@ fn create(todo: &SlackTodo, ctx: &Context<'_>, out: &mut Plan) {
     let s_due = slack_due(todo);
     let message = message_of(todo.channel_id.as_deref(), todo.message_ts.as_deref());
     let source = message.and_then(|(channel, ts)| ctx.sources.get(&message_key(channel, ts))).unwrap_or(&NO_SOURCE);
-    let wording = Wording { team_id: ctx.team_id, names: ctx.names, tz: ctx.tz, app_links: ctx.app_links };
+    let wording = Wording {
+        team_id: ctx.team_id,
+        names: ctx.names,
+        tz: ctx.tz,
+        app_links: ctx.app_links,
+        template: ctx.template,
+    };
     let (title, description) = words(&todo.title, message, todo.permalink.as_deref(), source, &wording);
     // A due jiff cannot hold is left off the task; the memory keeps Slack's value, so later passes leave the due
     // alone instead of clearing it in Slack.
@@ -408,9 +423,7 @@ fn todo_message_key(todo: &SlackTodo) -> Option<String> {
 /// when there is no text).
 ///
 /// For a to-do typed by hand (`message` is `None`) the title is the short text and the description the full text
-/// when the title does not say it all. For a message the title is `{header}: {short text}` and the description the
-/// link, the header and the full text, each that exists, apart by an empty line; the header is the message's date,
-/// channel and author, each that exists, joined by ` · `.
+/// when the title does not say it all. A message is worded by the template of `wording`.
 fn words(
     raw: &str,
     message: Option<(&str, &str)>,
@@ -427,17 +440,19 @@ fn words(
     };
     let date = message_date(message_ts, wording.tz);
     let (channel, author) = (present(source.channel.as_deref()), present(source.author.as_deref()));
-    let parts = [date.as_deref(), channel.as_deref(), author.as_deref()];
-    let header = parts.into_iter().flatten().collect::<Vec<&str>>().join(" · ");
-    let title = if header.is_empty() { short.to_owned() } else { format!("{header}: {short}") };
     let link = if wording.app_links {
         Some(app_link(wording.team_id, channel_id, message_ts))
     } else {
         permalink.map(web_link)
     };
-    let blocks = [link.as_deref(), Some(header.as_str()).filter(|header| !header.is_empty()), full];
-    let description = blocks.into_iter().flatten().collect::<Vec<&str>>().join("\n\n");
-    (title, Some(description).filter(|description| !description.is_empty()))
+    wording.template.render(&Values {
+        date: date.as_deref(),
+        channel: channel.as_deref(),
+        author: author.as_deref(),
+        short_text: short,
+        text: full,
+        link: link.as_deref(),
+    })
 }
 
 /// A part of a message's source that says something, on one line: a bot posts under any name it likes, and a line

@@ -27,7 +27,7 @@
 //!   title.
 
 use crate::fleet::{Fleet, PassEnd, Person};
-use crate::pass::Outcome;
+use crate::pass::{Outcome, TEMPLATE};
 use crate::web::BASE;
 use erris::prelude::*;
 use model::{Task, TaskPatch};
@@ -521,6 +521,7 @@ impl Commands {
             names: &names,
             tz: &sides.zone.tz,
             app_links: sides.app_links,
+            template: &TEMPLATE,
         };
         let new = sync::task_for_message(&saved, &wording);
         if fleet.dry_run() {

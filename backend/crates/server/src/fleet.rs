@@ -20,7 +20,7 @@
 //!   included, so a long round does not read as a stalled loop.
 
 use crate::config::Zone;
-use crate::pass::{Labels, Names, Outcome, Remembered, Sides};
+use crate::pass::{Labels, Names, Outcome, Remembered, Sides, TEMPLATE};
 use erris::prelude::*;
 use jiff::Timestamp;
 use model::TodoUpdate;
@@ -411,6 +411,7 @@ impl Fleet {
             team_id: &connection.slack_team_id,
             sources: &sources,
             app_links: connection.app_links,
+            template: &TEMPLATE,
         };
         let changes = sync::push(&tasks, &paired, &ctx);
         // A to-do whose task no longer asks for anything was changed again since Slack refused it: whatever it asks
