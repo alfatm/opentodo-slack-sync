@@ -11,7 +11,7 @@ Turns Slack messages into [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) ta
 | saves a message (the flag "Save for later") | the same task, without a reply |
 | **Sync** in a message's menu | the message gets its task if it has none, then their to-dos and tasks are brought in step |
 | **Sync all** among the global shortcuts | their to-dos and tasks are brought in step; the bot writes a summary |
-| completes, reschedules or trashes a task in OpenTodo | its to-do in Slack follows within a minute |
+| completes, reschedules or trashes a task in OpenTodo | its to-do in Slack follows within seconds; within a minute when `HOOKS_URL` is unset |
 | completes or reschedules a to-do in Slack | nothing until **Sync** or **Sync all** |
 
 To get there, a person connects once: the bot writes to them after their first sign-in to OpenTodo, with a button
@@ -47,9 +47,12 @@ so.
   So a new task comes from a command or from that event, and what is done to a to-do in Slack afterwards reaches
   OpenTodo on **Sync**. This is also how the Slack apps of other task managers work: a message shortcut, not a
   mirror.
-- **OpenTodo is watched, cheaply.** It is this service's neighbour and has no such limit: every minute the tasks of
-  each person with paired to-dos are read and compared with the memory, and Slack hears only of what changed.
-- **Commands arrive over Socket Mode**: one outbound WebSocket, so nothing of the service is public.
+- **OpenTodo wakes the service per change.** Each connected person has an OpenTodo webhook, and a change of one of
+  their tasks reaches Slack seconds later. Reading every task of every person each minute, as the service first did,
+  grows with people times tasks whether anything changed or not; a webhook costs one request per change. The old
+  watch stays as a rare safety net, see [OpenTodo's webhooks](#opentodos-webhooks).
+- **Commands arrive over Socket Mode**: one outbound WebSocket. The one public part of the service is the path
+  OpenTodo delivers to, on a listener of its own.
 - **One replica.** Two at once would each answer the same command and each send the same invitation, so a
   deployment stops the old pod before it starts the new.
 - **On doubt, nothing.** The service never deletes a task and never completes a to-do it is unsure about. A
@@ -173,7 +176,9 @@ connect again from the connect page.
 | `TIMEZONE` | `UTC` | the IANA zone a Slack due time is written in on a task, and a message's time in its title |
 | `DEFAULT_DUE_TIME` | `09:00` | the wall time a date-only task due stands for in Slack |
 | `SLACK_APP_TOKEN` | required | the app-level token (`xapp-…`, scope `connections:write`) of Socket Mode |
-| `OPENTODO_POLL_SECONDS` | `60` | seconds between two looks at OpenTodo, at least 10 |
+| `HOOKS_URL` | unset | the public address OpenTodo delivers each person's webhook to, e.g. `https://todo.example.com/api/slack-sync/hooks/opentodo`; unset or empty, no webhooks |
+| `HOOKS_LISTEN` | `0.0.0.0:8081` | the listener of the deliveries, bound only with `HOOKS_URL`; it serves the path of `HOOKS_URL` and nothing else |
+| `OPENTODO_POLL_SECONDS` | `900` with `HOOKS_URL`, `60` without | seconds between two rounds of the watch, at least 10 |
 | `SYNC_COOLDOWN_SECONDS` | `30` | the shortest time between two full passes of one person |
 | `DRY_RUN` | `false` | log what a pass, the watch and an invitation round would send, and send nothing; replies say so |
 | `LISTEN` | `0.0.0.0:8080` | |
@@ -189,6 +194,48 @@ connect again from the connect page.
 | `/readyz` | 503 before the first look at OpenTodo and once none has finished for three periods and four minutes |
 
 The reverse proxy in front of OpenTodo sends `/api/slack-sync/` to this service and everything else to OpenTodo.
+
+On `HOOKS_LISTEN`, only `POST` on the path of `HOOKS_URL` is served: every other path is 404, another method 405.
+
+## OpenTodo's webhooks
+
+With `HOOKS_URL` set, every connected person gets a webhook in their OpenTodo account for `task.updated`,
+`task.completed`, `task.reopened` and `task.deleted`, made when they connect. Each round of the watch checks it
+first: one OpenTodo switched off (it does after 20 failed deliveries) is switched on again, one the person deleted or
+one pointing elsewhere is made anew. Without `HOOKS_URL` the rounds delete the webhooks again.
+
+How a delivery is taken:
+
+| Delivery | Answer |
+|---|---|
+| the webhook id, timestamp or signature header missing, or a webhook no active connection owns | 401, empty |
+| a signature not made with that webhook's secret, a timestamp more than 5 minutes off | 401, empty |
+| signed, but not a delivery the service reads | 400 |
+| a delivery id among the last 2048 taken, or an event without a task (`ping`) | 204, nothing done |
+| more than 1024 deliveries waiting, the database away, or the service stopping | 503: OpenTodo sends it again |
+| anything else | 204 at once; the task is worked behind the answer |
+
+An unknown webhook and a bad signature get the same answer, so nothing tells an outsider which ids exist. The 5-minute
+window and the remembered ids keep a captured delivery from being played again.
+
+- **The task is read again.** OpenTodo delivers at least once and in no order: the copy of the task in a delivery
+  may be older than one already worked. So the service reads the task from OpenTodo as it is now and sends Slack
+  what that asks for, exactly as the watch would; a task without a to-do of this service costs nothing more.
+- **The watch is the safety net.** A delivery lost on the way (the service restarting, OpenTodo giving up after its
+  retries, a webhook switched off) is caught by the next round, which reads every paired task as before. With
+  webhooks it runs every 15 minutes; set `OPENTODO_POLL_SECONDS` to change that.
+- **At a stop**, deliveries waiting or in work get the same 25 seconds as the commands; the log says how many were
+  dropped after that, and the next round after the start carries them over.
+
+What an operator provides:
+
+- a public DNS name in `HOOKS_URL` and a route for exactly its path to `HOOKS_LISTEN`. OpenTodo refuses a webhook
+  whose address resolves to a private one, unless its owner allows private addresses for every account; the log
+  then says so once a round, with the address, and the watch carries the changes meanwhile;
+- nothing else on that route: the listener is separate so the address opened to the internet reaches no connect
+  page, whatever the ingress does.
+
+Without `HOOKS_URL` nothing listens on `HOOKS_LISTEN`, no webhook is made, and the watch looks every minute as before.
 
 ## First start
 
