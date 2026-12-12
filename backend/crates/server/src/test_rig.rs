@@ -98,12 +98,15 @@ pub fn todo(id: &str, status: &str, title: &str, message: Option<(&str, &str)>) 
     }
 }
 
-/// A task of this service's own whose origin names `origin_id`.
+/// A task of this service's own whose origin names `origin_id`; under a message's key it has the message's web
+/// address, as the service writes it.
 pub fn task(id: &str, title: &str, origin_id: &str, completed_at: Option<i64>) -> Value {
-    json!({
-        "id": id, "title": title, "created_at": 1, "completed_at": completed_at,
-        "origin": { "kind": "import", "provider": "slack", "id": origin_id }
-    })
+    let message = origin_id.strip_prefix("message:").and_then(|rest| rest.split_once(':'));
+    let mut origin = json!({ "kind": "import", "provider": "slack", "id": origin_id });
+    if let (Some((channel, ts)), Some(fields)) = (message, origin.as_object_mut()) {
+        fields.insert("url".to_owned(), json!(permalink(channel, ts)));
+    }
+    json!({ "id": id, "title": title, "created_at": 1, "completed_at": completed_at, "origin": origin })
 }
 
 /// `task` in a project, worded as an earlier version worded it: the title `Slack: <title>` and an old description.
@@ -278,7 +281,7 @@ fn opentodo_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
         return (StatusCode::NO_CONTENT, Value::Null);
     }
     if seen.method == Method::PATCH {
-        for field in ["completed_at", "title", "description", "project_id", "section_id"] {
+        for field in ["completed_at", "title", "description", "project_id", "section_id", "origin"] {
             if let Some(value) = seen.body.get(field) {
                 task.insert(field.to_owned(), value.clone());
             }
