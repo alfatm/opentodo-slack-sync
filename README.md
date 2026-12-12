@@ -437,11 +437,11 @@ the connect page again themselves.
 
 | In the Slack app | Change |
 |---|---|
-| App Home → Show Tabs | **Home Tab** on; the Messages tab stays as it is |
+| App Home → Show Tabs | **Home Tab** on; **Messages Tab** on, people allowed to send messages from it: the service's answers are direct messages, which Slack refuses while it is off |
 | Event Subscriptions → Subscribe to bot events | `app_home_opened` |
 
 Or paste the new [slack-app-manifest.yaml](slack-app-manifest.yaml). No scope changes: nobody connects again.
-Without these the tab stays empty, and everything else works as before.
+Without the Home tab and its event the tab stays empty, and everything else works as before.
 
 ## Development
 

@@ -13,10 +13,12 @@ features:
   bot_user:
     display_name: OpenTodo Sync
     always_online: false
-  # The Home tab shows the connection, the last tasks and the person's task template. The messages tab is left as it
-  # was.
+  # The Home tab shows the connection, the last tasks and the person's task template. The bot's answers arrive as
+  # direct messages, which Slack refuses (`messages_tab_disabled`) while the Messages tab is off.
   app_home:
     home_tab_enabled: true
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
   # The callback ids are what the service answers to.
   shortcuts:
     - name: Add to OpenTodo
