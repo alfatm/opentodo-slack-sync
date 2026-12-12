@@ -11,7 +11,6 @@
 //! | the Home tab opened (`app_home_opened`) | the tab is published ([`crate::home`]) |
 //! | Home button `home_sync_all` | what `sync_all` does, then the tab is published again |
 //! | Home button `reimport`, once confirmed | what `home_sync_all` does, starting a re-import first ([`Reimport`]) |
-//! | Home button `task_done` | the task is completed and the tab is published again; no reply |
 //! | Home button `task_template` | the template window opens, filled with the person's texts or the standard ones |
 //! | window `task_template` submitted | checked at once; stored, or removed when cleared or standard; tab published |
 //!
@@ -220,10 +219,9 @@ impl Commands {
                     other => tracing::debug!(callback_id = other, slack_user = %user_id, "an unknown global shortcut"),
                 }
             }
-            Incoming::Button { action_id, value, user_id, team_id, response_url, trigger_id, on_home } => {
+            Incoming::Button { action_id, value, user_id, team_id, response_url, trigger_id, on_home: _ } => {
                 let asker = Who { user: &user_id, team: &team_id };
                 match action_id.as_str() {
-                    TASK_DONE if on_home => self.home_done(asker, &value).await,
                     TASK_DONE | TASK_REMOVE => {
                         self.button(asker, action_id == TASK_DONE, &value, response_url.as_deref()).await;
                     }
@@ -284,8 +282,7 @@ impl Commands {
         }
     }
 
-    /// The Home tab of a connected person. Tasks that cannot be listed are one line of it; a dead token is the
-    /// "connect again" tab instead.
+    /// The Home tab of a connected person.
     async fn home_view(&self, connection: &Connection) -> serde_json::Value {
         let read = self.inner.store.template(&connection.slack_team_id, &connection.slack_user_id).await;
         let stored = match read {
@@ -313,17 +310,6 @@ impl Commands {
                 return home::not_connected(LOOKUP_FAILED, &self.inner.origin);
             }
         };
-        let listed = sides.opentodo.list_tasks().await;
-        let tasks = match listed {
-            Ok(tasks) => Some(tasks),
-            Err(report) => {
-                warn_failed(connection, &report, "the tasks could not be listed for the Home tab");
-                if opentodo::dead_token(&report) {
-                    return home::not_connected(RECONNECT, &self.inner.origin);
-                }
-                None
-            }
-        };
         let tz = sides.zone.tz.clone();
         drop(person);
         let summary = last_done.map(|done| self.summary(done.outcome));
@@ -331,31 +317,10 @@ impl Commands {
             origin: &self.inner.origin,
             tz: &tz,
             last_pass: last_done.zip(summary.as_deref()).map(|(done, summary)| (done.at, summary)),
-            tasks: tasks.as_deref().map_or(home::Listed::Failed, home::Listed::Tasks),
             template: shown,
             example: &home::example(&template, &tz),
         };
         home::connected(&page)
-    }
-
-    /// `task_done` on the Home tab: the task is completed with the person's own token and the tab is published again;
-    /// nothing is replied. A failure is a warning and the tab shows the task still open.
-    async fn home_done(&self, asker: Who<'_>, task_id: &str) {
-        let asked = self.asker(asker.user, Some(asker.team)).await;
-        if let Asker::Connected(connection) = asked {
-            let fleet = &self.inner.fleet;
-            let mut person = fleet.person(connection.id).await;
-            if task_id.is_empty() {
-                tracing::warn!(slack_user = %asker.user, "a Home button named no task; nothing was done");
-            } else if fleet.dry_run() {
-                let slack_user = &connection.slack_user_id;
-                tracing::info!(%slack_user, task = %task_id, "dry run: would complete a task");
-            } else {
-                // The reply is for a message; on the Home tab the published tab is the answer.
-                let _reply = self.change_task(&connection, &mut person, true, task_id).await;
-            }
-        }
-        self.publish_home(asker).await;
     }
 
     /// Opens the template window with the click's `trigger_id`, filled with the person's texts, or the standard ones

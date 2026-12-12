@@ -1,15 +1,13 @@
 //! The app's Home tab and the window of the task template, as Block Kit JSON, and the check of a submitted template.
 //! Pure: everything shown comes from the arguments, so the views are tested without Slack.
 //!
-//! - Slack takes at most 100 blocks in a Home view and 3000 characters in a section's text: a task's title and a
-//!   template's text are cut for display (never the stored value), each to a budget that keeps its section within
-//!   the limit.
-//! - The texts a person typed and the task titles are escaped for `mrkdwn`.
+//! - Slack takes at most 3000 characters in a section's text: a template's text is cut for display (never the stored
+//!   value), to a budget that keeps its section within the limit.
+//! - The texts a person typed are escaped for `mrkdwn`.
 
-use crate::commands::{connect_url, escape, task_url};
+use crate::commands::{connect_url, escape};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, civil};
-use model::Task;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use sync::{SavedMessage, Source, Template, TemplateError, Wording};
@@ -31,8 +29,6 @@ pub const TITLE: &str = "title";
 /// The `block_id` and `action_id` of the window's description input.
 pub const DESCRIPTION: &str = "description";
 
-/// The newest tasks the Home tab lists.
-pub const RECENT_TASKS: usize = 5;
 /// The longest template sources the service takes, in characters; `sync::Template::parse` holds the same limits.
 const TITLE_LIMIT: usize = 300;
 const DESCRIPTION_LIMIT: usize = 2000;
@@ -66,17 +62,10 @@ pub struct Page<'a> {
     pub tz: &'a TimeZone,
     /// When the last full pass of this process ended, and its summary as Sync all words it.
     pub last_pass: Option<(Timestamp, &'a str)>,
-    pub tasks: Listed<'a>,
     /// The person's template sources; `None` is the standard template.
     pub template: Shown<'a>,
     /// The template rendered on the sample message ([`example`]).
     pub example: &'a (String, Option<String>),
-}
-
-/// The person's tasks, as far as OpenTodo could list them.
-pub enum Listed<'a> {
-    Tasks(&'a [Task]),
-    Failed,
 }
 
 /// The person's template, as far as the store could read it.
@@ -122,35 +111,14 @@ pub fn connected(page: &Page<'_>) -> Value {
             "type": "actions",
             "elements": [
                 action_button("Sync all", SYNC_ALL, ""),
-                link_button("Open OpenTodo", OPEN_OPENTODO, page.origin),
+                link_button("Go to OpenTodo", OPEN_OPENTODO, page.origin),
                 link_button("Connect again", crate::commands::CONNECT, &connect_url(page.origin)),
                 action_button("Task template", TASK_TEMPLATE, ""),
                 reimport_button(),
             ],
         }),
         json!({ "type": "divider" }),
-        section("*Recent tasks*"),
     ];
-    match page.tasks {
-        Listed::Failed => blocks.push(section("Could not load the tasks. Try again later.")),
-        Listed::Tasks(tasks) => {
-            let recent = recent(tasks);
-            if recent.is_empty() {
-                blocks.push(section("No tasks from Slack yet."));
-            }
-            for task in recent {
-                blocks.push(section(&fit(&task.title, 1000)));
-                blocks.push(json!({
-                    "type": "actions",
-                    "elements": [
-                        link_button("Open", crate::commands::OPEN_TASK, &task_url(page.origin, &task.id)),
-                        action_button("Done", crate::commands::TASK_DONE, &task.id),
-                    ],
-                }));
-            }
-        }
-    }
-    blocks.push(json!({ "type": "divider" }));
     match page.template {
         Shown::Standard => blocks.push(section("*Your template*\nStandard")),
         Shown::Unreadable => blocks.push(section("*Your template*\nCould not read it. Try again later.")),
@@ -168,19 +136,6 @@ pub fn connected(page: &Page<'_>) -> Value {
     blocks.push(json!({ "type": "divider" }));
     blocks.push(section(HOW_TO));
     json!({ "type": "home", "blocks": blocks })
-}
-
-/// The tasks the Home tab lists: this service's own (origin provider `slack`), neither completed nor in the Trash,
-/// the newest first, at most [`RECENT_TASKS`].
-pub fn recent(tasks: &[Task]) -> Vec<&Task> {
-    let mut live: Vec<&Task> = tasks
-        .iter()
-        .filter(|task| task.completed_at.is_none() && task.deleted_at.is_none())
-        .filter(|task| task.origin.as_ref().is_some_and(|origin| origin.provider.as_deref() == Some("slack")))
-        .collect();
-    live.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
-    live.truncate(RECENT_TASKS);
-    live
 }
 
 /// `template` rendered on the sample message: written by Ann in #general on 2026.12.12 (in `tz`), its link the one

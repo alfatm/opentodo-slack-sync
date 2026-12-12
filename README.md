@@ -13,7 +13,7 @@ Turns Slack messages into [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) ta
 | **Sync all** among the global shortcuts | their to-dos and tasks are brought in step; the bot writes a summary |
 | completes, reschedules or trashes a task in OpenTodo | its to-do in Slack follows within seconds; within a minute when `HOOKS_URL` is unset |
 | completes or reschedules a to-do in Slack | nothing until **Sync** or **Sync all** |
-| opens the app's **Home** tab | their connection, last tasks and task template, see [The Home tab](#the-home-tab) |
+| opens the app's **Home** tab | their connection and task template, see [The Home tab](#the-home-tab) |
 | **Re-import tasks** on the Home tab, and confirms | their open tasks from Slack get today's wording and move to the Inbox, see [Re-import](#re-import) |
 
 To get there, a person connects once: the bot writes to them after their first sign-in to OpenTodo, with a button
@@ -110,19 +110,16 @@ The app's **Home** tab in Slack is drawn again each time the person opens it, an
 | The person | The tab shows |
 |---|---|
 | not connected, or acting from another workspace | what the app does and **Connect**, the link to the connect page |
-| whose token stopped working | that the connection stopped working, and **Connect** |
 | connected | the parts below |
 
 | Part | What it holds |
 |---|---|
 | Status | **Connected.**, and once this process has run a full pass for them, its time (`YYYY.MM.DD HH:MM` in `TIMEZONE`) and the summary **Sync all** writes. Kept in memory: after a restart the line is gone until the next pass |
-| Buttons | **Sync all**: what the shortcut does, its answers still by direct message; **Open OpenTodo**; **Connect again**, the connect page; **Task template**, the template window; **Re-import tasks**, after Slack's confirm dialog: **Sync all** that starts a [re-import](#re-import) |
-| Recent tasks | the five newest open tasks this service made (not completed, not in the Trash), each with **Open** and **Done**; "No tasks from Slack yet." when there are none, one line saying so when OpenTodo cannot list them |
+| Buttons | **Sync all**: what the shortcut does, its answers still by direct message; **Go to OpenTodo**; **Connect again**, the connect page; **Task template**, the template window; **Re-import tasks**, after Slack's confirm dialog: **Sync all** that starts a [re-import](#re-import) |
 | Your template | the person's title and description texts, or "Standard", and the template rendered on a sample message |
 | How to use | the two message shortcuts, **Sync all** and a saved message |
 
-Long titles and template texts are cut for display only: Slack takes at most 3000 characters in a section and 100
-blocks in a tab.
+Long template texts are cut for display only: Slack takes at most 3000 characters in a section.
 
 ## How a task is worded
 

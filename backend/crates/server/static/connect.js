@@ -123,7 +123,7 @@ function confirmButton() {
       if (refused) {
         show(
           paragraph('This OpenTodo account is not linked to sign-in through a provider. Sign in to OpenTodo again and open this page within 10 minutes.'),
-          link('/', 'Open OpenTodo'),
+          link('/', 'Go to OpenTodo'),
         );
         return;
       }

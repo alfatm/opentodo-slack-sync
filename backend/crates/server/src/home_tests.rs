@@ -2,7 +2,7 @@
 //! do with them against the stand-ins and a store of its own (`just test-db`).
 
 use crate::commands::Commands;
-use crate::home::{self, Listed, Page, Shown, Submitted};
+use crate::home::{self, Page, Shown, Submitted};
 use crate::socket::{AnswerView, dispatch};
 use crate::test_rig::{ORIGIN, Rig, button, old_task, rig, task, text, todo, until};
 use crate::test_support::requests;
@@ -11,7 +11,6 @@ use erris::be;
 use erris::prelude::*;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use model::{Origin, Task};
 use serde_json::{Value, json};
 use slack::Incoming;
 use std::collections::BTreeMap;
@@ -21,7 +20,6 @@ use sync::Template;
 
 const LONG: Duration = Duration::from_secs(3600);
 const CONNECT_URL: &str = "https://todo.example.com/api/slack-sync/connect";
-const NONE_YET: &str = "No tasks from Slack yet.";
 const STANDARD_EXAMPLE_TITLE: &str = "2026.12.12 · #general · Ann: Call Bob";
 const STANDARD_EXAMPLE_DESCRIPTION: &str = "[Open in Slack](slack://channel?team=T0SAMPLE&id=C0SAMPLE&message=\
                                             1797076800.000100)\n\n2026.12.12 · #general · Ann\n\nCall Bob\n\
@@ -57,40 +55,26 @@ fn sections(view: &Value) -> Vec<String> {
         .collect()
 }
 
-fn a_task(id: &str, created_at: i64, provider: Option<&str>) -> Task {
-    Task {
-        id: id.to_owned(),
-        title: format!("Task {id}"),
-        description: None,
-        project_id: None,
-        due: None,
-        completed_at: None,
-        deleted_at: None,
-        created_at,
-        origin: provider.map(|provider| {
-            Origin { kind: "import".to_owned(), provider: Some(provider.to_owned()), id: None, url: None }
-        }),
-    }
+/// The types of a view's blocks, in order.
+fn block_types(view: &Value) -> Vec<String> {
+    let blocks = view.get("blocks").and_then(Value::as_array).cloned().unwrap_or_default();
+    blocks.iter().map(|block| block.get("type").and_then(Value::as_str).unwrap_or_default().to_owned()).collect()
 }
 
 fn the_buttons() -> Buttons {
     vec![
         button("Sync all", "home_sync_all", ""),
-        button("Open OpenTodo", "open_opentodo", ORIGIN),
+        button("Go to OpenTodo", "open_opentodo", ORIGIN),
         button("Connect again", "connect", CONNECT_URL),
         button("Task template", "task_template", ""),
         button("Re-import tasks", "reimport", ""),
     ]
 }
 
-fn task_buttons(id: &str) -> Buttons {
-    vec![button("Open", "open_task", &format!("{ORIGIN}/?task={id}")), button("Done", "task_done", id)]
-}
-
 static UTC: TimeZone = TimeZone::UTC;
 
-fn page<'a>(tasks: Listed<'a>, example: &'a (String, Option<String>)) -> Page<'a> {
-    Page { origin: ORIGIN, tz: &UTC, last_pass: None, tasks, template: Shown::Standard, example }
+fn page(example: &(String, Option<String>)) -> Page<'_> {
+    Page { origin: ORIGIN, tz: &UTC, last_pass: None, template: Shown::Standard, example }
 }
 
 fn standard_example() -> (String, Option<String>) {
@@ -111,15 +95,20 @@ fn the_not_connected_view_has_only_the_connect_button() -> erris::Result<()> {
     Ok(())
 }
 
-/// The connected tab has Sync all, the link to OpenTodo, the link to the connect page and the template button; the
-/// status names the last pass, in the service's zone, only once there was one. Mutations: a button missing or with
-/// the wrong id or address, the line shown without a pass, the time in UTC instead of the zone.
+/// The connected tab has Sync all, the link to OpenTodo, the link to the connect page and the template button, then
+/// the template and the help, each part after one divider; the status names the last pass, in the service's zone,
+/// only once there was one. Mutations: a button missing or with the wrong id, label or address, a part added or two
+/// dividers in a row, the line shown without a pass, the time in UTC instead of the zone.
 #[test]
 fn the_connected_view_has_its_buttons_and_the_last_pass_only_after_one() -> erris::Result<()> {
     let example = standard_example();
-    let view = home::connected(&page(Listed::Tasks(&[]), &example));
+    let view = home::connected(&page(&example));
     be::eq!(view.get("type"), Some(&json!("home")))?;
     be::eq!(view_buttons(&view), the_buttons())?;
+    be::eq!(
+        block_types(&view),
+        vec!["header", "section", "actions", "divider", "section", "section", "divider", "section"]
+    )?;
     let texts = sections(&view);
     be::eq!(texts.first().map(String::as_str), Some("Connected."))?;
     be::sure!(!texts.iter().any(|text| text.contains("Last sync")), "{texts:?}")?;
@@ -127,7 +116,7 @@ fn the_connected_view_has_its_buttons_and_the_last_pass_only_after_one() -> erri
     let berlin = TimeZone::get("Europe/Berlin")?;
     let at: Timestamp = "2026-12-12T13:05:00Z".parse()?;
     let summary = "Synced. New tasks: 2, sent to Slack: 1, updated in OpenTodo: 0.";
-    let with_pass = Page { tz: &berlin, last_pass: Some((at, summary)), ..page(Listed::Tasks(&[]), &example) };
+    let with_pass = Page { tz: &berlin, last_pass: Some((at, summary)), ..page(&example) };
     let texts = sections(&home::connected(&with_pass));
     be::eq!(
         texts.first().map(String::as_str),
@@ -143,7 +132,7 @@ fn the_connected_view_has_its_buttons_and_the_last_pass_only_after_one() -> erri
 #[test]
 fn the_reimport_button_asks_before_anything_is_rewritten() -> erris::Result<()> {
     let example = standard_example();
-    let view = home::connected(&page(Listed::Tasks(&[]), &example));
+    let view = home::connected(&page(&example));
     let blocks = view.get("blocks").and_then(Value::as_array).cloned().unwrap_or_default();
     let button = blocks
         .iter()
@@ -167,52 +156,6 @@ fn the_reimport_button_asks_before_anything_is_rewritten() -> erris::Result<()> 
     Ok(())
 }
 
-/// The tab lists the five newest live tasks of this service, newest first, each with Open and Done; a
-/// completed task, one in the Trash and one of another origin are left out. With none it says so; when the tasks could
-/// not be listed it says that, and the rest of the tab is still there. Mutations: the filter of completed, deleted
-/// or foreign tasks dropped, the oldest first, more than five, the "none" line missing, the tab cut short on a failure.
-#[test]
-fn the_connected_view_lists_the_five_newest_live_tasks_of_slack() -> erris::Result<()> {
-    let mut completed = a_task("k3", 3, Some("slack"));
-    completed.completed_at = Some(10);
-    let mut deleted = a_task("k5", 5, Some("slack"));
-    deleted.deleted_at = Some(10);
-    let tasks = vec![
-        a_task("k1", 1, Some("slack")),
-        a_task("k2", 2, Some("slack")),
-        completed,
-        a_task("k4", 4, Some("slack")),
-        deleted,
-        a_task("k6", 6, Some("slack")),
-        a_task("k7", 7, Some("todoist")),
-        a_task("k8", 8, None),
-        a_task("k9", 9, Some("slack")),
-        a_task("k10", 10, Some("slack")),
-    ];
-    let example = standard_example();
-    let view = home::connected(&page(Listed::Tasks(&tasks), &example));
-    let mut expected = the_buttons();
-    for id in ["k10", "k9", "k6", "k4", "k2"] {
-        expected.extend(task_buttons(id));
-    }
-    be::eq!(view_buttons(&view), expected)?;
-    let titles: Vec<String> = sections(&view).into_iter().filter(|text| text.starts_with("Task ")).collect();
-    be::eq!(titles, vec!["Task k10", "Task k9", "Task k6", "Task k4", "Task k2"])?;
-    be::sure!(!sections(&view).iter().any(|text| text == NONE_YET), "a task list said none")?;
-
-    let none = sections(&home::connected(&page(Listed::Tasks(&[]), &example)));
-    be::sure!(none.iter().any(|text| text == NONE_YET), "{none:?}")?;
-
-    let failed = home::connected(&page(Listed::Failed, &example));
-    let texts = sections(&failed);
-    be::sure!(texts.iter().any(|text| text == "Could not load the tasks. Try again later."), "{texts:?}")?;
-    be::sure!(!texts.iter().any(|text| text == NONE_YET), "{texts:?}")?;
-    be::sure!(texts.iter().any(|text| text.starts_with("*Your template*")), "{texts:?}")?;
-    be::sure!(texts.iter().any(|text| text.starts_with("*How to use*")), "{texts:?}")?;
-    be::eq!(view_buttons(&failed), the_buttons())?;
-    Ok(())
-}
-
 /// The template section reads "Standard" without a template of the person's own, and shows their two texts in code
 /// blocks with one; under it the template is rendered on the sample message, its date taken in the service's zone
 /// and its link into the Slack app. Mutations: the person's texts not shown or not escaped, the example rendered with
@@ -222,7 +165,7 @@ fn the_template_section_shows_the_template_and_an_example() -> erris::Result<()>
     let example = standard_example();
     be::eq!(example.0, STANDARD_EXAMPLE_TITLE)?;
     be::eq!(example.1.as_deref(), Some(STANDARD_EXAMPLE_DESCRIPTION))?;
-    let texts = sections(&home::connected(&page(Listed::Tasks(&[]), &example)));
+    let texts = sections(&home::connected(&page(&example)));
     be::sure!(texts.iter().any(|text| text == "*Your template*\nStandard"), "{texts:?}")?;
     let shown = format!(
         "*Example* on a message by Ann in #general\nTitle:\n```{STANDARD_EXAMPLE_TITLE}```\nDescription:\n```{}```",
@@ -239,7 +182,7 @@ fn the_template_section_shows_the_template_and_an_example() -> erris::Result<()>
     let parsed = be::some!(Template::parse(&own.title, &own.description).ok())?;
     let example = home::example(&parsed, &TimeZone::UTC);
     be::eq!(&example, &("Call Bob <Ann>".to_owned(), Some("Call Bob\nBy Friday, about the budget".to_owned())))?;
-    let custom = Page { template: Shown::Own(&own), ..page(Listed::Tasks(&[]), &example) };
+    let custom = Page { template: Shown::Own(&own), ..page(&example) };
     let texts = sections(&home::connected(&custom));
     be::sure!(
         texts.iter().any(|text| text == "*Your template*\nTitle:\n```{short-text} &lt;{author}&gt;```"),
@@ -251,31 +194,16 @@ fn the_template_section_shows_the_template_and_an_example() -> erris::Result<()>
     Ok(())
 }
 
-/// Over-long task titles, template texts and examples are cut, with «…», and the tab stays within Slack's limits: at
-/// most 100 blocks and 3000 characters in a section, the escaping counted. Mutations: no cut, the cut counted before
-/// escaping, a cut without its mark.
+/// Over-long template texts and examples are cut, with «…», and the tab stays within Slack's 3000 characters in a
+/// section, the escaping counted. Mutations: no cut, the cut counted before escaping, a cut without its mark.
 #[test]
 fn long_texts_are_cut_and_the_view_stays_within_slacks_limits() -> erris::Result<()> {
-    let tasks: Vec<Task> = (0..8)
-        .map(|n| {
-            let mut task = a_task(&format!("k{n}"), n, Some("slack"));
-            task.title = "&".repeat(5000);
-            task
-        })
-        .collect();
     let own = store::Template { title: "<".repeat(5000), description: "{text}\n".repeat(3000) };
     let example = ("&".repeat(10_000), Some("<".repeat(10_000)));
-    let view = home::connected(&Page { template: Shown::Own(&own), ..page(Listed::Tasks(&tasks), &example) });
-    let blocks = view.get("blocks").and_then(Value::as_array).map_or(0, Vec::len);
-    be::sure!(blocks <= 100, "{blocks} blocks")?;
+    let view = home::connected(&Page { template: Shown::Own(&own), ..page(&example) });
     let texts = sections(&view);
     for text in &texts {
         be::sure!(text.chars().count() <= 3000, "a section of {} characters", text.chars().count())?;
-    }
-    let titles: Vec<&String> = texts.iter().filter(|text| text.starts_with("&amp;")).collect();
-    be::len!(titles, 5)?;
-    for title in titles {
-        be::sure!(title.ends_with('…'), "a cut title without its mark")?;
     }
     be::sure!(
         texts.iter().any(|text| text.starts_with("*Your template*\nTitle:\n```&lt;") && text.ends_with("…```")),
@@ -430,21 +358,28 @@ impl Rig {
     }
 }
 
-/// Opening the Home tab publishes it for that person: the connected tab with their tasks, or the connect button for
-/// someone not connected or acting from another workspace. Mutations: the tab published for another user, a stranger
-/// shown the connected tab, the workspace not compared.
+/// Opening the Home tab publishes it for that person: the connected tab, or the connect button for someone not
+/// connected or acting from another workspace. The connected tab lists none of their tasks from Slack and is drawn
+/// without asking OpenTodo for the task list. Mutations: the tab published for another user, a stranger shown the
+/// connected tab, the workspace not compared, the task list kept on the tab or still fetched for it.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn opening_the_home_tab_publishes_it_for_that_person() -> erris::Result<()> {
     let rig = rig(LONG).await?;
     rig.connect("U1", "O1").await?;
-    rig.world().tasks.push(task("k1", "Call Bob", "message:C1:1.1", None));
+    rig.world().tasks.push(task("k1", "Pay the rent", "message:C1:1.1", None));
     rig.opened("U1").await;
     let (user, view) = rig.last_view()?;
     be::eq!(user, "U1")?;
-    let mut expected = the_buttons();
-    expected.extend(task_buttons("k1"));
-    be::eq!(view_buttons(&view), expected)?;
+    be::eq!(view_buttons(&view), the_buttons())?;
+    let texts = sections(&view);
+    be::sure!(!texts.iter().any(|text| text.contains("Pay the rent")), "{texts:?}")?;
+    let listings: Vec<String> = requests(&rig.opentodo)
+        .into_iter()
+        .filter(|seen| seen.method == Method::GET && seen.path.ends_with("/tasks"))
+        .map(|seen| seen.path)
+        .collect();
+    be::empty!(listings)?;
 
     rig.opened("U9").await;
     let (user, view) = rig.last_view()?;
@@ -510,32 +445,6 @@ async fn the_reimport_button_rewrites_the_tasks_and_publishes_again() -> erris::
     let dms: Vec<String> = rig.slack_calls("chat.postMessage").iter().map(|seen| text(seen).to_owned()).collect();
     be::sure!(dms.last().is_some_and(|dm| dm.starts_with("A sync just ran.")), "{dms:?}")?;
     be::len!(rig.published(), 2)?;
-    Ok(())
-}
-
-/// The Home Done completes the task with the person's token and publishes the tab again without the task, with
-/// no reply address and no reply; the same button on a message still replies and publishes nothing. Mutations: the
-/// Home click refused for lacking a reply address, the tab not published again, a message button publishing.
-#[tokio::test]
-#[ignore = "needs PostgreSQL: just test-db"]
-async fn the_home_done_completes_the_task_and_publishes_again() -> erris::Result<()> {
-    let rig = rig(LONG).await?;
-    rig.connect("U1", "O1").await?;
-    rig.world().tasks.extend([task("k1", "Call Bob", "message:C1:1.1", None), task("k2", "Call Ann", "T2", None)]);
-    rig.commands.handle(rig.home_button("task_done", "U1", "k1", Some("TR1"))).await;
-    let patches: Vec<String> =
-        requests(&rig.opentodo).into_iter().filter(|seen| seen.method == Method::PATCH).map(|seen| seen.path).collect();
-    be::eq!(patches, vec!["/api/v1/tasks/k1".to_owned()])?;
-    be::empty!(rig.replies())?;
-    let (user, view) = rig.last_view()?;
-    be::eq!(user, "U1")?;
-    let mut expected = the_buttons();
-    expected.extend(task_buttons("k2"));
-    be::eq!(view_buttons(&view), expected)?;
-
-    rig.commands.handle(rig.button("task_done", "U1", "k2")).await;
-    be::len!(rig.replies(), 1)?;
-    be::len!(rig.published(), 1)?;
     Ok(())
 }
 
