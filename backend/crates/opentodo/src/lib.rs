@@ -7,7 +7,13 @@
 //!   output names the token. [`dead_token`] tells a refusal of the token itself from a failure that may pass.
 //! - A task is read in the shape a pass needs ([`model::Task`]); members OpenTodo leaves out or sends as `null` read as
 //!   absent, and members this client does not know are ignored.
+//! - A method that takes an id of a task or a webhook to look up, change or remove refuses one that is not 1 to 64
+//!   ASCII letters, digits and `-` before any request.
+//! - [`hook`] checks and reads the webhook deliveries OpenTodo sends.
 
+pub mod hook;
+#[cfg(test)]
+mod hook_tests;
 #[cfg(test)]
 mod lib_tests;
 
@@ -39,6 +45,31 @@ pub struct User {
     pub name: String,
     /// `status == "active"`: a deactivated account, or one whose status the server left out, is not.
     pub active: bool,
+}
+
+/// The longest id the client puts into a path.
+const MAX_ID_LEN: usize = 64;
+
+/// A webhook of the person's account as OpenTodo describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Webhook {
+    pub id: String,
+    pub url: String,
+    pub events: Vec<String>,
+    pub enabled: bool,
+}
+
+/// A webhook just created, with the secret that signs its deliveries; OpenTodo shows the secret only this once.
+pub struct NewWebhook {
+    pub webhook: Webhook,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for NewWebhook {
+    /// The webhook only: the secret never reaches a log line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewWebhook").field("webhook", &self.webhook).finish_non_exhaustive()
+    }
 }
 
 /// A client of one OpenTodo server under one account's API token.
@@ -80,6 +111,62 @@ impl TaskWire {
         let Self { id, title, project_id, due, completed_at, deleted_at, created_at, origin } = self;
         Task { id, title: title.unwrap_or_default(), project_id, due, completed_at, deleted_at, created_at, origin }
     }
+}
+
+/// `GET /tasks/{id}`: the task alone or wrapped as `{"task": …}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneTask {
+    Wrapped { task: TaskWire },
+    Bare(TaskWire),
+}
+
+/// A webhook as OpenTodo sends it, under `webhook`.
+#[derive(Deserialize)]
+struct WebhookWire {
+    id: String,
+    url: String,
+    events: Vec<String>,
+    enabled: bool,
+}
+
+impl WebhookWire {
+    fn into_webhook(self) -> Webhook {
+        let Self { id, url, events, enabled } = self;
+        Webhook { id, url, events, enabled }
+    }
+}
+
+/// `GET` and `PATCH /webhooks/{id}`.
+#[derive(Deserialize)]
+struct OneWebhook {
+    webhook: WebhookWire,
+}
+
+/// `POST /webhooks`: the webhook with its secret.
+#[derive(Deserialize)]
+struct CreatedWebhook {
+    webhook: CreatedWebhookWire,
+}
+
+#[derive(Deserialize)]
+struct CreatedWebhookWire {
+    #[serde(flatten)]
+    webhook: WebhookWire,
+    secret: String,
+}
+
+/// The body of `POST /webhooks`.
+#[derive(Serialize)]
+struct NewWebhookWire<'a> {
+    url: &'a str,
+    events: &'a [&'a str],
+}
+
+/// The body of `PATCH /webhooks/{id}` that turns a webhook on.
+#[derive(Serialize)]
+struct EnableWire {
+    enabled: bool,
 }
 
 /// The body of `POST /tasks`.
@@ -253,14 +340,55 @@ impl Client {
     /// as moved: it is gone already, and saying so twice changes nothing.
     pub async fn delete_task(&self, id: &str) -> erris::Result<()> {
         let (request, what) = self.request(Method::DELETE, &["tasks", id], None)?;
-        let sent = request.bearer_auth(&self.token).send().await;
-        let response = sent.wrap_report(format_args!("calling OpenTodo: {what}"))?;
-        let status = response.status();
-        if status.is_success() || status == StatusCode::NOT_FOUND {
-            return Ok(());
-        }
-        let body = response.bytes().await.wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
-        Err(refused(&what, status, &body))
+        self.send_gone(request, &what).await
+    }
+
+    /// One task by its id, a tombstone included; `None` when OpenTodo does not find it (404).
+    pub async fn task(&self, id: &str) -> erris::Result<Option<Task>> {
+        checked_id(id)?;
+        let (request, what) = self.request(Method::GET, &["tasks", id], None)?;
+        let found: Option<OneTask> = self.send_or_missing(request, &what).await?;
+        let task = found.map(|one| {
+            match one {
+                OneTask::Wrapped { task } | OneTask::Bare(task) => task.into_task(),
+            }
+        });
+        Ok(task)
+    }
+
+    /// Creates a webhook of the account that OpenTodo calls at `url` for `events`, enabled, and answers it with the
+    /// secret that signs its deliveries.
+    pub async fn create_webhook(&self, url: &str, events: &[&str]) -> erris::Result<NewWebhook> {
+        let body = NewWebhookWire { url, events };
+        let (request, what) = self.request(Method::POST, &["webhooks"], None)?;
+        let created: CreatedWebhook = self.send(request.json(&body), &what).await?;
+        let CreatedWebhookWire { webhook, secret } = created.webhook;
+        Ok(NewWebhook { webhook: webhook.into_webhook(), secret })
+    }
+
+    /// The webhook `id` as OpenTodo has it now; `None` when it does not find it (404).
+    pub async fn webhook(&self, id: &str) -> erris::Result<Option<Webhook>> {
+        checked_id(id)?;
+        let (request, what) = self.request(Method::GET, &["webhooks", id], None)?;
+        let found: Option<OneWebhook> = self.send_or_missing(request, &what).await?;
+        Ok(found.map(|one| one.webhook.into_webhook()))
+    }
+
+    /// Turns the webhook `id` on, which also clears the count of failed deliveries after which OpenTodo turns it off.
+    /// `false` when OpenTodo does not find it (404).
+    pub async fn enable_webhook(&self, id: &str) -> erris::Result<bool> {
+        checked_id(id)?;
+        let (request, what) = self.request(Method::PATCH, &["webhooks", id], None)?;
+        let found: Option<serde::de::IgnoredAny> =
+            self.send_or_missing(request.json(&EnableWire { enabled: true }), &what).await?;
+        Ok(found.is_some())
+    }
+
+    /// Removes the webhook `id`. A webhook OpenTodo does not find (404) counts as removed: it is gone either way.
+    pub async fn delete_webhook(&self, id: &str) -> erris::Result<()> {
+        checked_id(id)?;
+        let (request, what) = self.request(Method::DELETE, &["webhooks", id], None)?;
+        self.send_gone(request, &what).await
     }
 
     /// The account of this client's token.
@@ -372,6 +500,47 @@ impl Client {
         }
         serde_json::from_slice(&body).wrap_report(format_args!("reading OpenTodo's answer to {what}"))
     }
+
+    /// As [`Self::send`], but a 404 is `None`.
+    async fn send_or_missing<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        what: &str,
+    ) -> erris::Result<Option<T>> {
+        let response =
+            request.bearer_auth(&self.token).send().await.wrap_report(format_args!("calling OpenTodo: {what}"))?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = response.bytes().await.wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
+        if !status.is_success() {
+            return Err(refused(what, status, &body));
+        }
+        let found = serde_json::from_slice(&body).wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
+        Ok(Some(found))
+    }
+
+    /// Sends a removal with the token: any 2xx and a 404 (gone already) are success, the answer's body unread.
+    async fn send_gone(&self, request: reqwest::RequestBuilder, what: &str) -> erris::Result<()> {
+        let sent = request.bearer_auth(&self.token).send().await;
+        let response = sent.wrap_report(format_args!("calling OpenTodo: {what}"))?;
+        let status = response.status();
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let body = response.bytes().await.wrap_report(format_args!("reading OpenTodo's answer to {what}"))?;
+        Err(refused(what, status, &body))
+    }
+}
+
+/// Refuses an id that is not 1 to 64 ASCII letters, digits and `-`, so nothing else reaches a path.
+fn checked_id(id: &str) -> erris::Result<()> {
+    let fits = (1..=MAX_ID_LEN).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if fits {
+        return Ok(());
+    }
+    Err(erris::report!("refusing the OpenTodo id {id:?}: an id is 1 to 64 ASCII letters, digits and `-`"))
 }
 
 /// OpenTodo's refusal of `what`: the status, with its `code` and `message` when the body is OpenTodo's error shape.

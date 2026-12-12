@@ -1,7 +1,7 @@
 //! Unit tests for the client: each method against a loopback stand-in for OpenTodo that records what it was sent and
 //! answers as scripted.
 
-use crate::{Account, Client, User, dead_token};
+use crate::{Account, Client, User, Webhook, dead_token};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -595,5 +595,191 @@ async fn allow_app_link_tells_a_refused_write_from_a_failure() -> erris::Result<
     let said = format!("{report:?} {report}");
     be::sure!(said.contains("POST /api/v1/sync") && said.contains("500"), "{said}")?;
     be::sure!(!said.contains(TOKEN), "{said}")?;
+    Ok(())
+}
+
+const HOOK_URL: &str = "https://sync.example.com/opentodo/hook";
+const HOOK_SECRET: &str = "whsec_c2VjcmV0LW9mLXRoZS1ob29r";
+
+/// A webhook as OpenTodo answers it, beside members the client has no use for.
+fn webhook_wire(id: &str, enabled: bool) -> serde_json::Value {
+    json!({
+        "id": id, "url": HOOK_URL, "events": ["task.created", "task.updated"], "enabled": enabled,
+        "failure_count": 3, "last_delivery_at": 1_797_001_412_732_i64, "created_at": 1_797_001_412_000_i64
+    })
+}
+
+fn webhook(id: &str, enabled: bool) -> Webhook {
+    Webhook { id: id.into(), url: HOOK_URL.into(), events: vec!["task.created".into(), "task.updated".into()], enabled }
+}
+
+/// `create_webhook` sends `POST /api/v1/webhooks` with exactly `{"url","events"}` and the bearer token, reads
+/// OpenTodo's 201 answer into the webhook and its secret, and keeps the secret out of `Debug`. Mutations: a member
+/// added to or renamed in the body (`enabled`, `event` for `events`); the events reordered; the secret or a member read
+/// from the wrong key, or `enabled` defaulted; the secret printed by `Debug`.
+#[tokio::test]
+async fn create_webhook_sends_url_and_events_and_reads_the_secret_once() -> erris::Result<()> {
+    let mut wire = webhook_wire("0b9a2e4c-0000-4000-8000-000000000002", true);
+    let object = be::some!(wire.as_object_mut())?;
+    object.insert("secret".into(), json!(HOOK_SECRET));
+    let (base, requests) = stand_in(vec![("POST /api/v1/webhooks", created(json!({ "webhook": wire })))]).await?;
+    let created = Client::new(&base, TOKEN)?.create_webhook(HOOK_URL, &["task.created", "task.updated"]).await?;
+    be::eq!(created.webhook, webhook("0b9a2e4c-0000-4000-8000-000000000002", true))?;
+    be::eq!(created.secret, HOOK_SECRET)?;
+    let debug = format!("{created:?}");
+    be::sure!(!debug.contains(HOOK_SECRET) && debug.contains("0b9a2e4c"), "{debug}")?;
+
+    let seen = seen(&requests).await;
+    be::len!(seen, 1)?;
+    let first = be::some!(seen.into_iter().next())?;
+    be::eq!(first.call, "POST /api/v1/webhooks")?;
+    be::eq!(first.authorization, Some(format!("Bearer {TOKEN}")))?;
+    be::eq!(first.body, Some(json!({ "url": HOOK_URL, "events": ["task.created", "task.updated"] })))?;
+    Ok(())
+}
+
+/// `webhook` reads an enabled and a disabled webhook from `{"webhook": …}` by `GET /api/v1/webhooks/{id}`, and a 404 is
+/// `None`. Mutations: `enabled` ignored or inverted; a 404 read as an error (a removed webhook would never be made
+/// again) or as an empty webhook; the wrong path.
+#[tokio::test]
+async fn webhook_reads_enabled_and_disabled_and_none_when_missing() -> erris::Result<()> {
+    let (base, requests) = stand_in(vec![
+        ("GET /api/v1/webhooks/w1", ok(json!({ "webhook": webhook_wire("w1", true) }))),
+        ("GET /api/v1/webhooks/w2", ok(json!({ "webhook": webhook_wire("w2", false) }))),
+    ])
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    be::eq!(client.webhook("w1").await?, Some(webhook("w1", true)))?;
+    be::eq!(client.webhook("w2").await?, Some(webhook("w2", false)))?;
+    be::eq!(client.webhook("w3").await?, None)?;
+    let calls = calls(&requests).await;
+    be::eq!(calls, vec!["GET /api/v1/webhooks/w1", "GET /api/v1/webhooks/w2", "GET /api/v1/webhooks/w3"])?;
+    Ok(())
+}
+
+/// `enable_webhook` sends `PATCH /api/v1/webhooks/{id}` with exactly `{"enabled":true}` and answers `true`; a 404
+/// answers `false`; a 500 is an error. Mutations: the wrong method or body (`false`, or other members sent); a 404
+/// read as an error or as `true`; a refusal read as `false`.
+#[tokio::test]
+async fn enable_webhook_patches_enabled_and_tells_a_missing_one() -> erris::Result<()> {
+    let (base, requests) = stand_in(vec![
+        ("PATCH /api/v1/webhooks/w1", ok(json!({ "webhook": webhook_wire("w1", true) }))),
+        ("PATCH /api/v1/webhooks/w3", Answer { status: StatusCode::INTERNAL_SERVER_ERROR, body: "{}".into() }),
+    ])
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    be::sure!(client.enable_webhook("w1").await?, "an enabled webhook answered false")?;
+    be::sure!(!client.enable_webhook("w2").await?, "a missing webhook answered true")?;
+    let failed = client.enable_webhook("w3").await;
+    let report = be::err!(failed)?;
+    let said = report.to_string();
+    be::sure!(said.contains("PATCH /api/v1/webhooks/w3") && said.contains("500"), "{said}")?;
+
+    let seen = seen(&requests).await;
+    let calls: Vec<_> = seen.iter().map(|seen| seen.call.as_str()).collect();
+    be::eq!(calls, vec!["PATCH /api/v1/webhooks/w1", "PATCH /api/v1/webhooks/w2", "PATCH /api/v1/webhooks/w3"])?;
+    be::sure!(seen.iter().all(|seen| seen.body == Some(json!({ "enabled": true }))), "{seen:?}")?;
+    Ok(())
+}
+
+/// `delete_webhook` sends `DELETE /api/v1/webhooks/{id}`; a 204 and a 404 are success, a 500 is an error naming the
+/// call and the status. Mutations: the wrong method or path; a 404 read as a failure; any refusal read as success.
+#[tokio::test]
+async fn delete_webhook_takes_a_missing_one_as_gone() -> erris::Result<()> {
+    let (base, requests) = stand_in(vec![
+        ("DELETE /api/v1/webhooks/w1", Answer { status: StatusCode::NO_CONTENT, body: String::new() }),
+        ("DELETE /api/v1/webhooks/w3", Answer { status: StatusCode::INTERNAL_SERVER_ERROR, body: "{}".into() }),
+    ])
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    client.delete_webhook("w1").await?;
+    client.delete_webhook("w2").await?;
+    let failed = client.delete_webhook("w3").await;
+    let report = be::err!(failed)?;
+    let said = report.to_string();
+    be::sure!(said.contains("DELETE /api/v1/webhooks/w3") && said.contains("500"), "{said}")?;
+    let calls = calls(&requests).await;
+    be::eq!(calls, vec!["DELETE /api/v1/webhooks/w1", "DELETE /api/v1/webhooks/w2", "DELETE /api/v1/webhooks/w3"])?;
+    Ok(())
+}
+
+/// `task` reads a task answered bare and one wrapped as `{"task": …}` by `GET /api/v1/tasks/{id}`, and a 404 is
+/// `None`. Mutations: only one of the two shapes read; a 404 read as an error (a deleted task would stall its delivery)
+/// or as a task; the wrong path.
+#[tokio::test]
+async fn task_reads_a_bare_and_a_wrapped_task_and_none_when_missing() -> erris::Result<()> {
+    let wrapped = json!({ "task": { "id": "t2", "title": "Wrapped", "created_at": 2, "deleted_at": 5 } });
+    let (base, requests) = stand_in(vec![
+        ("GET /api/v1/tasks/t1", ok(json!({ "id": "t1", "title": "Bare", "created_at": 1 }))),
+        ("GET /api/v1/tasks/t2", ok(wrapped)),
+    ])
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    let bare = be::some!(client.task("t1").await?)?;
+    be::eq!((bare.id.as_str(), bare.title.as_str(), bare.created_at), ("t1", "Bare", 1))?;
+    let wrapped = be::some!(client.task("t2").await?)?;
+    be::eq!((wrapped.id.as_str(), wrapped.title.as_str(), wrapped.deleted_at), ("t2", "Wrapped", Some(5)))?;
+    be::eq!(client.task("t3").await?, None)?;
+    let calls = calls(&requests).await;
+    be::eq!(calls, vec!["GET /api/v1/tasks/t1", "GET /api/v1/tasks/t2", "GET /api/v1/tasks/t3"])?;
+    Ok(())
+}
+
+/// An id that is empty, 65 characters long or holds anything but ASCII letters, digits and `-` is an error from every
+/// method that puts an id into a path, before any request; 64 characters pass. Mutations: the check dropped from one
+/// method; the limit off by one either way; `.`, `/` or `_` let through.
+#[tokio::test]
+async fn a_bad_id_makes_no_request() -> erris::Result<()> {
+    let (base, requests) = stand_in(Vec::new()).await?;
+    let client = Client::new(&base, TOKEN)?;
+    let long = "a".repeat(65);
+    for id in ["../x", "", long.as_str(), "a_b", "a.b", "a b", "тест"] {
+        let found = client.webhook(id).await;
+        be::sure!(found.is_err(), "webhook {id:?}")?;
+        let enabled = client.enable_webhook(id).await;
+        be::sure!(enabled.is_err(), "enable_webhook {id:?}")?;
+        let deleted = client.delete_webhook(id).await;
+        be::sure!(deleted.is_err(), "delete_webhook {id:?}")?;
+        let task = client.task(id).await;
+        be::sure!(task.is_err(), "task {id:?}")?;
+    }
+    be::empty!(seen(&requests).await)?;
+
+    let longest = "A-9".repeat(21) + "z";
+    be::eq!(client.webhook(&longest).await?, None)?;
+    be::eq!(calls(&requests).await, vec![format!("GET /api/v1/webhooks/{longest}")])?;
+    Ok(())
+}
+
+/// A 401 from each new method is an error `dead_token` recognises. Mutations: a 401 swallowed into `None`, `false` or
+/// success (a 404-style shortcut taken for any refusal); the status lost on the way out.
+#[tokio::test]
+async fn a_401_from_each_webhook_and_task_method_is_a_dead_token() -> erris::Result<()> {
+    let unauthorized = json!({ "error": { "code": "unauthorized", "message": "authentication required" } });
+    let dead = Answer { status: StatusCode::UNAUTHORIZED, body: unauthorized.to_string() };
+    let (base, _) = stand_in(vec![
+        ("POST /api/v1/webhooks", dead.clone()),
+        ("GET /api/v1/webhooks/w1", dead.clone()),
+        ("PATCH /api/v1/webhooks/w1", dead.clone()),
+        ("DELETE /api/v1/webhooks/w1", dead.clone()),
+        ("GET /api/v1/tasks/t1", dead),
+    ])
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    let created = client.create_webhook(HOOK_URL, &["task.updated"]).await;
+    let report = be::err!(created)?;
+    be::sure!(dead_token(&report), "create_webhook: {report:?}")?;
+    let found = client.webhook("w1").await;
+    let report = be::err!(found)?;
+    be::sure!(dead_token(&report), "webhook: {report:?}")?;
+    let enabled = client.enable_webhook("w1").await;
+    let report = be::err!(enabled)?;
+    be::sure!(dead_token(&report), "enable_webhook: {report:?}")?;
+    let deleted = client.delete_webhook("w1").await;
+    let report = be::err!(deleted)?;
+    be::sure!(dead_token(&report), "delete_webhook: {report:?}")?;
+    let task = client.task("t1").await;
+    let report = be::err!(task)?;
+    be::sure!(dead_token(&report), "task: {report:?}")?;
     Ok(())
 }
