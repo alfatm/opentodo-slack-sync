@@ -282,6 +282,26 @@ fn the_script_connects_only_on_a_click() -> erris::Result<()> {
     Ok(())
 }
 
+/// No screen of the page is a dead end: a screen that shows only text is one the page leaves by itself, and every
+/// other one offers a way on, the success screen a link to OpenTodo. Read on the script's text: a one-line
+/// `show(paragraph(...));` with no second node after `), ` shows text alone. Mutations: the link dropped from the
+/// success screen or from an error.
+#[test]
+fn every_screen_the_page_stays_on_offers_a_way_on() -> erris::Result<()> {
+    const PASSING: [&str; 2] =
+        ["show(paragraph('Connecting…'));", "show(paragraph('Confirm sign-in in the window that opened…'));"];
+    let alone: Vec<&str> = SCRIPT
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("show(paragraph(") && line.ends_with("));") && !line.contains("), "))
+        .filter(|line| !PASSING.contains(line))
+        .collect();
+    be::eq!(alone, Vec::<&str>::new(), "a screen with text alone")?;
+    be::contains!(SCRIPT, "within a couple of minutes.'), openTodoLink());")?;
+    be::contains!(SCRIPT, "return link('/', 'Go to OpenTodo');")?;
+    Ok(())
+}
+
 /// The stand-in for Slack: `oauth.v2.access` grants the code `full` both to-do scopes, the code `partial` only
 /// reading, and refuses any other code; `users.info` names `U1` for the user token and refuses any other token for
 /// a missing scope.

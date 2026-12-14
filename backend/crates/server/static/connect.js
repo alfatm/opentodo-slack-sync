@@ -27,6 +27,11 @@ function link(href, text) {
   return node;
 }
 
+// The way out of the page: OpenTodo itself, on this same origin.
+function openTodoLink() {
+  return link('/', 'Go to OpenTodo');
+}
+
 function button(text, onClick) {
   const node = document.createElement('button');
   node.type = 'button';
@@ -123,7 +128,7 @@ function confirmButton() {
       if (refused) {
         show(
           paragraph('This OpenTodo account is not linked to sign-in through a provider. Sign in to OpenTodo again and open this page within 10 minutes.'),
-          link('/', 'Go to OpenTodo'),
+          openTodoLink(),
         );
         return;
       }
@@ -145,7 +150,7 @@ async function finishConnection() {
       body: JSON.stringify({ name: 'Slack To-dos sync' }),
     });
   } catch (_) {
-    show(paragraph('Could not create an OpenTodo token: network'));
+    show(paragraph('Could not create an OpenTodo token: network'), openTodoLink());
     return;
   }
   if (created.status !== 201) {
@@ -154,7 +159,7 @@ async function finishConnection() {
       show(paragraph('OpenTodo asks to confirm sign-in: this is needed to grant access to your tasks.'), confirmButton());
       return;
     }
-    show(paragraph('Could not create an OpenTodo token: ' + code));
+    show(paragraph('Could not create an OpenTodo token: ' + code), openTodoLink());
     return;
   }
   let minted;
@@ -169,7 +174,7 @@ async function finishConnection() {
     if (tokenId !== undefined) {
       await revokeToken(tokenId);
     }
-    show(paragraph('Could not create an OpenTodo token: no_secret'));
+    show(paragraph('Could not create an OpenTodo token: no_secret'), openTodoLink());
     return;
   }
   let saved;
@@ -184,11 +189,11 @@ async function finishConnection() {
     if (tokenId !== undefined) {
       await revokeToken(tokenId);
     }
-    show(paragraph('Could not save the connection: network'));
+    show(paragraph('Could not save the connection: network'), openTodoLink());
     return;
   }
   if (saved.ok) {
-    show(paragraph('Done. Your Slack To-dos will show up in your OpenTodo Inbox within a couple of minutes.'));
+    show(paragraph('Done. Your Slack To-dos will show up in your OpenTodo Inbox within a couple of minutes.'), openTodoLink());
     return;
   }
   const code = await serviceCode(saved);
@@ -199,7 +204,7 @@ async function finishConnection() {
     show(paragraph('The Slack sign-in has expired'), slackButton());
     return;
   }
-  show(paragraph('Could not save the connection: ' + code));
+  show(paragraph('Could not save the connection: ' + code), openTodoLink());
 }
 
 async function main() {
@@ -207,7 +212,7 @@ async function main() {
   try {
     me = await fetch('/api/v1/me', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
   } catch (_) {
-    show(paragraph('OpenTodo is unavailable, try again later'));
+    show(paragraph('OpenTodo is unavailable, try again later'), openTodoLink());
     return;
   }
   if (me.status === 401) {
@@ -221,7 +226,7 @@ async function main() {
     user = undefined;
   }
   if (!user) {
-    show(paragraph('OpenTodo is unavailable, try again later'));
+    show(paragraph('OpenTodo is unavailable, try again later'), openTodoLink());
     return;
   }
   const who = user.name || user.email || '';
@@ -242,7 +247,7 @@ async function main() {
     status = undefined;
   }
   if (!status) {
-    show(paragraph('The sync service is unavailable, try again later'));
+    show(paragraph('The sync service is unavailable, try again later'), openTodoLink());
     return;
   }
   if (!status.slack) {
