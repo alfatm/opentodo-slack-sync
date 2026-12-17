@@ -36,7 +36,7 @@
 use crate::fleet::{Fleet, PassEnd, Person};
 use crate::home;
 use crate::metrics::Failure;
-use crate::pass::{Outcome, Reimport, template_of, worded_by};
+use crate::pass::{Outcome, Reimport, Run, template_of, worded_by};
 use crate::web::BASE;
 use erris::prelude::*;
 use model::{Task, TaskPatch};
@@ -574,7 +574,7 @@ impl Commands {
                 slot
             }
         };
-        let end = fleet.full_pass(&self.inner.store, connection, person, slot).await;
+        let end = fleet.full_pass(&self.inner.store, connection, person, slot, &Run::asked()).await;
         // A dry run makes no task, so its count of put-off messages would never fall.
         if fleet.dry_run() {
             return end;

@@ -17,6 +17,7 @@ use crate::{
     Wording,
     address_message,
     app_address,
+    exact_due,
     message_key,
     open_pairs,
     plan,
@@ -490,6 +491,21 @@ fn seconds_in_a_slack_due_do_not_ping_pong() -> erris::Result<()> {
 
     apply(&mut todos, &mut tasks, &mut memory, &first)?;
     be::eq!(plan(&todos, &tasks, &ctx(&tz, &memory)), empty())?;
+    Ok(())
+}
+
+/// `exact_due` keeps Slack's seconds where the pass's own reading floors the same due to the minute, and reads no
+/// due from an absent one, zero, a negative one or one equal to the creation time (Slack's cleared due). Mutations:
+/// the exact due floored, the cleared form or a non-positive value read as a due.
+#[test]
+fn an_exact_due_keeps_the_seconds_and_no_cleared_due() -> erris::Result<()> {
+    let raw = secs("2026-12-12T08:30:37Z")?;
+    let due = todo("T1", TodoStatus::Pending, Some(raw));
+    be::eq!(exact_due(&due), Some(raw))?;
+    be::eq!(crate::slack_due(&due), Some(secs("2026-12-12T08:30:00Z")?))?;
+    for none in [None, Some(0), Some(-60), Some(CREATED)] {
+        be::eq!(exact_due(&todo("T1", TodoStatus::Pending, none)), None, "{none:?}")?;
+    }
     Ok(())
 }
 

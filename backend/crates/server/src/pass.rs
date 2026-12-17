@@ -10,15 +10,16 @@
 //! fit the same way.
 
 use crate::config::Zone;
-use crate::fleet::{TRANSIENT_CODES, rate_limited};
+use crate::fleet::{PASS_TIMEOUT, TRANSIENT_CODES, rate_limited};
 use crate::metrics::{Failure, Metrics};
 use erris::prelude::*;
 use jiff::Timestamp;
-use model::SlackTodo;
+use model::{SlackTodo, TodoStatus};
 use slack::{Author, Channel, Lookup};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, PoisonError};
-use store::Store;
+use std::time::Duration;
+use store::{SnapshotTodo, Store};
 use sync::{Context, Memory, PairChange, Plan, Source, Template};
 
 /// The standard wording, for a context that words no task of a message: the watch reads only its zone.
@@ -280,6 +281,34 @@ pub struct Remembered {
     pub replaces: Option<String>,
 }
 
+/// How one full pass is run, beyond its lists.
+#[derive(Clone, Copy)]
+pub struct Run<'a> {
+    /// The plan is logged and nothing is sent, created or remembered, exactly as in a dry run, for this pass alone.
+    pub show: bool,
+    /// The shortest time between two requests for a page of the person's to-dos.
+    pub page_gap: Duration,
+    /// The longest the pass may take.
+    pub time_limit: Duration,
+    /// Where the person's to-dos are kept, as Slack listed them, before anything is sent. A pass that cannot keep
+    /// them fails there and sends nothing.
+    pub keep: Option<Keep<'a>>,
+}
+
+/// The snapshot a pass keeps: the store and the night (`YYYY-MM-DD`) it is kept under.
+#[derive(Clone, Copy)]
+pub struct Keep<'a> {
+    pub store: &'a Store,
+    pub night: &'a str,
+}
+
+impl Run<'static> {
+    /// A pass as a person asks for it: sent, unpaced, inside [`PASS_TIMEOUT`], nothing kept.
+    pub const fn asked() -> Self {
+        Self { show: false, page_gap: Duration::ZERO, time_limit: PASS_TIMEOUT, keep: None }
+    }
+}
+
 /// What a pass knows of the person's pairs besides the two lists it reads.
 struct Known<'a> {
     /// What Slack said on the last pass, by to-do id.
@@ -311,6 +340,12 @@ impl Sides {
     /// read: the lookups of their messages share the pass's [`LOOKUPS_PER_PASS`] with the creations, which come first,
     /// and what does not fit is put off like a creation ([`Sides::rewrite`]). `reimport` is the caller's, filled
     /// rewrite by rewrite like `remembered`; [`Reimport::done`] says whether anything of it is left.
+    ///
+    /// `run` paces the listing ([`Run::page_gap`]). With [`Run::keep`], the to-dos as Slack listed them are kept as
+    /// the person's snapshot of that night before anything is sent, in a dry run and a shown pass too, since the
+    /// snapshot is the service's own; a snapshot that cannot be kept fails the pass with nothing sent, and one the
+    /// night already has is left as it is. A shown pass ([`Run::show`]) goes as a dry run does and carries no
+    /// re-import: `reimport` is then ignored.
     pub async fn pass(
         &self,
         memory: &BTreeMap<String, Memory>,
@@ -318,11 +353,31 @@ impl Sides {
         template: &Template,
         remembered: &mut Vec<Remembered>,
         reimport: Option<&mut Reimport>,
+        run: &Run<'_>,
     ) -> erris::Result<Outcome> {
         // OpenTodo is read first, so a pass whose two tokens are both dead is told apart by OpenTodo's refusal.
         let tasks = self.opentodo.list_tasks().await.wrap_report("listing the OpenTodo tasks")?;
-        let listing = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
+        let listing = self.slack.list_all(run.page_gap).await.wrap_report("listing the Slack to-dos")?;
         let todos = listing.todos;
+        if let Some(Keep { store, night }) = run.keep {
+            let snapshot: Vec<SnapshotTodo> = todos
+                .iter()
+                .map(|todo| {
+                    SnapshotTodo {
+                        todo_id: todo.id.clone(),
+                        done: todo.status == TodoStatus::Completed,
+                        due: sync::exact_due(todo),
+                    }
+                })
+                .collect();
+            // `false` says the night already has this person's snapshot: the first one stays, and the pass goes on.
+            store
+                .keep_snapshot(&self.team_id, &self.slack_user_id, night, &snapshot)
+                .await
+                .wrap_report("keeping the snapshot of the to-dos")?;
+        }
+        let dry = self.dry_run || run.show;
+        let reimport = if run.show { None } else { reimport };
         let known = Known { memory, paired, unread_todos: listing.unread > 0 };
         let mentioned = todos.iter().flat_map(|todo| sync::mentioned_users(&todo.title)).collect();
         let names = self.names.of(&self.slack, mentioned).await;
@@ -340,7 +395,7 @@ impl Sides {
         for skip in &plan.skipped {
             tracing::debug!(todo = ?skip.todo_id, task = ?skip.task_id, reason = ?skip.reason, "left alone");
         }
-        let mut outcome = if self.dry_run { describe(&plan) } else { self.send(&plan, remembered).await };
+        let mut outcome = if dry { describe(&plan) } else { self.send(&plan, remembered).await };
         outcome.postponed = postponed.len();
         let Some(reimport) = reimport else { return Ok(outcome) };
         // A task this pass completed (Slack completed its to-do) is completed now: the re-import leaves it alone.

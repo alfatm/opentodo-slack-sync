@@ -119,11 +119,17 @@ impl Client {
     /// A failure on any page fails the whole listing: a partial list would read as to-dos deleted in Slack. A to-do
     /// in a status this build does not know is one warning, stays out of [`Listing::todos`] and is counted in
     /// [`Listing::unread`], so the caller can tell it from one that is gone.
-    pub async fn list_all(&self) -> erris::Result<Listing> {
+    ///
+    /// `page_gap` is waited before every page but the first, so a caller that lists many people in a row can stay
+    /// inside Slack's limit on this method; zero waits for nothing.
+    pub async fn list_all(&self, page_gap: Duration) -> erris::Result<Listing> {
         let mut todos = Vec::new();
         let mut unread = 0_usize;
         let mut cursor: Option<String> = None;
-        for _page in 0..self.max_pages {
+        for page in 0..self.max_pages {
+            if page > 0 && !page_gap.is_zero() {
+                tokio::time::sleep(page_gap).await;
+            }
             // A cursor is valid only with the status it was handed out for, so every page asks for `all`.
             let args = ListArgs { status: "all", limit: PAGE_SIZE, cursor: cursor.as_deref() };
             let page: ListPage = self.call_waiting("todos.list", &args).await?;

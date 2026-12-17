@@ -1,7 +1,9 @@
 //! Tests of the OpenTodo watch and of the full pass against stateful stand-ins for Slack and OpenTodo and a store of
 //! its own (`just test-db`).
 
-use crate::test_rig::{Rig, UpdateAnswer, old_task, rig, task, text, todo};
+use crate::fleet::PassEnd;
+use crate::pass::{Keep, Outcome, Reimport, Run};
+use crate::test_rig::{Rig, UpdateAnswer, old_task, paced_rig, rig, task, text, todo};
 use crate::test_support::{requests, sample};
 use erris::be;
 use erris::prelude::*;
@@ -9,7 +11,7 @@ use serde_json::{Value, json};
 use slack::Incoming;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use store::PairMemory;
+use store::{Connection, PairMemory, Snapshot, SnapshotTodo};
 
 const PENDING: PairMemory = PairMemory { done: false, due: None };
 const DONE: PairMemory = PairMemory { done: true, due: None };
@@ -1041,5 +1043,213 @@ async fn a_replaced_connection_ends_its_reimport() -> erris::Result<()> {
     be::sure!(ended, "the re-import of a replaced connection was kept")?;
     be::len!(rig.rewrites(), 1)?;
     be::sure!(!dm_texts(&rig).iter().any(|text| text.contains("The re-import")), "told about a reconnect")?;
+    Ok(())
+}
+
+/// The night the tests of a kept snapshot keep it under.
+const NIGHT: &str = "2026-12-17";
+
+impl Rig {
+    /// One full pass of `connection` run as `run`, holding the person and the service's pass slot as a caller does.
+    async fn run_pass(&self, connection: &Connection, run: &Run<'_>) -> erris::Result<PassEnd> {
+        let mut person = self.fleet.person(connection.id).await;
+        let slot = self.fleet.pass_slot().await.ok_or_report("the full passes were shut down")?;
+        Ok(self.fleet.full_pass(&self.store, connection, &mut person, slot, run).await)
+    }
+
+    /// The requests OpenTodo received that would change something: anything but a read.
+    fn opentodo_writes(&self) -> Vec<String> {
+        requests(&self.opentodo)
+            .into_iter()
+            .filter(|seen| seen.method != axum::http::Method::GET)
+            .map(|seen| format!("{} {}", seen.method, seen.path))
+            .collect()
+    }
+}
+
+/// A pass as a person asks for it, keeping the snapshot of [`NIGHT`] in `store`.
+fn keeping(store: &store::Store) -> Run<'_> {
+    Run { keep: Some(Keep { store, night: NIGHT }), ..Run::asked() }
+}
+
+/// A hand-typed to-do Slack lists with the due `date_due`, created at 1.
+fn due_todo(id: &str, status: &str, date_due: i64) -> Value {
+    json!({
+        "id": id, "title": "Call Bob", "status": status, "date_created": 1, "date_due": date_due,
+        "source_type": "manual"
+    })
+}
+
+fn kept(todo_id: &str, done: bool, due: Option<i64>) -> SnapshotTodo {
+    SnapshotTodo { todo_id: todo_id.to_owned(), done, due }
+}
+
+/// U1's snapshot of [`NIGHT`] holding `todos`.
+fn snapshot_of_u1(todos: Vec<SnapshotTodo>) -> Vec<Snapshot> {
+    vec![Snapshot { slack_team_id: "T1".to_owned(), slack_user_id: "U1".to_owned(), todos }]
+}
+
+/// A pass that keeps a snapshot stores exactly what Slack listed: each to-do's id, whether it is done, and its due
+/// to the second, none where Slack wrote a cleared due (the creation time); the pass then sends as it would. A
+/// second pass of the same night, over a list that changed meanwhile, still ends done and leaves the first snapshot
+/// as it was. That the snapshot comes before the sends is pinned by the pass that cannot keep it, below.
+/// Mutations: the due floored to the minute, `done` read from another status, a cleared due kept as a due, the
+/// snapshot not kept, the night's existing snapshot (`Ok(false)`) read as a failure, the snapshot replaced.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_pass_keeps_the_snapshot_of_what_slack_listed() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    {
+        let mut world = rig.world();
+        world.todos.extend([
+            due_todo("T1", "pending", 1_765_000_037),
+            todo("T2", "completed", "Call Ann", None),
+            due_todo("T3", "snoozed", 1),
+        ]);
+        world.tasks.push(task("k1", "Call Bob", "T1", Some(5)));
+    }
+    rig.store.remember_pair(connection.id, "T1", "k1", PENDING, None).await?;
+    let first = rig.run_pass(&connection, &keeping(&rig.store)).await?;
+    be::sure!(matches!(first, PassEnd::Done(_)), "{first:?}")?;
+    be::eq!(rig.updates(), vec![update("T1", "completed")])?;
+    let want =
+        snapshot_of_u1(vec![kept("T1", false, Some(1_765_000_037)), kept("T2", true, None), kept("T3", false, None)]);
+    be::eq!(rig.store.snapshots(NIGHT, Some("U1")).await?, want)?;
+
+    rig.world().todos = vec![due_todo("T1", "completed", 1_765_000_037)];
+    let second = rig.run_pass(&connection, &keeping(&rig.store)).await?;
+    be::sure!(matches!(second, PassEnd::Done(_)), "{second:?}")?;
+    be::eq!(rig.store.snapshots(NIGHT, Some("U1")).await?, want)?;
+    Ok(())
+}
+
+/// A pass whose snapshot cannot be kept (the night is no date) fails after its two reads and sends nothing to Slack
+/// or OpenTodo and remembers nothing; the same pass with a good night sends both. Mutations: the failure to keep
+/// ignored, the snapshot kept after the sends.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_pass_that_cannot_keep_its_snapshot_sends_nothing() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    {
+        let mut world = rig.world();
+        world.todos.extend([todo("T1", "pending", "Call Bob", None), todo("T2", "pending", "Call Ann", None)]);
+        world.tasks.push(task("k1", "Call Bob", "T1", Some(5)));
+    }
+    rig.store.remember_pair(connection.id, "T1", "k1", PENDING, None).await?;
+    let no_date = Run { keep: Some(Keep { store: &rig.store, night: "tonight" }), ..Run::asked() };
+    be::eq!(rig.run_pass(&connection, &no_date).await?, PassEnd::Failed)?;
+    be::len!(rig.slack_calls("todos.list"), 1)?;
+    be::empty!(rig.updates())?;
+    be::empty!(rig.opentodo_writes())?;
+    be::eq!(rig.memory(connection.id, "T1").await?, Some(PENDING))?;
+    be::empty!(rig.store.snapshot_nights().await?)?;
+
+    let end = rig.run_pass(&connection, &keeping(&rig.store)).await?;
+    be::eq!(end, PassEnd::Done(Outcome { created: 1, to_slack: 1, ..Outcome::default() }))?;
+    be::eq!(rig.updates(), vec![update("T1", "completed")])?;
+    be::eq!(rig.opentodo_writes(), vec!["POST /api/v1/tasks".to_owned()])?;
+    be::eq!(rig.memory(connection.id, "T1").await?, Some(DONE))?;
+    Ok(())
+}
+
+/// A shown pass lists, plans and keeps its snapshot, sends and creates nothing, rewrites nothing for a re-import
+/// and remembers nothing; it starts the cooldown, leaves the update Slack refused refused (the next watch round still
+/// does not send it), leaves the re-import exactly as it was, uncounted, leaves `last_done` unset and is not counted
+/// in the metrics, and returns the counts the sent pass then has, the re-import's rewrite aside. The same pass sent
+/// does all of it. Mutations: `last_pass` not set, `refused` cleared, the re-import carried on or counted (its idle
+/// count moves, or the shown pass rewrites the task), `last_done` replaced, a send or a memory written, the pass
+/// counted in `pass_ended`, the snapshot not kept in a shown pass, other counts than `describe`'s.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_shown_pass_sends_nothing_and_leaves_the_person_as_it_was() -> erris::Result<()> {
+    let rig = rig(Duration::from_secs(3600)).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    {
+        let mut world = rig.world();
+        world.todos.extend([
+            todo("T1", "pending", "Call Bob", None),
+            todo("T2", "pending", "Call Ann", None),
+            todo("T3", "pending", "Call Cid", None),
+        ]);
+        world.tasks.extend([task("k1", "Call Bob", "T1", Some(5)), old_task("k3", "Call Cid", "T3")]);
+        world.update = UpdateAnswer::Refused("not_allowed");
+    }
+    rig.store.remember_pair(connection.id, "T1", "k1", PENDING, None).await?;
+    rig.store.remember_pair(connection.id, "T3", "k3", PENDING, None).await?;
+    rig.watch_rounds(1).await;
+    be::eq!(rig.updates(), vec![update("T1", "completed")])?;
+    rig.world().update = UpdateAnswer::Took;
+    {
+        let mut person = rig.fleet.person(connection.id).await;
+        be::none!(rig.fleet.cooldown_left(&person))?;
+        person.reimport = Some(Reimport::default());
+    }
+
+    let show = Run { show: true, ..keeping(&rig.store) };
+    let shown = rig.run_pass(&connection, &show).await?;
+    be::len!(rig.slack_calls("todos.list"), 1)?;
+    be::len!(rig.updates(), 1)?;
+    be::empty!(rig.opentodo_writes())?;
+    be::eq!(rig.memory(connection.id, "T1").await?, Some(PENDING))?;
+    be::none!(rig.memory(connection.id, "T2").await?)?;
+    be::len!(rig.store.snapshots(NIGHT, Some("U1")).await?, 1)?;
+    be::eq!(sample(&rig.metrics, "todosync_passes_total{end=\"done\"}")?, Some("0".to_owned()))?;
+    {
+        let person = rig.fleet.person(connection.id).await;
+        be::some!(rig.fleet.cooldown_left(&person))?;
+        be::none!(person.last_done)?;
+        let reimport = be::some!(person.reimport.as_ref())?;
+        be::eq!((reimport.idle, reimport.left, reimport.done, reimport.handled.len()), (0, None, false, 0))?;
+    }
+    rig.watch_rounds(1).await;
+    be::len!(rig.updates(), 1, "the shown pass let the refused update go")?;
+
+    let sent = rig.run_pass(&connection, &Run::asked()).await?;
+    let PassEnd::Done(outcome) = sent else { return Err(erris::report!("the sent pass ended {sent:?}")) };
+    be::eq!(outcome, Outcome { created: 1, to_slack: 1, reworded: 1, ..Outcome::default() })?;
+    be::eq!(shown, PassEnd::Done(Outcome { reworded: 0, ..outcome }))?;
+    be::eq!(rig.updates(), vec![update("T1", "completed"), update("T1", "completed")])?;
+    be::eq!(rig.memory(connection.id, "T1").await?, Some(DONE))?;
+    be::eq!(rig.rewrites().into_iter().map(|(task, _)| task).collect::<Vec<_>>(), vec!["k3".to_owned()])?;
+    be::eq!(sample(&rig.metrics, "todosync_passes_total{end=\"done\"}")?, Some("1".to_owned()))?;
+    let person = rig.fleet.person(connection.id).await;
+    be::some!(person.last_done)?;
+    be::none!(person.reimport.as_ref())?;
+    Ok(())
+}
+
+/// Shown passes that meet a dead token end as `DeadToken` but are not counted towards disabling: three in a row
+/// leave the connection active, where three sent passes disable it. Mutation: a shown pass settled.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_shown_pass_never_counts_a_dead_token() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    rig.world().slack_dead = true;
+    let show = Run { show: true, ..Run::asked() };
+    for _ in 0..3 {
+        be::eq!(rig.run_pass(&connection, &show).await?, PassEnd::DeadToken)?;
+    }
+    be::eq!(rig.active().await?, vec![connection.id])?;
+    for _ in 0..3 {
+        be::eq!(rig.run_pass(&connection, &Run::asked()).await?, PassEnd::DeadToken)?;
+    }
+    be::empty!(rig.active().await?)?;
+    Ok(())
+}
+
+/// A pass is given up at its own time limit: against an OpenTodo that answers half a second late, a pass given a
+/// tenth of a second fails, and the same pass as a person asks for it ends done. Mutation: `PASS_TIMEOUT` used in
+/// place of the run's limit.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_pass_is_given_up_at_its_own_time_limit() -> erris::Result<()> {
+    let rig = paced_rig(Duration::ZERO, Duration::from_millis(500)).await?;
+    let connection = rig.connect("U1", "O1").await?;
+    let short = Run { time_limit: Duration::from_millis(100), ..Run::asked() };
+    be::eq!(rig.run_pass(&connection, &short).await?, PassEnd::Failed)?;
+    be::sure!(matches!(rig.run_pass(&connection, &Run::asked()).await?, PassEnd::Done(_)), "the asked pass failed")?;
     Ok(())
 }
