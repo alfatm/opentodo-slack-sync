@@ -109,7 +109,7 @@ impl Rig {
     }
 
     async fn round(&self, show: bool) -> erris::Result<Tally> {
-        be::some!(round(&self.commands, show, &TimeZone::UTC).await).track()
+        be::some!(round(&self.commands, show, &TimeZone::UTC, Timestamp::now()).await).track()
     }
 }
 
@@ -133,7 +133,7 @@ async fn a_round_passes_every_active_person_in_order() -> erris::Result<()> {
 
     let held = rig.fleet.person(second.id).await;
     let commands = rig.commands.clone();
-    let running = tokio::spawn(async move { round(&commands, false, &TimeZone::UTC).await });
+    let running = tokio::spawn(async move { round(&commands, false, &TimeZone::UTC, Timestamp::now()).await });
     be::sure!(until(|| rig.listed_users().len() == 1).await, "U1 was not passed")?;
     rig.store.disable(second.id, "gone").await?;
     drop(held);
@@ -248,6 +248,38 @@ async fn a_round_drops_the_snapshots_older_than_fourteen_nights() -> erris::Resu
     Ok(())
 }
 
+/// The night a round keeps its snapshots under is the date of the moment it was planned for, not of the wall clock
+/// when it starts: a round planned for yesterday keeps them under yesterday. Mutation: the night taken from the
+/// wall clock (a clock stepped back puts tonight's snapshot on the night before, which already has one).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_round_keeps_its_snapshots_under_the_night_it_was_planned_for() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    rig.connect("U1", "O1").await?;
+    rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
+    let planned = Timestamp::now().checked_sub(Span::new().hours(24))?;
+    be::some!(round(&rig.commands, true, &TimeZone::UTC, planned).await)?;
+    let yesterday = planned.to_zoned(TimeZone::UTC).date().to_string();
+    let kept = rig.store.snapshots(&yesterday, None).await?;
+    be::eq!(kept.into_iter().map(|snapshot| snapshot.slack_user_id).collect::<Vec<_>>(), users(&["U1"]))?;
+    be::empty!(rig.kept_tonight().await?)?;
+    Ok(())
+}
+
+/// A person a follow-up pass already waits for is passed by: that pass is theirs for the night, and the cooldown a
+/// pass of the round would start could make it drop itself. Mutation: the follow-up not looked at (the person listed
+/// by the round).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_person_a_follow_up_waits_for_is_passed_by() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let paired = rig.connect("U1", "O1").await?;
+    rig.fleet.person(paired.id).await.delayed = true;
+    be::eq!(rig.round(true).await?, Tally { people: 1, done: 0, failed: 0 })?;
+    be::empty!(rig.pages())?;
+    Ok(())
+}
+
 /// A person still in their cooldown is passed once it is over: the round's listing comes about the cooldown (1 s)
 /// after the one a person asked for, where it would follow at once. Mutation: the cooldown not waited for.
 #[tokio::test]
@@ -261,15 +293,16 @@ async fn a_round_waits_for_the_cooldown() -> erris::Result<()> {
         user_id: "U1".to_owned(),
         team_id: "T1".to_owned(),
     };
+    // The cooldown starts with the asked pass, after this moment: the nightly listing comes a cooldown after it at
+    // the earliest, however long either pass took.
+    let before = Instant::now();
     rig.commands.handle(shortcut).await;
     be::eq!(rig.round(true).await?, Tally { people: 1, done: 1, failed: 0 })?;
     let pages = rig.pages();
     be::len!(pages, 2)?;
-    let (asked, nightly) = (be::some!(pages.first())?.1, be::some!(pages.last())?.1);
-    // The cooldown runs from the start of a pass, a few reads before its listing: the two listings are the cooldown
-    // apart give or take how long those reads took each time.
-    let apart = nightly.saturating_duration_since(asked);
-    be::sure!(apart >= cooldown.saturating_sub(Duration::from_millis(200)), "only {apart:?} apart")?;
+    let nightly = be::some!(pages.last())?.1;
+    let apart = nightly.saturating_duration_since(before);
+    be::sure!(apart >= cooldown, "only {apart:?} after the asked pass began")?;
     Ok(())
 }
 
@@ -283,7 +316,7 @@ async fn a_stop_lets_the_pass_in_flight_finish_and_starts_nobody_else() -> erris
     let first = rig.connect("U1", "O1").await?;
     rig.connect("U2", "O2").await?;
     rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
-    let ended = rig.commands.start_round(false, TimeZone::UTC);
+    let ended = rig.commands.start_round(false, TimeZone::UTC, Timestamp::now());
     be::sure!(until(|| rig.listed_users().len() == 1).await, "U1 was not passed")?;
     rig.commands.drain(Duration::from_secs(10)).await;
     be::eq!(rig.remembered(first.id).await?, users(&["T1"]), "the pass in flight did not finish")?;

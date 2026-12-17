@@ -5,13 +5,16 @@
 //!   the gap; one the clock reads twice starts it once, at the first. A restart during a round does not resume it: the
 //!   next round is the next night's.
 //! - The people go one after another, in the order the connections are listed, each at most
-//!   [`PASS_TIME_LIMIT`]. Every request for a page of to-dos, of one person or the next, is [`PAGE_GAP`] after the
-//!   one before: at most 40 a minute of the 50 Slack allows on `todos.list` to the whole app.
-//! - Each pass first keeps the person's snapshot of the night (the date in `TIMEZONE` the round started on), and the
-//!   round first drops the snapshots older than [`SNAPSHOT_NIGHTS`] nights.
-//! - A pass is quiet: nobody is written to, whatever its end. One that fails is not tried again that night; the next
-//!   person is passed all the same. With `NIGHTLY_SYNC=show` every pass is only shown; `DRY_RUN=true` makes every
-//!   pass a dry run whatever `NIGHTLY_SYNC` says.
+//!   [`PASS_TIME_LIMIT`]. Every request of the round for a page of to-dos, of one person or the next, is
+//!   [`PAGE_GAP`] after the one before: the round itself asks at most 40 a minute of the 50 Slack allows on
+//!   `todos.list` to the whole app; a Sync a person asks for meanwhile comes on top.
+//! - Each pass first keeps the person's snapshot of the night (the date in `TIMEZONE` of the moment the round was
+//!   planned for), and the round first drops the snapshots older than [`SNAPSHOT_NIGHTS`] nights.
+//! - A pass goes the way of one nobody asked for: no reply, and a message only where a background pass sends one (a
+//!   re-import given up). One that fails is not tried again that night; the next person is passed all the same. A
+//!   person a follow-up pass already waits for is passed by: that pass is theirs for the night.
+//! - With `NIGHTLY_SYNC=show` every pass is only shown; `DRY_RUN=true` makes every pass a dry run whatever
+//!   `NIGHTLY_SYNC` says.
 //! - On stop the pass in flight finishes within the stop's deadline, and no further person starts.
 
 use crate::commands::Commands;
@@ -99,7 +102,7 @@ pub async fn run(commands: Commands, nightly: Nightly, zone: Zone, mut stop: wat
         let wait = Duration::try_from(at.duration_since(Timestamp::now())).unwrap_or_default();
         tokio::select! {
             () = tokio::time::sleep(wait) => {
-                let ended = commands.start_round(nightly.show, zone.tz.clone());
+                let ended = commands.start_round(nightly.show, zone.tz.clone(), at);
                 tokio::select! {
                     _ = ended => {},
                     _ = stop.changed() => running = false,
@@ -110,11 +113,12 @@ pub async fn run(commands: Commands, nightly: Nightly, zone: Zone, mut stop: wat
     }
 }
 
-/// One round for the night that is the date in `tz` now; see the module. `None` when the connections could not be
-/// listed: a warning, and no round that night.
-pub async fn round(commands: &Commands, show: bool, tz: &TimeZone) -> Option<Tally> {
+/// One round for the night that is the date in `tz` of `at`, the moment it was planned for (not the wall clock when it
+/// starts, which a clock stepped back can put on the day before); see the module. `None` when the connections could
+/// not be listed: a warning, and no round that night.
+pub async fn round(commands: &Commands, show: bool, tz: &TimeZone, at: Timestamp) -> Option<Tally> {
     let started = tokio::time::Instant::now();
-    let today = Timestamp::now().to_zoned(tz.clone()).date();
+    let today = at.to_zoned(tz.clone()).date();
     let night = today.to_string();
     let store = commands.store();
     let dropped = drop_old(store, today).await;

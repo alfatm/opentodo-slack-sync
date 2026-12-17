@@ -40,6 +40,7 @@ use crate::pass::{Outcome, Reimport, Run, template_of, worded_by};
 use crate::web::BASE;
 use crate::{home, nightly};
 use erris::prelude::*;
+use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use model::{Task, TaskPatch};
 use slack::{Incoming, Reply, ReplyButton};
@@ -205,11 +206,11 @@ impl Commands {
     /// Runs one nightly round ([`nightly::round`]) as work [`Commands::drain`] waits for, so a stop lets the pass in
     /// flight finish and starts no further person. The receiver ends once the round is over, or at once when the
     /// service is stopping and the round did not start.
-    pub fn start_round(&self, show: bool, tz: TimeZone) -> oneshot::Receiver<()> {
+    pub fn start_round(&self, show: bool, tz: TimeZone, at: Timestamp) -> oneshot::Receiver<()> {
         let (over, ended) = oneshot::channel::<()>();
         let commands = self.clone();
         self.spawn(async move {
-            nightly::round(&commands, show, &tz).await;
+            nightly::round(&commands, show, &tz, at).await;
             drop(over);
         });
         ended
@@ -221,11 +222,12 @@ impl Commands {
         until_stopped(&mut stop, tokio::time::sleep(wait)).await.is_some()
     }
 
-    /// One full pass of connection `connection_id` in a nightly round, run as `run`, nobody written to whatever its
-    /// end; it goes the way of a quiet pass, with its follow-ups (none for a shown pass), but a failure is not tried
-    /// again. It waits until nothing else works for the person and until their cooldown is over, not holding them
-    /// meanwhile, then reads the connection again. `None` when it is gone or disabled since, or the service is
-    /// stopping before the pass starts; a connection that cannot be read is a warning and [`PassEnd::Failed`].
+    /// One full pass of connection `connection_id` in a nightly round, run as `run`; it goes the way of a quiet pass
+    /// a person did not ask for, with its follow-ups (none for a shown pass), but a failure is not tried again. It
+    /// waits until nothing else works for the person and until their cooldown is over, not holding them meanwhile,
+    /// then reads the connection again. `None` when it is gone or disabled since, when a follow-up pass already
+    /// waits for the person (that pass is their pass of the night), or when the service is stopping before the pass
+    /// starts; a connection that cannot be read is a warning and [`PassEnd::Failed`].
     pub async fn nightly_pass(&self, connection_id: i64, run: &Run<'_>) -> Option<PassEnd> {
         let fleet = &self.inner.fleet;
         let mut stop = self.inner.stop.subscribe();
@@ -236,6 +238,12 @@ impl Commands {
             until_stopped(&mut stop, tokio::time::sleep(wait)).await?;
             person = until_stopped(&mut stop, fleet.person(connection_id)).await?;
             left = fleet.cooldown_left(&person);
+        }
+        // A follow-up pass already waits for the person: it is a full pass of its own, and the cooldown a pass of the
+        // round would start could make it drop itself, the messages it was to carry on left for their next Sync.
+        if person.delayed {
+            tracing::debug!(connection = connection_id, "a follow-up pass is due; passed by in the nightly round");
+            return None;
         }
         let read = self.inner.store.connection_by_id(connection_id).await;
         let connection = match read {
