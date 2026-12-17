@@ -746,6 +746,7 @@ impl Store {
         night: &str,
         todos: &[SnapshotTodo],
     ) -> erris::Result<bool> {
+        night_well_formed(night)?;
         let mut seen = BTreeSet::new();
         let mut ids = Vec::with_capacity(todos.len());
         let mut done = Vec::with_capacity(todos.len());
@@ -805,6 +806,7 @@ impl Store {
     /// id; with `slack_user_id`, only that person's (any team). Empty when there is none. A `night` that is no date
     /// is an error naming it.
     pub async fn snapshots(&self, night: &str, slack_user_id: Option<&str>) -> erris::Result<Vec<Snapshot>> {
+        night_well_formed(night)?;
         let rows: Vec<(String, String, String, bool, Option<i64>)> = sqlx::query_as(
             "SELECT slack_team_id, slack_user_id, todo_id, done, due FROM todo_snapshot \
              WHERE night = $1::date AND ($2::text IS NULL OR slack_user_id = $2) \
@@ -841,6 +843,7 @@ impl Store {
     /// Deletes every snapshot of a night before `night`; the number of rows deleted. A `night` that is no date is an
     /// error naming it, and nothing is deleted.
     pub async fn drop_snapshots_before(&self, night: &str) -> erris::Result<u64> {
+        night_well_formed(night)?;
         let deleted = sqlx::query("DELETE FROM todo_snapshot WHERE night < $1::date")
             .bind(night)
             .execute(&self.pool)
@@ -848,6 +851,23 @@ impl Store {
             .wrap_report(format_args!("deleting the snapshots of the nights before {night}"))?;
         Ok(deleted.rows_affected())
     }
+}
+
+/// Refuses a night that is not written `YYYY-MM-DD`. PostgreSQL would read `infinity`, `today`, `epoch`, a BC year
+/// or a day-first date as a date, and `infinity` handed to [`Store::drop_snapshots_before`] would delete every
+/// snapshot; whether the digits make a calendar day is left to PostgreSQL.
+fn night_well_formed(night: &str) -> erris::Result<()> {
+    let shape = night.len() == 10
+        && night.bytes().enumerate().all(|(at, byte)| {
+            match at {
+                4 | 7 => byte == b'-',
+                _ => byte.is_ascii_digit(),
+            }
+        });
+    if shape {
+        return Ok(());
+    }
+    Err(erris::report!("refusing the night {night:?}: a night is written YYYY-MM-DD"))
 }
 
 /// Whether `id` has the shape [`Store::save_pending`] hands out: 64 lowercase hex characters.

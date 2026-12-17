@@ -885,15 +885,16 @@ async fn a_snapshot_survives_a_reconnect() -> erris::Result<()> {
     Ok(())
 }
 
-/// A night that is no date, a word or a day the month does not have, is an error naming it wherever a night is
-/// taken, and keeping one stores nothing, while the same calls with a date go through. Mutations: the night written or
-/// compared as text, the value left out of the error, a bad night read as "no snapshot".
+/// A night that is no date (a word, a day the month does not have, a date not written YYYY-MM-DD) is an error naming
+/// it wherever a night is taken, and keeping one stores nothing, while the same calls with a date go through.
+/// Mutations: the night written or compared as text, the value left out of the error, a bad night read as "no
+/// snapshot", PostgreSQL's loose reading of a date trusted (`infinity` handed to the drop deletes every snapshot).
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_night_that_is_no_date_is_an_error() -> erris::Result<()> {
     let store = fresh_store().await?;
     let todos = [snapshot_todo("Td1", false, None)];
-    for night in ["tonight", "2026-02-30"] {
+    for night in ["tonight", "2026-02-30", "infinity", "-infinity", "today", "epoch", "12/01/2026", "2026-12-1"] {
         let kept = be::err!(store.keep_snapshot("T1", "U1", night, &todos).await)?;
         let read = be::err!(store.snapshots(night, None).await)?;
         let dropped = be::err!(store.drop_snapshots_before(night).await)?;
@@ -906,5 +907,25 @@ async fn a_night_that_is_no_date_is_an_error() -> erris::Result<()> {
     be::sure!(store.keep_snapshot("T1", "U1", NIGHT, &todos).await?, "a date was refused")?;
     be::eq!(store.snapshots(NIGHT, None).await?, vec![snapshot("T1", "U1", todos.to_vec())])?;
     be::eq!(store.drop_snapshots_before(NIGHT).await?, 0)?;
+    let refused = be::err!(store.drop_snapshots_before("infinity").await)?;
+    be::contains!(format!("{refused:?}"), "infinity")?;
+    be::eq!(store.snapshots(NIGHT, None).await?, vec![snapshot("T1", "U1", todos.to_vec())])?;
+    Ok(())
+}
+
+/// Catches the advisory lock left out: two first snapshots of one night at once would both find the night free and
+/// end up merged into one.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn two_snapshots_of_one_night_at_once_keep_one_of_them_whole() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let first = [snapshot_todo("Td1", false, None), snapshot_todo("Td2", true, Some(1_700_000_000))];
+    let second = [snapshot_todo("Td3", false, None), snapshot_todo("Td4", false, Some(1_700_000_060))];
+    let (kept_first, kept_second) =
+        tokio::join!(store.keep_snapshot("T1", "U1", NIGHT, &first), store.keep_snapshot("T1", "U1", NIGHT, &second),);
+    let (kept_first, kept_second) = (kept_first?, kept_second?);
+    be::sure!(kept_first != kept_second, "both or neither snapshot was kept")?;
+    let winner = if kept_first { first.to_vec() } else { second.to_vec() };
+    be::eq!(store.snapshots(NIGHT, None).await?, vec![snapshot("T1", "U1", winner)])?;
     Ok(())
 }
