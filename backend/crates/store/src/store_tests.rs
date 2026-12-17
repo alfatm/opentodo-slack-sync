@@ -1,7 +1,18 @@
 //! Tests of [`crate::Store`]. The `Debug` ones are pure; the rest need PostgreSQL (`just test-db`), each in a
 //! schema of its own so they run in parallel.
 
-use crate::{Connection, Hook, NewConnection, PairMemory, PendingSlack, Store, StoredPair, Template};
+use crate::{
+    Connection,
+    Hook,
+    NewConnection,
+    PairMemory,
+    PendingSlack,
+    Snapshot,
+    SnapshotTodo,
+    Store,
+    StoredPair,
+    Template,
+};
 use aws_lc_rs::rand;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -12,6 +23,10 @@ use sqlx::{AssertSqlSafe, PgPool};
 const SLACK_TOKEN: &str = "xoxp-1-secret-slack-token";
 const OPENTODO_TOKEN: &str = "ot-secret-opentodo-token";
 const WEBHOOK_SECRET: &str = "wh-secret-webhook-secret";
+/// Three nights in a row.
+const EARLIER_NIGHT: &str = "2026-11-29";
+const NIGHT: &str = "2026-11-30";
+const NEXT_NIGHT: &str = "2026-12-01";
 
 /// The server the database tests use, set by `just test-db` and by CI.
 #[expect(clippy::disallowed_methods, reason = "the database tests take their server from the environment")]
@@ -81,6 +96,14 @@ fn hook(id: &str, secret: &str) -> Hook {
 
 fn template(title: &str, description: &str) -> Template {
     Template { title: title.to_owned(), description: description.to_owned() }
+}
+
+fn snapshot_todo(id: &str, done: bool, due: Option<i64>) -> SnapshotTodo {
+    SnapshotTodo { todo_id: id.to_owned(), done, due }
+}
+
+fn snapshot(team: &str, user: &str, todos: Vec<SnapshotTodo>) -> Snapshot {
+    Snapshot { slack_team_id: team.to_owned(), slack_user_id: user.to_owned(), todos }
 }
 
 /// `Debug` of everything that holds a token or a webhook secret shows the ids and none of the credentials; a
@@ -727,5 +750,161 @@ async fn a_pair_is_found_by_its_task_within_its_connection() -> erris::Result<()
     store.remember_pair(mine.id, "Td3", "task-1", PairMemory { done: false, due: None }).await?;
     let twice = be::err!(store.pair_by_task(mine.id, "task-1").await)?;
     be::contains!(format!("{twice:?}"), &format!("task task-1 of connection {}", mine.id))?;
+    Ok(())
+}
+
+/// A snapshot kept reads back: every person of the night, ordered by team and user whatever the order they were kept
+/// in, each one's to-dos ordered by id with `done` and `due` (a value, not cut to the minute, and none) intact; with a
+/// Slack user, only that person's, in any team; another night's to-dos stay out, and a night or a user without a
+/// snapshot is empty. Mutations: the night or the user not filtered, `due` lost or cut, `done` read from the wrong
+/// column, the order not given, one person's to-dos handed to the next.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_snapshot_reads_back_per_person_and_night() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let kept = store
+        .keep_snapshot("T1", "U2", NIGHT, &[snapshot_todo("Td2", true, None), snapshot_todo("Td1", false, Some(47))])
+        .await?;
+    be::sure!(kept, "the first snapshot of a night was not kept")?;
+    store.keep_snapshot("T2", "U1", NIGHT, &[snapshot_todo("Td7", false, None)]).await?;
+    store.keep_snapshot("T1", "U1", NIGHT, &[snapshot_todo("Td9", true, Some(1_700_000_047))]).await?;
+    store.keep_snapshot("T1", "U1", NEXT_NIGHT, &[snapshot_todo("Td5", false, Some(60))]).await?;
+
+    let first = snapshot("T1", "U1", vec![snapshot_todo("Td9", true, Some(1_700_000_047))]);
+    let second = snapshot("T1", "U2", vec![snapshot_todo("Td1", false, Some(47)), snapshot_todo("Td2", true, None)]);
+    let third = snapshot("T2", "U1", vec![snapshot_todo("Td7", false, None)]);
+    be::eq!(store.snapshots(NIGHT, None).await?, vec![first.clone(), second.clone(), third.clone()])?;
+    be::eq!(store.snapshots(NIGHT, Some("U1")).await?, vec![first, third])?;
+    be::eq!(store.snapshots(NIGHT, Some("U2")).await?, vec![second])?;
+    be::eq!(
+        store.snapshots(NEXT_NIGHT, None).await?,
+        vec![snapshot("T1", "U1", vec![snapshot_todo("Td5", false, Some(60))])]
+    )?;
+    be::empty!(store.snapshots(NEXT_NIGHT, Some("U2")).await?)?;
+    be::empty!(store.snapshots(NIGHT, Some("T1")).await?)?;
+    be::empty!(store.snapshots(EARLIER_NIGHT, None).await?)?;
+    Ok(())
+}
+
+/// The first snapshot of a night stays: a second one for the same person and night answers `false` and changes
+/// nothing, neither a to-do it has in common nor one it adds, while the same call for another night, for another
+/// person and for the same user id in another team answers `true` and is kept. An empty one stores nothing, answers
+/// `true` and does not take the night. Mutations: the second one replacing or merging into the first; the night, the
+/// user or the team left out of "already there"; an empty snapshot refused or holding the night.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn the_first_snapshot_of_a_night_stays() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let first = [snapshot_todo("Td1", false, Some(60))];
+    let later = [snapshot_todo("Td1", true, None), snapshot_todo("Td2", false, None)];
+    be::sure!(store.keep_snapshot("T1", "U1", NIGHT, &first).await?, "the first snapshot was not kept")?;
+    be::sure!(!store.keep_snapshot("T1", "U1", NIGHT, &later).await?, "a second snapshot of the night was kept")?;
+    be::eq!(store.snapshots(NIGHT, None).await?, vec![snapshot("T1", "U1", first.to_vec())])?;
+
+    be::sure!(store.keep_snapshot("T1", "U1", NEXT_NIGHT, &later).await?, "another night was refused")?;
+    be::sure!(store.keep_snapshot("T1", "U2", NIGHT, &later).await?, "another person was refused")?;
+    be::sure!(store.keep_snapshot("T2", "U1", NIGHT, &later).await?, "another team was refused")?;
+    be::eq!(store.snapshots(NEXT_NIGHT, None).await?, vec![snapshot("T1", "U1", later.to_vec())])?;
+    be::eq!(
+        store.snapshots(NIGHT, None).await?,
+        vec![
+            snapshot("T1", "U1", first.to_vec()),
+            snapshot("T1", "U2", later.to_vec()),
+            snapshot("T2", "U1", later.to_vec()),
+        ]
+    )?;
+
+    be::sure!(store.keep_snapshot("T1", "U3", NIGHT, &[]).await?, "an empty snapshot was refused")?;
+    be::empty!(store.snapshots(NIGHT, Some("U3")).await?)?;
+    be::sure!(store.keep_snapshot("T1", "U3", NIGHT, &first).await?, "an empty snapshot took the night")?;
+    be::eq!(store.snapshots(NIGHT, Some("U3")).await?, vec![snapshot("T1", "U3", first.to_vec())])?;
+    Ok(())
+}
+
+/// A to-do id that comes twice in one call is kept as its first occurrence, and the rest of the snapshot with it.
+/// Mutations: a plain insert of every row (the whole snapshot fails on the key), the last occurrence winning.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_to_do_repeated_in_a_snapshot_is_kept_as_first_seen() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let todos =
+        [snapshot_todo("Td1", false, Some(60)), snapshot_todo("Td2", true, None), snapshot_todo("Td1", true, None)];
+    be::sure!(store.keep_snapshot("T1", "U1", NIGHT, &todos).await?, "the snapshot was not kept")?;
+    be::eq!(
+        store.snapshots(NIGHT, None).await?,
+        vec![snapshot("T1", "U1", vec![snapshot_todo("Td1", false, Some(60)), snapshot_todo("Td2", true, None)])]
+    )?;
+    Ok(())
+}
+
+/// Dropping the snapshots before a night deletes the earlier nights, every person's, and answers the rows deleted; the
+/// night itself and later ones stay, and dropping again deletes nothing. The nights are listed once each, newest
+/// first, whatever the order they were kept in. Mutations: `<=` in place of `<`, the comparison turned round, the
+/// count not of rows, the nights oldest first or once per row.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn old_snapshots_are_dropped_and_the_nights_left_are_listed_newest_first() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let two = [snapshot_todo("Td1", false, None), snapshot_todo("Td2", true, Some(60))];
+    let one = [snapshot_todo("Td3", false, None)];
+    store.keep_snapshot("T1", "U1", NIGHT, &two).await?;
+    store.keep_snapshot("T1", "U2", NIGHT, &one).await?;
+    store.keep_snapshot("T1", "U1", NEXT_NIGHT, &two).await?;
+    store.keep_snapshot("T1", "U1", EARLIER_NIGHT, &two).await?;
+    store.keep_snapshot("T1", "U2", EARLIER_NIGHT, &one).await?;
+    be::eq!(store.snapshot_nights().await?, vec![NEXT_NIGHT, NIGHT, EARLIER_NIGHT])?;
+
+    be::eq!(store.drop_snapshots_before(NIGHT).await?, 3)?;
+    be::eq!(store.snapshot_nights().await?, vec![NEXT_NIGHT, NIGHT])?;
+    be::empty!(store.snapshots(EARLIER_NIGHT, None).await?)?;
+    be::eq!(
+        store.snapshots(NIGHT, None).await?,
+        vec![snapshot("T1", "U1", two.to_vec()), snapshot("T1", "U2", one.to_vec())]
+    )?;
+    be::eq!(store.snapshots(NEXT_NIGHT, None).await?, vec![snapshot("T1", "U1", two.to_vec())])?;
+    be::eq!(store.drop_snapshots_before(NIGHT).await?, 0)?;
+    be::eq!(store.snapshot_nights().await?, vec![NEXT_NIGHT, NIGHT])?;
+    Ok(())
+}
+
+/// A snapshot survives its person's reconnect, unlike the pairs of the replaced connection, and a person nobody
+/// connected can have one. Mutations: a foreign key to `connection` (the unconnected person refused), with
+/// `ON DELETE CASCADE` (gone with the reconnect).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_snapshot_survives_a_reconnect() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let old = upsert(&store, &new_connection("U1", "O1", "a")).await?;
+    let todos = [snapshot_todo("Td1", true, Some(60))];
+    store.keep_snapshot("T1", "U1", NIGHT, &todos).await?;
+    store.keep_snapshot("T1", "U404", NIGHT, &todos).await?;
+    let new = upsert(&store, &new_connection("U1", "O1", "b")).await?;
+    be::ne!(new.id, old.id)?;
+    be::eq!(store.snapshots(NIGHT, Some("U1")).await?, vec![snapshot("T1", "U1", todos.to_vec())])?;
+    be::eq!(store.snapshots(NIGHT, Some("U404")).await?, vec![snapshot("T1", "U404", todos.to_vec())])?;
+    Ok(())
+}
+
+/// A night that is no date, a word or a day the month does not have, is an error naming it wherever a night is
+/// taken, and keeping one stores nothing, while the same calls with a date go through. Mutations: the night written or
+/// compared as text, the value left out of the error, a bad night read as "no snapshot".
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_night_that_is_no_date_is_an_error() -> erris::Result<()> {
+    let store = fresh_store().await?;
+    let todos = [snapshot_todo("Td1", false, None)];
+    for night in ["tonight", "2026-02-30"] {
+        let kept = be::err!(store.keep_snapshot("T1", "U1", night, &todos).await)?;
+        let read = be::err!(store.snapshots(night, None).await)?;
+        let dropped = be::err!(store.drop_snapshots_before(night).await)?;
+        for failed in [&kept, &read, &dropped] {
+            be::contains!(format!("{failed:?}"), night)?;
+        }
+    }
+    be::eq!(count(&store, "SELECT count(*) FROM todo_snapshot").await?, 0)?;
+
+    be::sure!(store.keep_snapshot("T1", "U1", NIGHT, &todos).await?, "a date was refused")?;
+    be::eq!(store.snapshots(NIGHT, None).await?, vec![snapshot("T1", "U1", todos.to_vec())])?;
+    be::eq!(store.drop_snapshots_before(NIGHT).await?, 0)?;
     Ok(())
 }

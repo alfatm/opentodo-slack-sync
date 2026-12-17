@@ -15,6 +15,10 @@
 //!   sealed like the tokens, bound to the webhook's id. A reconnect starts without a webhook.
 //! - A person's task template belongs to the person (Slack team and user), not to a connection row: a reconnect
 //!   keeps it.
+//! - A snapshot of a person's to-dos, taken before a night's sync writes anything, belongs to the person alike: a
+//!   reconnect keeps it. It holds what the service can change on a to-do in Slack (whether it is done, and its due)
+//!   under the to-do's id; no title and no message text reaches the database. A person's first snapshot of a night is
+//!   never replaced.
 
 mod seal;
 #[cfg(test)]
@@ -166,6 +170,23 @@ pub struct StoredPair {
     pub todo_id: String,
     pub task_id: String,
     pub memory: PairMemory,
+}
+
+/// One to-do in a snapshot: what the service can change on it in Slack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotTodo {
+    pub todo_id: String,
+    pub done: bool,
+    /// Unix seconds as Slack had it; `None` when the to-do had no due.
+    pub due: Option<i64>,
+}
+
+/// One person's snapshot of one night.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub slack_team_id: String,
+    pub slack_user_id: String,
+    pub todos: Vec<SnapshotTodo>,
 }
 
 /// The service's database and the key its tokens are sealed with. Cheap to clone: clones share the pool.
@@ -706,6 +727,126 @@ impl Store {
         };
         written.wrap_report(context)?;
         Ok(())
+    }
+
+    /// Keeps `todos` as the person's snapshot of `night` (`YYYY-MM-DD`), unless the person already has one for that
+    /// night: the first one is the state before the night's first write and is never replaced. `true` when it was
+    /// kept, `false` when one was there already. All rows or none (one transaction).
+    ///
+    /// - A to-do id that comes twice in `todos` is kept as its first occurrence: Slack may repeat a to-do when its
+    ///   list shifts between two pages.
+    /// - A person with no to-dos has nothing to keep: an empty `todos` stores nothing and answers `true` (`false`
+    ///   only when a snapshot was there already). Nothing then marks the night as taken, so a later call for it is
+    ///   kept.
+    /// - A `night` that is no date is an error naming it, and nothing is stored.
+    pub async fn keep_snapshot(
+        &self,
+        slack_team_id: &str,
+        slack_user_id: &str,
+        night: &str,
+        todos: &[SnapshotTodo],
+    ) -> erris::Result<bool> {
+        let mut seen = BTreeSet::new();
+        let mut ids = Vec::with_capacity(todos.len());
+        let mut done = Vec::with_capacity(todos.len());
+        let mut due = Vec::with_capacity(todos.len());
+        for todo in todos {
+            let first = seen.insert(todo.todo_id.as_str());
+            if first {
+                ids.push(todo.todo_id.as_str());
+                done.push(todo.done);
+                due.push(todo.due);
+            }
+        }
+        let context =
+            || format!("keeping the snapshot of night {night} of Slack user {slack_user_id} of team {slack_team_id}");
+        let mut tx = self.pool.begin().await.wrap_report(context())?;
+        // A snapshot has no row of its own to conflict on, only its to-dos' rows: without the lock, two calls at once
+        // would both find the night free, and the second would add its to-dos to the first's.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('todo_snapshot ' || $1 || ' ' || $2, 0))")
+            .bind(slack_team_id)
+            .bind(slack_user_id)
+            .execute(&mut *tx)
+            .await
+            .wrap_report(context())?;
+        let (taken,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM todo_snapshot \
+             WHERE slack_team_id = $1 AND slack_user_id = $2 AND night = $3::date)",
+        )
+        .bind(slack_team_id)
+        .bind(slack_user_id)
+        .bind(night)
+        .fetch_one(&mut *tx)
+        .await
+        .wrap_report(context())?;
+        if taken {
+            tx.rollback().await.wrap_report(context())?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO todo_snapshot (slack_team_id, slack_user_id, night, todo_id, done, due) \
+             SELECT $1, $2, $3::date, todo.id, todo.done, todo.due \
+             FROM UNNEST($4::text[], $5::boolean[], $6::bigint[]) AS todo (id, done, due)",
+        )
+        .bind(slack_team_id)
+        .bind(slack_user_id)
+        .bind(night)
+        .bind(ids)
+        .bind(done)
+        .bind(due)
+        .execute(&mut *tx)
+        .await
+        .wrap_report(context())?;
+        tx.commit().await.wrap_report(context())?;
+        Ok(true)
+    }
+
+    /// The snapshots of `night`, one per person who has one, ordered by team and user, each one's to-dos ordered by
+    /// id; with `slack_user_id`, only that person's (any team). Empty when there is none. A `night` that is no date
+    /// is an error naming it.
+    pub async fn snapshots(&self, night: &str, slack_user_id: Option<&str>) -> erris::Result<Vec<Snapshot>> {
+        let rows: Vec<(String, String, String, bool, Option<i64>)> = sqlx::query_as(
+            "SELECT slack_team_id, slack_user_id, todo_id, done, due FROM todo_snapshot \
+             WHERE night = $1::date AND ($2::text IS NULL OR slack_user_id = $2) \
+             ORDER BY slack_team_id, slack_user_id, todo_id",
+        )
+        .bind(night)
+        .bind(slack_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .wrap_report(format_args!("reading the snapshots of night {night}"))?;
+        let mut snapshots: Vec<Snapshot> = Vec::new();
+        for (slack_team_id, slack_user_id, todo_id, done, due) in rows {
+            let todo = SnapshotTodo { todo_id, done, due };
+            match snapshots.last_mut() {
+                Some(last) if last.slack_team_id == slack_team_id && last.slack_user_id == slack_user_id => {
+                    last.todos.push(todo);
+                }
+                _ => snapshots.push(Snapshot { slack_team_id, slack_user_id, todos: vec![todo] }),
+            }
+        }
+        Ok(snapshots)
+    }
+
+    /// The nights there is a snapshot of, newest first, as `YYYY-MM-DD`.
+    pub async fn snapshot_nights(&self) -> erris::Result<Vec<String>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT to_char(night, 'YYYY-MM-DD') FROM todo_snapshot GROUP BY night ORDER BY night DESC")
+                .fetch_all(&self.pool)
+                .await
+                .wrap_report("listing the nights there is a snapshot of")?;
+        Ok(rows.into_iter().map(|(night,)| night).collect())
+    }
+
+    /// Deletes every snapshot of a night before `night`; the number of rows deleted. A `night` that is no date is an
+    /// error naming it, and nothing is deleted.
+    pub async fn drop_snapshots_before(&self, night: &str) -> erris::Result<u64> {
+        let deleted = sqlx::query("DELETE FROM todo_snapshot WHERE night < $1::date")
+            .bind(night)
+            .execute(&self.pool)
+            .await
+            .wrap_report(format_args!("deleting the snapshots of the nights before {night}"))?;
+        Ok(deleted.rows_affected())
     }
 }
 
