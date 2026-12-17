@@ -30,7 +30,8 @@ impl Rig {
     }
 
     async fn memory(&self, connection: i64, todo_id: &str) -> erris::Result<Option<PairMemory>> {
-        Ok(self.store.pair_memories(connection).await?.get(todo_id).copied())
+        let pairs = self.store.pairs(connection).await?;
+        Ok(pairs.into_iter().find(|pair| pair.todo_id == todo_id).map(|pair| pair.memory))
     }
 }
 
@@ -58,7 +59,7 @@ async fn the_watch_sends_a_task_completed_in_opentodo_to_slack_once() -> erris::
     let paired = rig.connect("U1", "O1").await?;
     rig.connect("U2", "O2").await?;
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
 
     rig.watch_rounds(1).await;
     be::eq!(rig.updates(), vec![update("T1", "completed")])?;
@@ -88,7 +89,7 @@ async fn a_refused_update_is_not_remembered_and_waits_for_a_change() -> erris::R
     rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
     rig.world().update = UpdateAnswer::Refused("todo_not_found");
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
     rig.watch_rounds(2).await;
     be::eq!(rig.updates(), vec![update("T1", "completed")])?;
     be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
@@ -119,8 +120,8 @@ async fn ratelimited_as_an_answer_may_pass() -> erris::Result<()> {
     let paired = rig.connect("U1", "O1").await?;
     rig.world().tasks.extend([task("k1", "Call Bob", "T1", Some(5)), task("k2", "Call Ann", "T2", Some(6))]);
     rig.world().update = UpdateAnswer::Refused("ratelimited");
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
-    rig.store.remember_pair(paired.id, "T2", "k2", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
+    rig.store.remember_pair(paired.id, "T2", "k2", PENDING, None).await?;
     rig.watch_rounds(1).await;
     be::eq!(rig.updates(), vec![update("T1", "completed")])?;
     rig.watch_rounds(1).await;
@@ -141,7 +142,7 @@ async fn a_refused_watch_update_never_undoes_the_task() -> erris::Result<()> {
     rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
     rig.world().update = UpdateAnswer::Refused("not_allowed");
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
     rig.watch_rounds(1).await;
 
     rig.world().update = UpdateAnswer::Took;
@@ -155,6 +156,64 @@ async fn a_refused_watch_update_never_undoes_the_task() -> erris::Result<()> {
     Ok(())
 }
 
+/// A full pass completes the task of a pair remembered open whose to-do Slack no longer lists, remembers the pair
+/// done and sends Slack no update; a pass whose listing holds one to-do that cannot be read leaves that task open and
+/// its memory as it was. Mutations: the tasks of the pairs not handed to the pass (an empty map: the task stays
+/// open), the listing's unread count not handed on (the task completed although a to-do could not be read), the
+/// memory not stored (the next pass would complete the task again after the person reopened it), an update sent to
+/// Slack for a to-do it no longer has.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_full_pass_completes_the_task_of_a_todo_gone_from_slack() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let paired = rig.connect("U1", "O1").await?;
+    rig.world().tasks.push(task("k1", "Call Bob", "T1", None));
+    rig.world().todos.push(todo("T9", "archived", "Odd one", None));
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
+    let completed_at = || rig.world().tasks.first().and_then(|task| task.get("completed_at").cloned());
+
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(completed_at(), Some(Value::Null))?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
+
+    rig.world().todos.clear();
+    rig.commands.handle(sync_all("U1")).await;
+    be::len!(rig.slack_calls("todos.list"), 2)?;
+    be::sure!(completed_at().is_some_and(|at| at.is_i64()), "the task of the gone to-do was not completed")?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(DONE))?;
+    be::empty!(rig.updates())?;
+    Ok(())
+}
+
+/// A message saved to Later again after the gone rule completed its task: the new to-do reopens the task, its pair
+/// replaces the old one in the store, and once it is removed in turn the task is completed again. Mutations:
+/// `replaces` not carried from the plan to the store (the old pair, remembered done, stays: the task keeps two pairs
+/// and the gone rule never completes it again), the new to-do completed in Slack.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_message_saved_again_replaces_the_pair_of_its_gone_to_do() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let paired = rig.connect("U1", "O1").await?;
+    rig.world().tasks.push(task("k1", "Call Bob", "message:C1:1700000000.000100", Some(5)));
+    rig.world().todos.push(todo("T2", "pending", "Call Bob", Some(("C1", "1700000000.000100"))));
+    rig.store.remember_pair(paired.id, "T1", "k1", DONE, None).await?;
+    let completed_at = || rig.world().tasks.first().and_then(|task| task.get("completed_at").cloned());
+
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(completed_at(), Some(Value::Null))?;
+    let pairs: Vec<(String, String)> =
+        rig.store.pairs(paired.id).await?.into_iter().map(|pair| (pair.todo_id, pair.task_id)).collect();
+    be::eq!(pairs, vec![("T2".to_owned(), "k1".to_owned())])?;
+    be::eq!(rig.memory(paired.id, "T2").await?, Some(PENDING))?;
+    be::empty!(rig.updates())?;
+
+    rig.world().todos.clear();
+    rig.commands.handle(sync_all("U1")).await;
+    be::sure!(completed_at().is_some_and(|at| at.is_i64()), "the task of the to-do saved again was not completed")?;
+    be::eq!(rig.memory(paired.id, "T2").await?, Some(DONE))?;
+    Ok(())
+}
+
 /// A person something else works for (a full pass in flight) is passed by for the round instead of waited for, and
 /// the round still stamps the readiness time; the next round sends their change. Mutation: the watch waiting for the
 /// person's lock (the round hangs behind the pass).
@@ -164,7 +223,7 @@ async fn the_watch_passes_a_busy_person_by() -> erris::Result<()> {
     let rig = rig(Duration::ZERO).await?;
     let paired = rig.connect("U1", "O1").await?;
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
     let busy = rig.fleet.person(paired.id).await;
     let round = tokio::time::timeout(Duration::from_secs(5), rig.watch_rounds(1)).await;
     be::sure!(round.is_ok(), "the round waited for a busy person")?;
@@ -187,8 +246,8 @@ async fn an_update_that_failed_on_the_way_is_sent_again_next_round() -> erris::R
     let paired = rig.connect("U1", "O1").await?;
     rig.world().tasks.extend([task("k1", "Call Bob", "T1", Some(5)), task("k2", "Call Ann", "T2", Some(6))]);
     rig.world().update = UpdateAnswer::Http500;
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
-    rig.store.remember_pair(paired.id, "T2", "k2", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
+    rig.store.remember_pair(paired.id, "T2", "k2", PENDING, None).await?;
 
     rig.watch_rounds(1).await;
     be::eq!(rig.updates(), vec![update("T1", "completed"), update("T2", "completed")])?;
@@ -216,7 +275,7 @@ async fn three_dead_token_rounds_disable_the_connection() -> erris::Result<()> {
     let paired = rig.connect("U1", "O1").await?;
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
     rig.world().slack_dead = true;
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
     rig.watch_rounds(2).await;
     be::eq!(rig.active().await?, vec![paired.id])?;
     be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
@@ -393,7 +452,7 @@ async fn a_full_pass_remembers_what_slack_said_for_the_next_one() -> erris::Resu
     rig.commands.handle(sync_all("U1")).await;
     be::eq!((patches(&rig), rig.updates().len()), (0, 0))?;
     be::eq!(rig.memory(paired.id, "T1").await?, Some(DONE))?;
-    be::empty!(rig.store.pair_memories(other.id).await?)?;
+    be::empty!(rig.store.pairs(other.id).await?)?;
 
     rig.world().todos = vec![todo("T1", "pending", "Call Bob", None)];
     rig.commands.handle(sync_all("U1")).await;

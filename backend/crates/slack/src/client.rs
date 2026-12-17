@@ -32,6 +32,15 @@ pub struct Client {
     max_pages: usize,
 }
 
+/// A person's to-dos as `todos.list` gave them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub todos: Vec<SlackTodo>,
+    /// How many to-dos Slack listed that this build could not read (a status it does not know). They are not in
+    /// `todos`, and are not gone from Slack either.
+    pub unread: usize,
+}
+
 /// The answer of a lookup that may be refused or put off without being a failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup<T> {
@@ -107,9 +116,12 @@ impl Client {
     /// Every to-do of the user, all statuses: pages of 50 until `next_cursor` is empty or absent.
     /// More than 200 pages is an error (a cursor that never ends), not a silent truncation.
     ///
-    /// A failure on any page fails the whole listing: a partial list would read as to-dos deleted in Slack.
-    pub async fn list_all(&self) -> erris::Result<Vec<SlackTodo>> {
+    /// A failure on any page fails the whole listing: a partial list would read as to-dos deleted in Slack. A to-do
+    /// in a status this build does not know is one warning, stays out of [`Listing::todos`] and is counted in
+    /// [`Listing::unread`], so the caller can tell it from one that is gone.
+    pub async fn list_all(&self) -> erris::Result<Listing> {
         let mut todos = Vec::new();
+        let mut unread = 0_usize;
         let mut cursor: Option<String> = None;
         for _page in 0..self.max_pages {
             // A cursor is valid only with the status it was handed out for, so every page asks for `all`.
@@ -117,17 +129,20 @@ impl Client {
             let page: ListPage = self.call_waiting("todos.list", &args).await?;
             for todo in page.todos {
                 // One to-do in a state this build does not know must not stop the sync of all the others; left
-                // out, its task is simply left alone.
+                // out and counted, its task is left alone.
                 let id = todo.id.clone();
                 match todo.into_model() {
                     Ok(todo) => todos.push(todo),
-                    Err(report) => tracing::warn!(todo = %id, error = ?report, "a to-do was passed by"),
+                    Err(report) => {
+                        tracing::warn!(todo = %id, error = ?report, "a to-do was passed by");
+                        unread = unread.saturating_add(1);
+                    }
                 }
             }
             let next = page.response_metadata.and_then(|meta| meta.next_cursor).filter(|next| !next.is_empty());
             match next {
                 Some(next) => cursor = Some(next),
-                None => return Ok(todos),
+                None => return Ok(Listing { todos, unread }),
             }
         }
         Err(erris::report!(

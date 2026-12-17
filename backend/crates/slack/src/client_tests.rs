@@ -2,7 +2,7 @@
 //! as the test scripts it.
 
 use crate::app_tests::refusing_port;
-use crate::{Author, Channel, Client, Lookup};
+use crate::{Author, Channel, Client, Listing, Lookup};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -131,7 +131,7 @@ async fn list_all_follows_the_cursor_across_pages_in_order() -> erris::Result<()
         ok(page)
     })
     .await?;
-    let todos = Client::new(&base, TOKEN)?.list_all().await?;
+    let todos = Client::new(&base, TOKEN)?.list_all().await?.todos;
     let ids: Vec<&str> = todos.iter().map(|todo| todo.id.as_str()).collect();
     be::eq!(ids, vec!["T1", "T2", "T3", "T4"])?;
 
@@ -150,9 +150,9 @@ async fn list_all_follows_the_cursor_across_pages_in_order() -> erris::Result<()
 /// A message to-do, a manual one, a Salesforce one and one of a source this build does not know map to the model
 /// exactly: the permalink, the channel and the message timestamp kept or absent, a missing `date_due` as `None`, a
 /// missing title as the empty string, extra fields passed by; a page without `response_metadata` is the last. An
-/// unknown status fails the listing and names the value. Mutations: a field read from the wrong key (`channel_id` or
-/// `message_ts` included), either of those made required, `source_type` mapped to the wrong variant or an unknown one
-/// dropped or refused, an unknown status read as one of the known three.
+/// unknown status is passed by and counted as unread, without failing the listing. Mutations: a field read from the
+/// wrong key (`channel_id` or `message_ts` included), either of those made required, `source_type` mapped to the
+/// wrong variant or an unknown one dropped or refused, an unknown status read as one of the known three.
 #[tokio::test]
 async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
     let (base, _) = stand_in(|_| {
@@ -178,7 +178,7 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
         }))
     })
     .await?;
-    let todos = Client::new(&base, TOKEN)?.list_all().await?;
+    let listing = Client::new(&base, TOKEN)?.list_all().await?;
     let want = vec![
         SlackTodo {
             id: "Tm".into(),
@@ -225,7 +225,7 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
             message_ts: None,
         },
     ];
-    be::eq!(todos, want)?;
+    be::eq!(listing, Listing { todos: want, unread: 0 })?;
 
     let (base, _) = stand_in(|_| {
         ok(json!({
@@ -235,7 +235,42 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
     })
     .await?;
     // One to-do in a status this build does not know is passed by; it does not fail the listing of the others.
-    be::eq!(Client::new(&base, TOKEN)?.list_all().await?, Vec::new())?;
+    be::eq!(Client::new(&base, TOKEN)?.list_all().await?, Listing { todos: Vec::new(), unread: 1 })?;
+    Ok(())
+}
+
+/// A listing says how many of Slack's to-dos it could not read: one readable and one in a status this build does not
+/// know, on two pages, give the readable one and `unread == 1`; the readable ones alone give `unread == 0`. The
+/// caller tells by it a to-do missing from the list from one gone from Slack. Mutations: the count not carried (left
+/// at zero), started over on each page, a readable to-do counted too.
+#[tokio::test]
+async fn a_listing_counts_the_to_dos_it_could_not_read() -> erris::Result<()> {
+    let (base, _) = stand_in(|seen| {
+        let page = match seen.field("cursor").and_then(Value::as_str) {
+            None => {
+                json!({
+                    "ok": true,
+                    "todos": [
+                        { "id": "Ta", "title": "x", "status": "archived", "date_created": 1, "source_type": "manual" }
+                    ],
+                    "response_metadata": { "next_cursor": "c2" }
+                })
+            }
+            Some(_) => json!({ "ok": true, "todos": [manual("T1", "one")] }),
+        };
+        ok(page)
+    })
+    .await?;
+    let listing = Client::new(&base, TOKEN)?.list_all().await?;
+    let ids: Vec<&str> = listing.todos.iter().map(|todo| todo.id.as_str()).collect();
+    be::eq!(ids, vec!["T1"])?;
+    be::eq!(listing.unread, 1)?;
+
+    let (base, _) =
+        stand_in(|_| ok(json!({ "ok": true, "todos": [manual("T1", "one"), manual("T2", "two")] }))).await?;
+    let listing = Client::new(&base, TOKEN)?.list_all().await?;
+    be::len!(listing.todos, 2)?;
+    be::eq!(listing.unread, 0)?;
     Ok(())
 }
 

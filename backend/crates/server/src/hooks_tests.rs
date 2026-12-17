@@ -160,6 +160,12 @@ async fn current(rig: &Rig) -> erris::Result<Connection> {
     be::some!(rig.store.connection_by_slack_user("U1").await?)
 }
 
+/// What the store remembers of one to-do of a connection.
+async fn memory(rig: &Rig, connection: i64, todo_id: &str) -> erris::Result<Option<PairMemory>> {
+    let pairs = rig.store.pairs(connection).await?;
+    Ok(pairs.into_iter().find(|pair| pair.todo_id == todo_id).map(|pair| pair.memory))
+}
+
 /// The path served is that of `HOOKS_URL`; an address that is not http or https, or carries a query, is refused at
 /// boot. Mutations: the whole address used as the path, a query let through.
 #[test]
@@ -361,7 +367,7 @@ async fn a_delivery_completes_the_todo_reading_its_task_once() -> erris::Result<
     let hooked = hooked(16).await?;
     let id = hooked.connection.id;
     hooked.rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING, None).await?;
     be::eq!(hooked.deliver("d1", "task.completed", "k1").await?, 204)?;
     be::eq!(counted(&hooked.rig, "hook_deliveries", "result", "queued")?, some("1"))?;
     be::eq!(counted(&hooked.rig, "hook_work", "result", "pushed")?, some("0"))?;
@@ -369,7 +375,7 @@ async fn a_delivery_completes_the_todo_reading_its_task_once() -> erris::Result<
     be::eq!(updates(&rig), vec![update("T1", "completed")])?;
     be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
     be::eq!(gets(&rig, "/api/v1/tasks"), 0)?;
-    be::eq!(rig.store.pair_memories(id).await?.get("T1").copied(), Some(DONE))?;
+    be::eq!(memory(&rig, id, "T1").await?, Some(DONE))?;
     be::eq!(counted(&rig, "hook_work", "result", "pushed")?, some("1"))?;
     be::eq!(counted(&rig, "hook_work", "result", "nothing")?, some("0"))?;
     be::eq!(sample(&rig.metrics, "todosync_todos_updated_total")?, some("1"))?;
@@ -389,7 +395,7 @@ async fn a_delivery_for_a_rewritten_task_calls_slack_for_nothing() -> erris::Res
         world.todos.push(crate::test_rig::todo("T1", "pending", "Call Bob", None));
         world.tasks.push(crate::test_rig::old_task("k1", "Call Bob", "T1"));
     }
-    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING, None).await?;
     hooked.rig.ask_reimport("U1").await;
     be::len!(hooked.rig.rewrites(), 1)?;
     let to_slack = |rig: &Rig| {
@@ -404,7 +410,7 @@ async fn a_delivery_for_a_rewritten_task_calls_slack_for_nothing() -> erris::Res
     be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
     be::eq!(to_slack(&rig), before)?;
     be::empty!(updates(&rig))?;
-    be::eq!(rig.store.pair_memories(id).await?.get("T1").copied(), Some(PENDING))?;
+    be::eq!(memory(&rig, id, "T1").await?, Some(PENDING))?;
     Ok(())
 }
 
@@ -415,7 +421,7 @@ async fn a_delivery_for_a_rewritten_task_calls_slack_for_nothing() -> erris::Res
 async fn a_stale_payload_is_not_trusted() -> erris::Result<()> {
     let hooked = hooked(16).await?;
     hooked.rig.world().tasks.push(task("k1", "Call Bob", "T1", None));
-    hooked.rig.store.remember_pair(hooked.connection.id, "T1", "k1", PENDING).await?;
+    hooked.rig.store.remember_pair(hooked.connection.id, "T1", "k1", PENDING, None).await?;
     be::eq!(hooked.deliver("d1", "task.completed", "k1").await?, 204)?;
     let rig = hooked.work_all().await?;
     be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
@@ -441,7 +447,7 @@ async fn deliveries_without_a_pair_or_a_live_connection_do_nothing() -> erris::R
     let disabled = hooked(16).await?;
     let id = disabled.connection.id;
     disabled.rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    disabled.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    disabled.rig.store.remember_pair(id, "T1", "k1", PENDING, None).await?;
     be::eq!(disabled.deliver("d1", "task.completed", "k1").await?, 204)?;
     disabled.rig.store.disable(id, "test").await?;
     let rig = disabled.work_all().await?;
@@ -487,10 +493,10 @@ async fn a_held_person_does_not_stall_the_others_deliveries() -> erris::Result<(
     hooked.rig.store.set_webhook(second.id, Some(&Hook { id: "w2".to_owned(), secret: SECRET.to_owned() })).await?;
     for n in 1..=10 {
         hooked.rig.world().tasks.push(task(&format!("k{n}"), "Call Bob", &format!("T{n}"), Some(5)));
-        hooked.rig.store.remember_pair(first, &format!("T{n}"), &format!("k{n}"), PENDING).await?;
+        hooked.rig.store.remember_pair(first, &format!("T{n}"), &format!("k{n}"), PENDING, None).await?;
     }
     hooked.rig.world().tasks.push(task("k20", "Call Ann", "T20", Some(5)));
-    hooked.rig.store.remember_pair(second.id, "T20", "k20", PENDING).await?;
+    hooked.rig.store.remember_pair(second.id, "T20", "k20", PENDING, None).await?;
     let held = hooked.rig.fleet.person(first).await;
     for n in 1..=10 {
         be::eq!(hooked.deliver(&format!("d{n}"), "task.completed", &format!("k{n}")).await?, 204)?;
@@ -516,7 +522,7 @@ async fn deliveries_of_one_waiting_task_coalesce() -> erris::Result<()> {
     let hooked = hooked(16).await?;
     let id = hooked.connection.id;
     hooked.rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING, None).await?;
     let held = hooked.rig.fleet.person(id).await;
     let (rig, base, stop, worker) = start_worker(hooked);
     be::eq!(post_delivery(&base, "d1", "k1").await?, 204)?;
@@ -544,7 +550,7 @@ async fn a_delivery_while_the_task_is_read_is_worked_again() -> erris::Result<()
     let hooked = hooked_on(paced, 16).await?;
     let id = hooked.connection.id;
     hooked.rig.world().tasks.push(task("k1", "Call Bob", "T1", None));
-    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING).await?;
+    hooked.rig.store.remember_pair(id, "T1", "k1", PENDING, None).await?;
     let (rig, base, stop, worker) = start_worker(hooked);
     be::eq!(post_delivery(&base, "d1", "k1").await?, 204)?;
     // OpenTodo has answered the read, and holds the answer back for the pace.
@@ -576,8 +582,8 @@ async fn a_delivery_keeps_the_refusal_of_another_todo() -> erris::Result<()> {
     let connection = rig.connect("U1", "O1").await?;
     rig.world().tasks.extend([task("k1", "Call Bob", "T1", Some(5)), task("k2", "Call Ann", "T2", None)]);
     rig.world().update = UpdateAnswer::Refused("not_allowed");
-    rig.store.remember_pair(connection.id, "T1", "k1", PENDING).await?;
-    rig.store.remember_pair(connection.id, "T2", "k2", PENDING).await?;
+    rig.store.remember_pair(connection.id, "T1", "k1", PENDING, None).await?;
+    rig.store.remember_pair(connection.id, "T2", "k2", PENDING, None).await?;
     rig.fleet.watch_round(&rig.store).await;
     be::eq!(updates(&rig), vec![update("T1", "completed")])?;
 
@@ -691,7 +697,7 @@ async fn the_watch_round_keeps_the_webhook_and_still_pushes() -> erris::Result<(
     let rig = hooks_rig(HOOKS_URL).await?;
     let connection = rig.connect("U1", "O1").await?;
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    rig.store.remember_pair(connection.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(connection.id, "T1", "k1", PENDING, None).await?;
     rig.fleet.watch_round(&rig.store).await;
     be::eq!(updates(&rig), vec![update("T1", "completed")])?;
     let hook = be::some!(current(&rig).await?.webhook)?;
@@ -706,7 +712,7 @@ async fn the_watch_round_keeps_the_webhook_and_still_pushes() -> erris::Result<(
     let connection = rig.connect("U1", "O1").await?;
     rig.world().webhook_refusal = Some((StatusCode::BAD_REQUEST, "private_target"));
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    rig.store.remember_pair(connection.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(connection.id, "T1", "k1", PENDING, None).await?;
     rig.fleet.watch_round(&rig.store).await;
     be::eq!(updates(&rig), vec![update("T1", "completed")])?;
     be::none!(current(&rig).await?.webhook)?;

@@ -6,6 +6,9 @@
 //! - A full pass lists the person's Slack to-dos, and Slack counts that listing against the whole app, not the
 //!   person: one person's passes start at least the cooldown apart, and the whole service runs one full pass at a
 //!   time; the others queue. A pass that takes longer than 3 minutes is given up.
+//! - Slack says nothing when a person removes a to-do, so a full pass is where that is learnt: a to-do the store
+//!   remembers open with its task, and that the listing no longer has, completes the task. A pass whose listing held
+//!   a to-do it could not read completes none: that to-do is missing without being gone.
 //! - With webhooks on, a delivery of OpenTodo sends Slack what its one task asks for, read as it is now
 //!   ([`Fleet::push_task`]), and the watch is the safety net: each round first keeps every person's webhook as
 //!   `HOOKS_URL` asks, so one OpenTodo switched off or the person deleted comes back within a round.
@@ -326,16 +329,21 @@ impl Fleet {
         };
         // Without the memory every pair would be merged as if never seen, completing again what was reopened since the
         // last pass: a pass that cannot read it is not run.
-        let loaded = store.pair_memories(connection.id).await;
-        let memory: BTreeMap<String, Memory> = match loaded {
-            Ok(pairs) => {
-                pairs.into_iter().map(|(todo, pair)| (todo, Memory { done: pair.done, due: pair.due })).collect()
-            }
+        let loaded = store.pairs(connection.id).await;
+        let pairs = match loaded {
+            Ok(pairs) => pairs,
             Err(report) => {
                 tracing::warn!(%slack_user, %opentodo_user, error = ?report, "the memory could not be read; no pass");
                 return (Verdict::Other, PassEnd::Failed);
             }
         };
+        let mut memory: BTreeMap<String, Memory> = BTreeMap::new();
+        // The task of each remembered to-do: what tells a to-do gone from Slack's list from one never seen.
+        let mut paired: BTreeMap<String, String> = BTreeMap::new();
+        for pair in pairs {
+            memory.insert(pair.todo_id.clone(), Memory { done: pair.memory.done, due: pair.memory.due });
+            paired.insert(pair.todo_id, pair.task_id);
+        }
         let read = template_of(store, &connection.slack_team_id, slack_user).await;
         let template = match read {
             Ok(template) => template,
@@ -345,12 +353,13 @@ impl Fleet {
             }
         };
         let mut remembered: Vec<Remembered> = Vec::new();
-        let timed = tokio::time::timeout(PASS_TIMEOUT, sides.pass(&memory, &template, &mut remembered, reimport)).await;
+        let passing = sides.pass(&memory, &paired, &template, &mut remembered, reimport);
+        let timed = tokio::time::timeout(PASS_TIMEOUT, passing).await;
         // Stored whatever became of the pass, a timeout included: each entry is a send that was made. One that
         // cannot be stored is learnt again on the next pass, where the sides already agree.
-        for Remembered { todo_id, task_id, memory } in remembered {
+        for Remembered { todo_id, task_id, memory, replaces } in remembered {
             let pair = PairMemory { done: memory.done, due: memory.due };
-            remember(store, connection, &todo_id, &task_id, pair).await;
+            remember(store, connection, &todo_id, &task_id, pair, replaces.as_deref()).await;
         }
         let Some(passed) = timed.ok() else {
             tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "pass given up, too slow");
@@ -601,6 +610,8 @@ impl Fleet {
             })
             .collect();
         let (names, memory, sources) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        // A push is handed its pairs and never lists Slack: no to-do is found gone here, and none is left unread.
+        let no_pairs = BTreeMap::new();
         let ctx = sync::Context {
             tz: &self.settings.zone.tz,
             tz_name: &self.settings.zone.name,
@@ -612,6 +623,8 @@ impl Fleet {
             sources: &sources,
             app_links: connection.app_links,
             template: &TEMPLATE,
+            paired: &no_pairs,
+            unread_todos: false,
         };
         let changes = sync::push(tasks, &paired, &ctx);
         // A to-do whose task no longer asks for anything was changed again since Slack refused it: whatever it asks
@@ -679,7 +692,7 @@ impl Fleet {
                 continue;
             }
             if let Some(memory) = change.remember {
-                remember(store, connection, todo, task, PairMemory { done: memory.done, due: memory.due }).await;
+                remember(store, connection, todo, task, PairMemory { done: memory.done, due: memory.due }, None).await;
             }
         }
         Verdict::Other
@@ -734,9 +747,17 @@ impl Fleet {
     }
 }
 
-/// Stores one pair's memory; a failure is a warning: the pair is learnt again on the next full pass.
-async fn remember(store: &Store, connection: &Connection, todo: &str, task: &str, memory: PairMemory) {
-    let stored = store.remember_pair(connection.id, todo, task, memory).await;
+/// Stores one pair's memory, forgetting the pair it `replaces`; a failure is a warning: the pair is learnt again on
+/// the next full pass.
+async fn remember(
+    store: &Store,
+    connection: &Connection,
+    todo: &str,
+    task: &str,
+    memory: PairMemory,
+    replaces: Option<&str>,
+) {
+    let stored = store.remember_pair(connection.id, todo, task, memory, replaces).await;
     if let Err(report) = stored {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         tracing::warn!(%slack_user, %opentodo_user, error = ?report, "a memory could not be stored");

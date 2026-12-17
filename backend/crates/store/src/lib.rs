@@ -31,7 +31,7 @@ use aws_lc_rs::rand;
 use erris::prelude::*;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -640,18 +640,6 @@ impl Store {
         Ok(())
     }
 
-    /// The memory of every to-do of a connection, by Slack to-do id. Empty for a connection that has none or does not
-    /// exist.
-    pub async fn pair_memories(&self, connection_id: i64) -> erris::Result<BTreeMap<String, PairMemory>> {
-        let rows: Vec<(String, bool, Option<i64>)> =
-            sqlx::query_as("SELECT todo_id, slack_done, slack_due FROM pair WHERE connection_id = $1")
-                .bind(connection_id)
-                .fetch_all(&self.pool)
-                .await
-                .wrap_report(format_args!("reading the to-dos of connection {connection_id}"))?;
-        Ok(rows.into_iter().map(|(todo_id, done, due)| (todo_id, PairMemory { done, due })).collect())
-    }
-
     /// Every remembered pair of a connection, by to-do id. Empty for a connection that has none or does not exist.
     pub async fn pairs(&self, connection_id: i64) -> erris::Result<Vec<StoredPair>> {
         let rows: Vec<(String, String, bool, Option<i64>)> = sqlx::query_as(
@@ -694,15 +682,25 @@ impl Store {
     }
 
     /// Remembers what Slack said about a to-do and which task it is paired with; a second call for the same to-do of
-    /// the same connection replaces the first (the task id too). A connection id that does not exist is an error
-    /// saying so, and nothing is written: a pair never outlives or precedes its connection.
+    /// the same connection replaces the first (the task id too). `replaces` names a to-do whose pair of the same
+    /// connection and task this one takes over: that pair alone is forgotten, in the same transaction, after the
+    /// write. A message saved to Later again is a to-do with a new id, and the old pair left behind would make
+    /// [`Store::pair_by_task`] unable to tell which to-do the task stands for. The task's other pairs stay: two to-dos
+    /// Slack lists for one task each keep their own. A connection id that does not exist is an error saying so, and
+    /// nothing is written or forgotten: a pair never outlives or precedes its connection.
     pub async fn remember_pair(
         &self,
         connection_id: i64,
         todo_id: &str,
         task_id: &str,
         memory: PairMemory,
+        replaces: Option<&str>,
     ) -> erris::Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .wrap_report(format_args!("starting to remember to-do {todo_id} of connection {connection_id}"))?;
         let written = sqlx::query(
             "INSERT INTO pair (connection_id, todo_id, task_id, slack_done, slack_due) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (connection_id, todo_id) DO UPDATE SET task_id = EXCLUDED.task_id, \
@@ -713,7 +711,7 @@ impl Store {
         .bind(task_id)
         .bind(memory.done)
         .bind(memory.due)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await;
         let unknown_connection = written
             .as_ref()
@@ -725,7 +723,20 @@ impl Store {
         } else {
             format!("remembering to-do {todo_id} of connection {connection_id}")
         };
+        // On an error the transaction is dropped, and with it rolled back: nothing is forgotten.
         written.wrap_report(context)?;
+        if let Some(replaced) = replaces {
+            sqlx::query("DELETE FROM pair WHERE connection_id = $1 AND task_id = $2 AND todo_id = $3")
+                .bind(connection_id)
+                .bind(task_id)
+                .bind(replaced)
+                .execute(&mut *tx)
+                .await
+                .wrap_report(format_args!(
+                    "forgetting the pair of to-do {replaced} of task {task_id} of connection {connection_id}"
+                ))?;
+        }
+        tx.commit().await.wrap_report(format_args!("remembering to-do {todo_id} of connection {connection_id}"))?;
         Ok(())
     }
 
