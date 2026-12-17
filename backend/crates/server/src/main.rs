@@ -1,7 +1,8 @@
-//! `opentodo-slack-sync`: configuration, the Socket Mode loop of what people ask, the OpenTodo watch, the invitation
-//! loop, the HTTP server of health, metrics and the connect flow, with `HOOKS_URL` the listener of OpenTodo's webhook
-//! deliveries and their worker, and with `OPENTODO_ALLOW_AGENT_CHANGES` a start-up task that lets AI assistants
-//! change the tasks of people connected before.
+//! `opentodo-slack-sync`: configuration, the Socket Mode loop of what people ask, the OpenTodo watch, unless
+//! `NIGHTLY_SYNC=off` the nightly sync, the invitation loop, the HTTP server of health, metrics and the connect
+//! flow, with `HOOKS_URL` the listener of OpenTodo's webhook deliveries and their worker, and with
+//! `OPENTODO_ALLOW_AGENT_CHANGES` a start-up task that lets AI assistants change the tasks of people connected
+//! before.
 
 mod agents;
 mod commands;
@@ -11,6 +12,7 @@ mod home;
 mod hooks;
 mod invite;
 mod metrics;
+mod nightly;
 mod pass;
 mod socket;
 mod web;
@@ -31,6 +33,8 @@ mod hooks_tests;
 mod invite_tests;
 #[cfg(test)]
 mod metrics_tests;
+#[cfg(test)]
+mod nightly_tests;
 #[cfg(test)]
 mod test_rig;
 #[cfg(test)]
@@ -89,6 +93,8 @@ async fn run(env: &Env) -> erris::Result<()> {
     store.migrate().await?;
     let public = web::Public::parse(&env.public_url)?;
     let zone = env.zone()?;
+    let nightly = env.nightly()?;
+    let nightly_zone = zone.clone();
     let invitations = env.invitation_tokens();
     let app = Arc::new(slack::App::new(
         &env.slack.api_url,
@@ -186,6 +192,14 @@ async fn run(env: &Env) -> erris::Result<()> {
         stopped.clone(),
         metrics,
     ));
+    let nightly_mode = match nightly {
+        None => "off",
+        Some(nightly) if nightly.show => "show",
+        Some(_) => "on",
+    };
+    // Its rounds are the commands' work, which the stop drains; the loop itself only ends.
+    let nightly_running =
+        nightly.map(|nightly| tokio::spawn(nightly::run(commands.clone(), nightly, nightly_zone, stopped.clone())));
     let invite_seconds = env.invite_seconds.max(60);
     let inviting = match invitations {
         Some((_, admin_token)) => {
@@ -204,6 +218,8 @@ async fn run(env: &Env) -> erris::Result<()> {
         hooks = hooks_server.is_some(),
         hooks_listen = %env.hooks.listen,
         agent_changes = env.opentodo.allow_agent_changes,
+        nightly = nightly_mode,
+        nightly_time = %env.nightly.time,
         "started",
     );
     if env.dry_run {
@@ -229,6 +245,12 @@ async fn run(env: &Env) -> erris::Result<()> {
     }
     if let Some(failure) = worked.err() {
         tracing::warn!(error = %failure, "the worker of the deliveries ended abnormally");
+    }
+    if let Some(nightly_running) = nightly_running {
+        let ended = nightly_running.await;
+        if let Some(failure) = ended.err() {
+            tracing::warn!(error = %failure, "the nightly sync loop ended abnormally");
+        }
     }
     if let Some(inviting) = inviting {
         let invited = inviting.await;
