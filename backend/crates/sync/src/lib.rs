@@ -78,8 +78,9 @@ pub struct Context<'a> {
     pub now_ms: i64,
     /// Slack user ids to the names shown for them; a mention of an id that is not here stays the id.
     pub names: &'a BTreeMap<String, String>,
-    /// The memory of this person's to-dos, by Slack to-do id. A to-do that is not here has no memory: its pair is
-    /// then merged, so that neither side's work is undone (see [`plan`]).
+    /// The memory of this person's to-dos, by Slack to-do id. A to-do that is not here is judged by the memory of
+    /// another to-do of its task (`paired`); with none, its pair is merged, so that neither side's work is undone (see
+    /// [`plan`]).
     pub memory: &'a BTreeMap<String, Memory>,
     /// The Slack workspace of the person, for links into the Slack app.
     pub team_id: &'a str,
@@ -209,19 +210,24 @@ pub fn message_key(channel_id: &str, message_ts: &str) -> String {
 /// A task belongs to a to-do when its origin names the to-do's id or, for a to-do of a message, the message's
 /// [`message_key`]; a new task for a message to-do is made under that key, so asking for the message again finds it.
 ///
-/// A live pair without memory (a task made from a message, a reconnect) cannot tell which side changed, and full
-/// passes are rare, so taking either side as the truth would undo work done on the other. It is merged attribute by
-/// attribute instead: done on either side makes both done; a due only one side has goes to the other; two different
-/// dues take Slack's; a task due that cannot be read is left alone. A to-do Slack does not let change (a Salesforce
-/// task) is a `ReadOnlySource` skip, and its memory records Slack's own state.
+/// A live pair whose to-do has no memory of its own is judged by the memory of another to-do remembered paired with
+/// its task (`ctx.paired`), the first by to-do id: a message saved to Later again is a to-do with a new id, and the
+/// memory of the task's earlier pair says what the service last knew. The pair change then remembers the new to-do.
+///
+/// A live pair with no memory at all (a task made from a message, a reconnect) cannot tell which side changed, and
+/// full passes are rare, so taking either side as the truth would undo work done on the other. It is merged attribute
+/// by attribute instead: done on either side makes both done; a due only one side has goes to the other; two
+/// different dues take Slack's; a task due that cannot be read is left alone. A to-do Slack does not let change (a
+/// Salesforce task) is a `ReadOnlySource` skip, and its memory records Slack's own state.
 ///
 /// A task of this service whose origin names no listed to-do, one in the Trash included, is judged by its remembered
 /// pairs: the entries of `ctx.paired` for this task whose to-do is not listed and has a memory. A pair remembered
-/// open, with no to-do of the list left unread, is a [`PairChange`] with `gone`: it completes an open task and
-/// remembers the to-do as done, its due kept; for a task already completed or in the Trash it only remembers, so
-/// [`push`] stops sending that to-do updates Slack refuses. An open task nothing completes is a `TodoGone` skip
-/// under its origin's key: no remembered pair, one remembered done (the person reopened a task this rule completed;
-/// it is never completed a second time), or an unread to-do in the list. Any other task is left out.
+/// open, with no to-do of the list left unread and no pair of the task remembered done, is a [`PairChange`] with
+/// `gone`: it completes an open task and remembers the to-do as done, its due kept; for a task already completed or in
+/// the Trash it only remembers, so [`push`] stops sending that to-do updates Slack refuses. An open task nothing
+/// completes is a `TodoGone` skip under its origin's key: no remembered pair, any pair of the task remembered done,
+/// listed or not (the person reopened a task this rule completed; it is never completed a second time, not even by a
+/// stale pair left open), or an unread to-do in the list. Any other task is left out.
 #[must_use]
 pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
     let mut out = Plan { create: Vec::new(), pairs: Vec::new(), skipped: Vec::new() };
@@ -249,16 +255,22 @@ pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
 /// the owner removed the to-do, so the task is completed and the pair remembered done. The rule heals itself: were
 /// the to-do only missed by one listing, the next pass finds it open against a memory that says done, reads that as
 /// reopened in Slack, and reopens the task through [`reconcile`].
+///
+/// A task any pair of which, listed or not, is remembered done gets nothing from this rule: the rule completed it
+/// already, or the person did and reopened it, and a stale pair left open must not complete it again.
 fn todo_gone(task: &Task, listed: &BTreeSet<&str>, ctx: &Context<'_>, out: &mut Plan) {
     let mut open = task.completed_at.is_none() && task.deleted_at.is_none();
-    for (todo_id, task_id) in ctx.paired {
-        if *task_id != task.id || listed.contains(todo_id.as_str()) {
+    let pairs: Vec<&String> =
+        ctx.paired.iter().filter(|(_, task_id)| **task_id == task.id).map(|(todo_id, _)| todo_id).collect();
+    let remembered_done = pairs.iter().any(|todo_id| ctx.memory.get(*todo_id).is_some_and(|m| m.done));
+    let judged: &[&String] = if remembered_done { &[] } else { &pairs };
+    for &todo_id in judged {
+        if listed.contains(todo_id.as_str()) {
             continue;
         }
         let Some(remembered) = ctx.memory.get(todo_id).copied() else { continue };
-        // Remembered done, the to-do's end was already told to the task; with a to-do left unread, this one may be
-        // that to-do, still in Slack.
-        if remembered.done || ctx.unread_todos {
+        // With a to-do left unread, this one may be that to-do, still in Slack.
+        if ctx.unread_todos {
             continue;
         }
         // A task with a second such pair is completed by the first.
@@ -787,7 +799,10 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
     };
     let o_done = task.completed_at.is_some();
     let o_due = task_due(task, ctx);
-    let memory = ctx.memory.get(&todo.id).copied();
+    // The rules read the memory the pair is judged by; whether anything is to be remembered is told against the
+    // to-do's own, so a to-do judged by a borrowed one gets a memory of its own.
+    let own = ctx.memory.get(&todo.id).copied();
+    let memory = memory_of(todo, task, ctx);
 
     let mut patch = TaskPatch::default();
     let mut update = TodoUpdate::default();
@@ -883,7 +898,7 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
         }
     };
 
-    let remember = (memory != Some(new_memory)).then_some(new_memory);
+    let remember = (own != Some(new_memory)).then_some(new_memory);
     if read_only {
         out.skipped.push(skip(Some(&todo.id), Some(&task.id), SkipReason::ReadOnlySource));
     }
@@ -891,7 +906,7 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
     let task_patch = (patch != TaskPatch::default()).then_some(patch);
     // The task patch holds only what Slack changed, so it is also what the task needs when Slack refuses.
     let (task_if_refused, remember_if_refused) = match &slack {
-        Some(_) => (task_patch.clone(), (memory != Some(from_slack)).then_some(from_slack)),
+        Some(_) => (task_patch.clone(), (own != Some(from_slack)).then_some(from_slack)),
         None => (None, None),
     };
     if slack.is_some() || task_patch.is_some() || remember.is_some() {
@@ -906,6 +921,21 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
             gone: false,
         });
     }
+}
+
+/// The memory a live pair is judged by: the to-do's own, else that of another to-do remembered paired with the same
+/// task, the first by to-do id. A message saved to Later again is a to-do with a new id and no memory, and its task
+/// may be one the gone rule of [`plan`] completed for the old to-do; the old pair's memory says what the service last
+/// knew, so the new pending to-do reads as reopened in Slack instead of being merged with the done task and
+/// completed.
+fn memory_of(todo: &SlackTodo, task: &Task, ctx: &Context<'_>) -> Option<Memory> {
+    let own = ctx.memory.get(&todo.id).copied();
+    own.or_else(|| {
+        ctx.paired
+            .iter()
+            .filter(|(todo_id, task_id)| **task_id == task.id && **todo_id != todo.id)
+            .find_map(|(todo_id, _)| ctx.memory.get(todo_id).copied())
+    })
 }
 
 /// `Snoozed` is not done.

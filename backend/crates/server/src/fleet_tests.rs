@@ -30,7 +30,8 @@ impl Rig {
     }
 
     async fn memory(&self, connection: i64, todo_id: &str) -> erris::Result<Option<PairMemory>> {
-        Ok(self.store.pair_memories(connection).await?.get(todo_id).copied())
+        let pairs = self.store.pairs(connection).await?;
+        Ok(pairs.into_iter().find(|pair| pair.todo_id == todo_id).map(|pair| pair.memory))
     }
 }
 
@@ -422,7 +423,7 @@ async fn a_full_pass_remembers_what_slack_said_for_the_next_one() -> erris::Resu
     rig.commands.handle(sync_all("U1")).await;
     be::eq!((patches(&rig), rig.updates().len()), (0, 0))?;
     be::eq!(rig.memory(paired.id, "T1").await?, Some(DONE))?;
-    be::empty!(rig.store.pair_memories(other.id).await?)?;
+    be::empty!(rig.store.pairs(other.id).await?)?;
 
     rig.world().todos = vec![todo("T1", "pending", "Call Bob", None)];
     rig.commands.handle(sync_all("U1")).await;

@@ -160,6 +160,12 @@ async fn current(rig: &Rig) -> erris::Result<Connection> {
     be::some!(rig.store.connection_by_slack_user("U1").await?)
 }
 
+/// What the store remembers of one to-do of a connection.
+async fn memory(rig: &Rig, connection: i64, todo_id: &str) -> erris::Result<Option<PairMemory>> {
+    let pairs = rig.store.pairs(connection).await?;
+    Ok(pairs.into_iter().find(|pair| pair.todo_id == todo_id).map(|pair| pair.memory))
+}
+
 /// The path served is that of `HOOKS_URL`; an address that is not http or https, or carries a query, is refused at
 /// boot. Mutations: the whole address used as the path, a query let through.
 #[test]
@@ -369,7 +375,7 @@ async fn a_delivery_completes_the_todo_reading_its_task_once() -> erris::Result<
     be::eq!(updates(&rig), vec![update("T1", "completed")])?;
     be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
     be::eq!(gets(&rig, "/api/v1/tasks"), 0)?;
-    be::eq!(rig.store.pair_memories(id).await?.get("T1").copied(), Some(DONE))?;
+    be::eq!(memory(&rig, id, "T1").await?, Some(DONE))?;
     be::eq!(counted(&rig, "hook_work", "result", "pushed")?, some("1"))?;
     be::eq!(counted(&rig, "hook_work", "result", "nothing")?, some("0"))?;
     be::eq!(sample(&rig.metrics, "todosync_todos_updated_total")?, some("1"))?;
@@ -404,7 +410,7 @@ async fn a_delivery_for_a_rewritten_task_calls_slack_for_nothing() -> erris::Res
     be::eq!(gets(&rig, "/api/v1/tasks/k1"), 1)?;
     be::eq!(to_slack(&rig), before)?;
     be::empty!(updates(&rig))?;
-    be::eq!(rig.store.pair_memories(id).await?.get("T1").copied(), Some(PENDING))?;
+    be::eq!(memory(&rig, id, "T1").await?, Some(PENDING))?;
     Ok(())
 }
 
