@@ -1,7 +1,7 @@
 # opentodo-slack-sync
 
 Turns Slack messages into [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) tasks and keeps a person's Slack
-**To-dos** and their tasks in step when they ask for it.
+**To-dos** and their tasks in step when they ask for it, and once a night for everybody.
 
 ## What a person does
 
@@ -12,7 +12,7 @@ Turns Slack messages into [OpenTodo](https://github.com/OpenTodoApp/OpenTodo) ta
 | **Sync** in a message's menu | the message gets its task if it has none, then their to-dos and tasks are brought in step |
 | **Sync all** among the global shortcuts | their to-dos and tasks are brought in step; the bot writes a summary |
 | completes, reschedules or trashes a task in OpenTodo | its to-do in Slack follows within seconds; within a minute when `HOOKS_URL` is unset |
-| completes or reschedules a to-do in Slack | nothing until **Sync** or **Sync all** |
+| completes, reschedules or removes a to-do in Slack | the task follows on **Sync** or **Sync all**, at the latest with the [nightly sync](#the-nightly-sync) |
 | opens the app's **Home** tab | their connection and task template, see [The Home tab](#the-home-tab) |
 | **Re-import tasks** on the Home tab, and confirms | their open tasks from Slack get today's wording and move to the Inbox, see [Re-import](#re-import) |
 
@@ -38,17 +38,19 @@ so.
 - **OpenTodo's OAuth was not usable**: its tokens work on the MCP endpoint only, and each person would have to
   switch on "Let AI apps and agents change my tasks" by hand.
 - **The database holds connections and a memory, not tasks.** Who connected which Slack user to which OpenTodo
-  account, both tokens sealed with the service's key (AES-256-GCM), who was invited, and what Slack said about
-  each to-do on the last pass. Slack keeps no modification time, so without that memory "completed in OpenTodo"
-  and "reopened in Slack" look the same. The pair of a to-do and a task is the task's `origin`; the memory was
+  account, both tokens sealed with the service's key (AES-256-GCM), who was invited, what Slack said about each
+  to-do on the last pass, and the [snapshots](#snapshots) of the nightly sync. Slack keeps no modification time,
+  so without that memory "completed in OpenTodo" and "reopened in Slack" look the same. The pair of a to-do and a task is the task's `origin`; the memory was
   first kept in a custom field of the task, which showed on every task and could not be written in the Inbox.
-- **Slack's to-dos are read only when a person asks.** Slack counts `todos.list` per app and workspace, not per
-  person (about 50 a minute by its documentation, fewer in practice), and its Events API has no event for a to-do:
-  a timer reading everybody's list every minute stopped scaling at a dozen people. What Slack does send is
-  `star_added`, once, when a message is first saved; completing, reopening or rescheduling a to-do sends nothing.
-  So a new task comes from a command or from that event, and what is done to a to-do in Slack afterwards reaches
-  OpenTodo on **Sync**. This is also how the Slack apps of other task managers work: a message shortcut, not a
-  mirror.
+- **Slack's to-dos are read when a person asks, and once a night for everybody.** Slack counts `todos.list` per
+  app and workspace, not per person (about 50 a minute by its documentation, fewer in practice), and its Events API
+  has no event for a to-do: a timer reading everybody's list every minute stopped scaling at a dozen people. What
+  Slack does send is `star_added`, once, when a message is first saved; `star_removed` did not work, and completing,
+  archiving, removing, reopening or rescheduling a to-do sends nothing. So a new task comes from a command or from
+  that event, what is done to a to-do in Slack afterwards reaches OpenTodo on **Sync**, and the
+  [nightly sync](#the-nightly-sync) reads every person's list once, paced inside Slack's limit, so it reaches
+  OpenTodo by the next morning without anyone asking. This is also how the Slack apps of other task managers work: a
+  message shortcut, not a mirror.
 - **OpenTodo wakes the service per change.** Each connected person has an OpenTodo webhook, and a change of one of
   their tasks reaches Slack seconds later. Reading every task of every person each minute, as the service first did,
   grows with people times tasks whether anything changed or not; a webhook costs one request per change. The old
@@ -63,7 +65,8 @@ so.
 
 ## What bringing in step does
 
-A full pass, run by **Sync**, **Sync all** and a saved message, for the person who caused it:
+A full pass, run by **Sync**, **Sync all** and a saved message for the person who caused it, and by the
+[nightly sync](#the-nightly-sync) for everybody:
 
 | Situation | Result |
 |---|---|
@@ -76,7 +79,8 @@ A full pass, run by **Sync**, **Sync all** and a saved message, for the person w
 | The task is in the Trash | its to-do is completed, once; the task is never made again. Reopened in Slack afterwards, the to-do stays open; taken back out of the Trash, the task reopens it |
 | The pair has no memory (first pairing, a reconnect) | the two are merged: done on either side becomes done on both; a due only one side has is copied to the other; two different dues: Slack's; a task in the Trash leaves its to-do as it is |
 | A Salesforce to-do changed in OpenTodo | left alone: Slack does not let it change |
-| The to-do is gone from Slack | the task is left alone |
+| The to-do is gone from Slack (completed, archived or removed in Later) | the task is completed, once, when the service remembers the pair with the to-do open; see [A to-do gone from Slack](#a-to-do-gone-from-slack) |
+| The message is saved to Later again: a new to-do for the same task | as a reopen in Slack: see [A to-do gone from Slack](#a-to-do-gone-from-slack) |
 | Two tasks claim one to-do | the older one is the pair, the other is left alone |
 
 Limits:
@@ -98,10 +102,30 @@ Limits:
   rate limit; with thousands of them a pass takes minutes.
 - When Slack refuses a change made in OpenTodo, the task keeps it, the log names the refusal on every pass, and
   what Slack itself changes still reaches the task.
-- A to-do in a status this build does not know is passed by, with a warning.
+- A to-do in a status this build does not know is passed by, with a warning; while Slack lists one, the pass
+  completes no task for a to-do gone from the list.
 - When the Trash completed a to-do but that could not be remembered, the to-do is left alone from then on.
 - A token OpenTodo made for a connection that was later replaced stays in the person's API tokens until they
   delete it.
+
+### A to-do gone from Slack
+
+Completing, archiving or removing a to-do in Slack's Later takes it off the person's list and sends no word. A
+to-do the service saw cannot vanish unless its owner removed it, so every full pass, asked for or nightly, completes
+the task of a to-do that is no longer listed:
+
+| Case | Result |
+|---|---|
+| the service remembers the pair, in the current connection, with its to-do open, and Slack's list was read whole | the task is completed and the to-do remembered done; the log says `task completed: its to-do is gone from Slack` |
+| Slack's list held a to-do in a status this build cannot read | nothing is completed that pass: the missing to-do may be that one |
+| the task names the to-do only by its origin: no pair remembered, as after a reconnect | the task is left alone |
+| a pair of the task is remembered done: the rule completed it before, and the person reopened it | the task stays open: it is completed once |
+| the to-do is listed open again | the task reopens, as for any to-do reopened in Slack |
+| the message is saved to Later again: Slack makes a new to-do, which the same task claims | the new to-do takes "done" from the gone pair, so a task completed for the old to-do reopens instead of the new to-do being completed in Slack; the new pair replaces the gone one, and the due is merged as for a pair without memory |
+| the task is completed already, or in the Trash | nothing is sent; the pair is remembered done |
+
+- **Not by the origin alone.** Every task of this service names its to-do; read alone, that would complete at once
+  every task of a person who connected another Slack account, and complete again a task the person reopened.
 
 ## The Home tab
 
@@ -204,7 +228,7 @@ Slack's dialog, gives the person's tasks of this service today's wording and mov
 | open, its to-do still in Slack | its title and description become what a new task of that to-do would get now (the person's template, the message's author and channel, the link as OpenTodo opens it), its origin takes the form a new task's would (one that names the to-do rather than the message keeps its origin: what an origin names is never changed, so no pair is lost), and it moves to the Inbox; one that already reads so and is in the Inbox is left alone |
 | completed | nothing |
 | in the Trash | nothing |
-| its to-do gone from Slack | nothing |
+| its to-do gone from Slack | not rewritten; the pass the re-import runs in completes it as in [A to-do gone from Slack](#a-to-do-gone-from-slack) |
 | texts edited by hand | rewritten: the hand edits of the title and the description are lost, as the dialog says |
 | comments, due, completion, its pair with the to-do | kept |
 
@@ -261,7 +285,7 @@ connect again from the connect page.
 | `INVITE_SECONDS` | `300` | seconds between invitation rounds, at least 60; a round invites at most 20 people |
 | `SLACK_API_URL` | `https://slack.com/api` | |
 | `SLACK_AUTHORIZE_URL` | `https://slack.com/oauth/v2/authorize` | |
-| `TIMEZONE` | `UTC` | the IANA zone a Slack due time is written in on a task, and a message's time in its title |
+| `TIMEZONE` | `UTC` | the IANA zone a Slack due time is written in on a task, a message's time in its title, and `NIGHTLY_TIME` |
 | `DEFAULT_DUE_TIME` | `09:00` | the wall time a date-only task due stands for in Slack |
 | `SLACK_APP_TOKEN` | required | the app-level token (`xapp-…`, scope `connections:write`) of Socket Mode |
 | `HOOKS_URL` | unset | the public address OpenTodo delivers each person's webhook to, e.g. `https://todo.example.com/api/slack-sync/hooks/opentodo`; unset or empty, no webhooks |
@@ -269,6 +293,8 @@ connect again from the connect page.
 | `OPENTODO_POLL_SECONDS` | `900` with `HOOKS_URL`, `60` without | seconds between two rounds of the watch, at least 10 |
 | `OPENTODO_ALLOW_AGENT_CHANGES` | `false` | turn on each connected person's "Let AI apps and agents change my tasks" in OpenTodo, once per connection, see [AI assistants changing tasks](#ai-assistants-changing-tasks) |
 | `SYNC_COOLDOWN_SECONDS` | `30` | the shortest time between two full passes of one person |
+| `NIGHTLY_SYNC` | `show` | `on`, `show` or `off`: the [nightly sync](#the-nightly-sync) sends what it finds, only logs it, or does not run; any other value stops the start, naming the variable |
+| `NIGHTLY_TIME` | `03:00` | `HH:MM` in `TIMEZONE`: when the nightly sync starts; checked even with `NIGHTLY_SYNC=off`, and a wrong value stops the start, naming the variable |
 | `DRY_RUN` | `false` | log what a pass, the watch and an invitation round would send, and send nothing; replies say so, see [A dry run](#a-dry-run) |
 | `LISTEN` | `0.0.0.0:8080` | |
 | `LOG` | `info` | a `tracing` filter directive; `debug` also shows what was left alone and why |
@@ -285,6 +311,94 @@ tasks. A line at start says that the switch for AI apps and the webhooks are lef
 | receiving the deliveries of webhooks made before, and working them as the watch does: logging what would be sent | creating, repairing or removing a webhook, at connecting and in the watch |
 | connecting people, with `slack` put on their list of apps whose links OpenTodo opens | turning on the switch letting AI apps change tasks, at connecting and at start |
 | answering people and drawing the Home tab; replies say it is a dry run | inviting anyone |
+
+The nightly sync still runs, every pass a dry run whatever `NIGHTLY_SYNC` says, and still keeps its
+[snapshots](#snapshots): they are the service's own.
+
+## The nightly sync
+
+Slack sends nothing when a person completes, archives or removes a to-do, so without a pass nobody asked for such a
+change would wait for that person's next **Sync**. Once a night the service runs a full pass for every connected
+person, as **Sync all** does, without a word to them.
+
+| | |
+|---|---|
+| When | `NIGHTLY_TIME` in `TIMEZONE`. A wall time the clock skips that night starts the round at the end of the gap; one the clock reads twice starts it once, at the first |
+| Who | every active connection, one after another. Passed by: a person a follow-up pass already waits for (that pass is theirs for the night), a connection gone or switched off since the round began |
+| Pace | 1.5 s between any two requests for a page of to-dos in the round, one person's or the next one's: at most 40 a minute of the 50 Slack allows on `todos.list` for the whole app. A **Sync** a person asks for meanwhile comes on top |
+| One person's pass | at most 15 minutes; one that fails is not tried again that night, and the round goes on |
+| Answers | none: no reply, no summary |
+| A stop | the pass in flight finishes within the stop's 25 seconds and nobody else starts; a restart does not resume the round, the next one is the next night's |
+| The end | the log line `nightly sync done` with `night`, `show`, `people`, `done`, `failed` and `seconds`; the gauge `todosync_nightly_last_round_timestamp_seconds` |
+
+| `NIGHTLY_SYNC` | Each pass |
+|---|---|
+| `on` | sends what it finds, as **Sync all** would |
+| `show`, the default | keeps its snapshot, then only logs what it would send (`dry run: would …` lines, and `pass shown, nothing sent` with the counts); it remembers nothing, carries on no re-import and is counted in no metric |
+| `off` | no round, no snapshot |
+
+- **Why `show` by default.** The first night completes at once every task whose to-do left Slack since the service
+  last saw it open, and nobody has seen that list beforehand. With `show` the operator reads one
+  night's log, checks the counts per person, and only then sets `NIGHTLY_SYNC=on`, with no new release.
+- **Why once a night, not a timer.** A timer reading everybody's list every minute stopped scaling at a dozen
+  people: Slack's limit on `todos.list` is the whole app's. Read once a night, paced, the lists fit inside it and
+  leave room for what people ask during the day.
+
+### Snapshots
+
+Before a nightly pass writes anything, it keeps the person's to-dos as Slack listed them:
+
+| Kept | Not kept |
+|---|---|
+| each to-do's id, whether it is done, and its due to the second | a title, a text, anything of the message |
+
+- The first pass of a night keeps the snapshot; a later one that night leaves it as it is.
+- It belongs to the person (Slack workspace and user), not to the connection: a reconnect keeps it.
+- Kept 14 nights; older ones are dropped when a round starts.
+- A pass that cannot keep its snapshot sends nothing.
+- A shown pass keeps it too. A pass a person asks for keeps none.
+
+Why: the nightly sync must never be able to wipe people's Slack to-dos without a way back. What the service can
+change on a to-do in Slack is only whether it is done and its due, so that is all a snapshot needs to hold.
+
+### Restoring Slack from a snapshot
+
+```sh
+opentodo-slack-sync restore --night YYYY-MM-DD [--slack-user U…] [--apply]
+```
+
+Run it in the service's pod, with its environment: it reads the same database with the same key. Without
+`--slack-user` it restores everybody; without `--apply` it only shows what it would change.
+
+- **Only done and due.** It puts back whether each to-do is done and its due, through `todos.update`, and only for
+  to-dos the snapshot holds. It never creates, deletes or retitles a to-do, and never touches one the snapshot does
+  not hold: one made since, or one Slack listed that night in a status this build cannot read. A to-do gone from
+  Slack since cannot be brought back.
+- **A state, not an undo.** What a person changed themselves since that night is put back as well; `--slack-user`
+  narrows the restore to one person.
+- **A Salesforce to-do** is left alone: Slack does not let it change.
+- **Paced**: 1.5 s between two updates, two people and two pages of a listing. A short rate limit is waited out; one
+  that does not lift stops that person. Running the command again is safe and finishes the job: what was put back
+  already counts as `same`.
+- **While no sync is under way.** A pass running beside it would read a half-restored list as people's own changes.
+- **OpenTodo follows on the next full pass**: the service reads the restored state as a change made in Slack, and
+  the tasks follow it.
+- **It always prints**: its own lines are at `info` whatever `LOG` says.
+- **It fails** only when the database cannot be read, the night is no date, or there is no snapshot for it; the
+  error then lists the nights there are. Anything else, for one person or one to-do, is a warning and a count.
+
+It ends with `restore shown` (or `restore done` with `--apply`) and the counts:
+
+| Count | What |
+|---|---|
+| `people` | the snapshots looked at |
+| `restored` | to-dos put back, or that would be |
+| `same` | already as the snapshot has them |
+| `gone` | no longer in Slack: nothing to put back |
+| `unsure` | missing from a list that held to-dos this build cannot read: perhaps one of them, so nothing is sent |
+| `read_only` | Salesforce to-dos that differ |
+| `failed` | Slack refused the update, or the call failed |
+| `people_failed` | people passed by or stopped: not connected now, connected in another workspace, their list could not be read, or Slack's limit did not lift |
 
 ## What it serves
 
@@ -313,6 +427,7 @@ below, never a person, a task, a channel or any text, and every value of a close
 | `todosync_socket_connected` | | 1 while the Socket Mode connection to Slack is open, else 0 |
 | `todosync_connections` | | active connections, as of the last watch round |
 | `todosync_watch_last_round_timestamp_seconds` | | Unix time of the last finished watch round |
+| `todosync_nightly_last_round_timestamp_seconds` | | Unix time of the last nightly sync round that listed the connections; 0 until this process ran one |
 | `todosync_passes_total` | `end`: `done`, `rate_limited`, `dead_token`, `failed` | full passes by how they ended |
 | `todosync_tasks_created_total` | | OpenTodo tasks made, by passes and message shortcuts |
 | `todosync_tasks_updated_total` | | OpenTodo tasks changed from Slack's side by a pass |
@@ -325,7 +440,8 @@ below, never a person, a task, a channel or any text, and every value of a close
 | `todosync_webhook_repairs_total` | `action`: `created`, `enabled`, `replaced`, `removed`, `failed` | what keeping a person's webhook did, at connecting and in the watch |
 | `todosync_connections_disabled_total` | `reason`: `Slack token no longer works`, `OpenTodo token no longer works` | connections disabled after three dead-token verdicts in a row |
 
-A dry run (`DRY_RUN`) counts no task or to-do as created, updated or reworded: nothing is sent.
+A dry run (`DRY_RUN`) counts no task or to-do as created, updated or reworded: nothing is sent. A pass the
+nightly sync only shows (`NIGHTLY_SYNC=show`) is counted nowhere, not even in `todosync_passes_total`.
 
 Alerts worth having, with `OPENTODO_POLL_SECONDS` as 900 (put your own period in the last one):
 
