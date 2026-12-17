@@ -12,6 +12,7 @@ mod hooks;
 mod invite;
 mod metrics;
 mod pass;
+mod restore;
 mod socket;
 mod web;
 
@@ -31,6 +32,8 @@ mod hooks_tests;
 mod invite_tests;
 #[cfg(test)]
 mod metrics_tests;
+#[cfg(test)]
+mod restore_tests;
 #[cfg(test)]
 mod test_rig;
 #[cfg(test)]
@@ -71,6 +74,19 @@ enum Command {
     /// Migrate the database, then serve the connect flow, answer what people ask in Slack and watch OpenTodo until
     /// stopped.
     Run,
+    /// Puts people's Slack to-dos back to the snapshot the nightly sync kept for a night: whether each is done, and
+    /// its due. Shows what it would change; changes it only with `--apply`.
+    Restore {
+        /// The night of the snapshot, `YYYY-MM-DD`.
+        #[arg(long)]
+        night: String,
+        /// Only this person's to-dos, by Slack user id; without it, everybody's.
+        #[arg(long)]
+        slack_user: Option<String>,
+        /// Change the to-dos; without it the command only shows.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[tokio::main]
@@ -81,6 +97,12 @@ async fn main() -> erris::Result<()> {
     tracing_subscriber::fmt().json().with_env_filter(filter).init();
     match cli.command {
         Command::Run => run(&env).await,
+        // The store is not migrated: a restore reads what the running service wrote and serves nothing.
+        Command::Restore { night, slack_user, apply } => {
+            let store = Store::connect(&env.database_url, &env.encryption_key).await?;
+            restore::restore(&store, &env.slack.api_url, &night, slack_user.as_deref(), apply, restore::GAP).await?;
+            Ok(())
+        }
     }
 }
 
