@@ -1144,7 +1144,7 @@ async fn a_pass_that_cannot_keep_its_snapshot_sends_nothing() -> erris::Result<(
     be::empty!(rig.updates())?;
     be::empty!(rig.opentodo_writes())?;
     be::eq!(rig.memory(connection.id, "T1").await?, Some(PENDING))?;
-    be::empty!(rig.store.snapshot_nights().await?)?;
+    be::empty!(rig.store.snapshot_nights(None).await?)?;
 
     let end = rig.run_pass(&connection, &keeping(&rig.store)).await?;
     be::eq!(end, PassEnd::Done(Outcome { created: 1, to_slack: 1, ..Outcome::default() }))?;

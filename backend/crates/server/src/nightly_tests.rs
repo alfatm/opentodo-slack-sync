@@ -243,7 +243,7 @@ async fn a_round_drops_the_snapshots_older_than_fourteen_nights() -> erris::Resu
         rig.store.keep_snapshot("T1", "U9", &night(days_ago)?, &todos).await?;
     }
     be::eq!(rig.round(false).await?, Tally::default())?;
-    be::eq!(rig.store.snapshot_nights().await?, vec![night(14)?])?;
+    be::eq!(rig.store.snapshot_nights(None).await?, vec![night(14)?])?;
     be::sure!(sample(&rig.metrics, GAUGE)? != Some("0".to_owned()), "the gauge was not set")?;
     Ok(())
 }

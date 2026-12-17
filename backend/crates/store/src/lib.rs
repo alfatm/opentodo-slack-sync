@@ -841,13 +841,17 @@ impl Store {
         Ok(snapshots)
     }
 
-    /// The nights there is a snapshot of, newest first, as `YYYY-MM-DD`.
-    pub async fn snapshot_nights(&self) -> erris::Result<Vec<String>> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT to_char(night, 'YYYY-MM-DD') FROM todo_snapshot GROUP BY night ORDER BY night DESC")
-                .fetch_all(&self.pool)
-                .await
-                .wrap_report("listing the nights there is a snapshot of")?;
+    /// The nights there is a snapshot of, newest first, as `YYYY-MM-DD`; with `slack_user_id`, only the nights that
+    /// person has one of (any team).
+    pub async fn snapshot_nights(&self, slack_user_id: Option<&str>) -> erris::Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT to_char(night, 'YYYY-MM-DD') FROM todo_snapshot \
+             WHERE $1::text IS NULL OR slack_user_id = $1 GROUP BY night ORDER BY night DESC",
+        )
+        .bind(slack_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .wrap_report("listing the nights there is a snapshot of")?;
         Ok(rows.into_iter().map(|(night,)| night).collect())
     }
 

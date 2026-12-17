@@ -441,6 +441,39 @@ async fn a_listing_waits_out_a_short_rate_limit() -> erris::Result<()> {
     Ok(())
 }
 
+/// `update_waiting` waits out a short rate limit and sends the same update again, where `update`, beside it, fails at
+/// the first 429. Mutations: the waiting update sent through the call that does not wait, the update not sent again
+/// or sent with other fields.
+#[tokio::test]
+async fn a_waiting_update_waits_out_a_short_rate_limit() -> erris::Result<()> {
+    let todo = json!({ "id": "T1", "title": "x", "status": "completed", "date_created": 1, "source_type": "manual" });
+    let limited_once = || {
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let todo = todo.clone();
+        move |_: &Seen| {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                Answer { status: StatusCode::TOO_MANY_REQUESTS, retry_after: Some("1"), body: json!({}) }
+            } else {
+                ok(json!({ "ok": true, "todo": todo }))
+            }
+        }
+    };
+    let (base, log) = stand_in(limited_once()).await?;
+    let (plain_base, plain_log) = stand_in(limited_once()).await?;
+    let complete = TodoUpdate { status: Some(TodoStatus::Completed), date_due: None };
+
+    let updated = Client::new(&base, TOKEN)?.update_waiting("T1", &complete).await?;
+    let failed = be::err!(Client::new(&plain_base, TOKEN)?.update("T1", &complete).await)?;
+
+    be::eq!(updated.status, TodoStatus::Completed)?;
+    let bodies: Vec<Value> = requests(&log).into_iter().map(|seen| seen.body).collect();
+    let sent = json!({ "todo_id": "T1", "status": "completed" });
+    be::eq!(bodies, vec![sent.clone(), sent])?;
+    be::contains!(failed.to_string(), "HTTP 429")?;
+    be::len!(requests(&plain_log), 1)?;
+    Ok(())
+}
+
 /// An HTTP 429 asking for a longer wait than a pass can afford is an error naming the method and the `Retry-After`
 /// Slack sent; another non-2xx status is an error naming the method and the status. Mutations: the header not
 /// read, a 429 or a 503 read as a body, a retry of anything but a short rate limit.
