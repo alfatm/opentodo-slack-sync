@@ -412,9 +412,9 @@ async fn a_remembered_pair_reads_back_and_is_replaced() -> erris::Result<()> {
     let store = fresh_store().await?;
     let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
     let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
-    store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(1_700_000_040) }).await?;
-    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }).await?;
-    store.remember_pair(theirs.id, "Td1", "task-9", PairMemory { done: true, due: None }).await?;
+    store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(1_700_000_040) }, None).await?;
+    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }, None).await?;
+    store.remember_pair(theirs.id, "Td1", "task-9", PairMemory { done: true, due: None }, None).await?;
     be::eq!(
         store.pairs(mine.id).await?,
         vec![
@@ -423,8 +423,8 @@ async fn a_remembered_pair_reads_back_and_is_replaced() -> erris::Result<()> {
         ]
     )?;
 
-    store.remember_pair(mine.id, "Td1", "task-3", PairMemory { done: true, due: Some(1_800_000_000) }).await?;
-    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: false, due: Some(60) }).await?;
+    store.remember_pair(mine.id, "Td1", "task-3", PairMemory { done: true, due: Some(1_800_000_000) }, None).await?;
+    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: false, due: Some(60) }, None).await?;
     be::eq!(
         store.pairs(mine.id).await?,
         vec![
@@ -437,30 +437,47 @@ async fn a_remembered_pair_reads_back_and_is_replaced() -> erris::Result<()> {
     Ok(())
 }
 
-/// Remembering a pair forgets the task's other pairs of the connection: after T1→k1 and then T2→k1 the connection
-/// holds T2→k1 only, and `pair_by_task` finds it. A pair of another task, and a pair of the same task under another
-/// connection, stay; remembering the same pair again keeps it. Mutations: the delete left out (two pairs, and
-/// `pair_by_task` an error), the delete not limited to the connection, the delete not limited to the task, the delete
-/// removing the pair just written.
+/// Remembering a pair that replaces another forgets that pair and only that one. With T1→k1 and T4→k1 remembered,
+/// T2→k1 replacing T1 leaves T2 and T4 for k1; the pair T3→k2 of another task, a pair of k1 under another connection,
+/// and a pair of the same to-do id under another connection stay. Without `replaces` every other pair stays, the task
+/// holding two. Replacing a pair the connection does not have forgets nothing. Mutations: the delete left out, the
+/// delete run without `replaces` (the task's other pairs forgotten), the delete not limited to the connection, to the
+/// task or to the replaced to-do, the delete removing the pair just written.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
-async fn remembering_a_pair_replaces_the_tasks_other_pairs() -> erris::Result<()> {
+async fn remembering_a_pair_forgets_only_the_pair_it_replaces() -> erris::Result<()> {
     let store = fresh_store().await?;
     let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
     let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
-    store.remember_pair(mine.id, "T1", "k1", PairMemory { done: true, due: None }).await?;
-    store.remember_pair(mine.id, "T3", "k2", PairMemory { done: false, due: Some(60) }).await?;
-    store.remember_pair(theirs.id, "T9", "k1", PairMemory { done: false, due: None }).await?;
+    let open = PairMemory { done: false, due: None };
+    let done = PairMemory { done: true, due: None };
+    store.remember_pair(mine.id, "T1", "k1", done, None).await?;
+    store.remember_pair(mine.id, "T3", "k2", open, None).await?;
+    store.remember_pair(mine.id, "T4", "k1", open, None).await?;
+    store.remember_pair(theirs.id, "T1", "k1", done, None).await?;
+    store.remember_pair(theirs.id, "T9", "k1", open, None).await?;
+    let theirs_before = store.pairs(theirs.id).await?;
 
-    store.remember_pair(mine.id, "T2", "k1", PairMemory { done: false, due: Some(120) }).await?;
-    store.remember_pair(mine.id, "T2", "k1", PairMemory { done: false, due: Some(120) }).await?;
-    let t2 = stored("T2", "k1", PairMemory { done: false, due: Some(120) });
-    be::eq!(
-        store.pairs(mine.id).await?,
-        vec![t2.clone(), stored("T3", "k2", PairMemory { done: false, due: Some(60) })]
-    )?;
-    be::eq!(store.pair_by_task(mine.id, "k1").await?, Some(t2))?;
-    be::eq!(store.pairs(theirs.id).await?, vec![stored("T9", "k1", PairMemory { done: false, due: None })])?;
+    store.remember_pair(mine.id, "T5", "k1", open, None).await?;
+    let all =
+        vec![stored("T1", "k1", done), stored("T3", "k2", open), stored("T4", "k1", open), stored("T5", "k1", open)];
+    be::eq!(store.pairs(mine.id).await?, all)?;
+
+    store.remember_pair(mine.id, "T2", "k1", open, Some("T1")).await?;
+    let replaced =
+        vec![stored("T2", "k1", open), stored("T3", "k2", open), stored("T4", "k1", open), stored("T5", "k1", open)];
+    be::eq!(store.pairs(mine.id).await?, replaced)?;
+    store.remember_pair(mine.id, "T6", "k1", open, Some("T3")).await?;
+    store.remember_pair(mine.id, "T6", "k1", open, Some("T404")).await?;
+    let more = vec![
+        stored("T2", "k1", open),
+        stored("T3", "k2", open),
+        stored("T4", "k1", open),
+        stored("T5", "k1", open),
+        stored("T6", "k1", open),
+    ];
+    be::eq!(store.pairs(mine.id).await?, more)?;
+    be::eq!(store.pairs(theirs.id).await?, theirs_before)?;
     Ok(())
 }
 
@@ -471,7 +488,7 @@ async fn remembering_a_pair_replaces_the_tasks_other_pairs() -> erris::Result<()
 async fn a_replaced_connection_takes_its_pairs_with_it() -> erris::Result<()> {
     let store = fresh_store().await?;
     let old = upsert(&store, &new_connection("U1", "O1", "a")).await?;
-    store.remember_pair(old.id, "Td1", "task-1", PairMemory { done: true, due: Some(60) }).await?;
+    store.remember_pair(old.id, "Td1", "task-1", PairMemory { done: true, due: Some(60) }, None).await?;
     let new = upsert(&store, &new_connection("U1", "O1", "b")).await?;
     be::ne!(new.id, old.id)?;
     be::empty!(store.pairs(new.id).await?)?;
@@ -481,7 +498,8 @@ async fn a_replaced_connection_takes_its_pairs_with_it() -> erris::Result<()> {
 }
 
 /// Remembering a to-do of a connection that does not exist is an error naming that connection as missing, writes
-/// nothing and forgets nothing: the pair another connection holds for the same task stays. Mutations: no foreign key,
+/// nothing and forgets nothing: the pair it names to replace, which another connection holds for the same task,
+/// stays. Mutations: no foreign key,
 /// a connection created on the way, the error not saying what is wrong, the other pairs of the task forgotten across
 /// connections or ahead of the failed write.
 #[tokio::test]
@@ -489,9 +507,11 @@ async fn a_replaced_connection_takes_its_pairs_with_it() -> erris::Result<()> {
 async fn remembering_a_pair_of_an_unknown_connection_is_an_error() -> erris::Result<()> {
     let store = fresh_store().await?;
     let known = upsert(&store, &new_connection("U1", "O1", "a")).await?;
-    store.remember_pair(known.id, "Td9", "task-1", PairMemory { done: true, due: None }).await?;
+    store.remember_pair(known.id, "Td9", "task-1", PairMemory { done: true, due: None }, None).await?;
     let unknown = known.id + 4242;
-    let failed = be::err!(store.remember_pair(unknown, "Td1", "task-1", PairMemory { done: false, due: None }).await)?;
+    let failed = be::err!(
+        store.remember_pair(unknown, "Td1", "task-1", PairMemory { done: false, due: None }, Some("Td9")).await
+    )?;
     be::contains!(format!("{failed:?}"), &format!("connection {unknown} does not exist"))?;
     be::eq!(store.pairs(known.id).await?, vec![stored("Td9", "task-1", PairMemory { done: true, due: None })])?;
     be::eq!(count(&store, "SELECT count(*) FROM pair").await?, 1)?;
@@ -508,9 +528,9 @@ async fn the_pairs_of_a_connection_read_back_in_to_do_order() -> erris::Result<(
     let store = fresh_store().await?;
     let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
     let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
-    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }).await?;
-    store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(1_700_000_040) }).await?;
-    store.remember_pair(theirs.id, "Td0", "task-9", PairMemory { done: true, due: None }).await?;
+    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }, None).await?;
+    store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(1_700_000_040) }, None).await?;
+    store.remember_pair(theirs.id, "Td0", "task-9", PairMemory { done: true, due: None }, None).await?;
     let want = vec![
         StoredPair {
             todo_id: "Td1".to_owned(),
@@ -742,9 +762,9 @@ async fn a_pair_is_found_by_its_task_within_its_connection() -> erris::Result<()
     let store = fresh_store().await?;
     let mine = upsert(&store, &new_connection("U1", "O1", "a")).await?;
     let theirs = upsert(&store, &new_connection("U2", "O2", "b")).await?;
-    store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(60) }).await?;
-    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }).await?;
-    store.remember_pair(theirs.id, "Td9", "task-1", PairMemory { done: true, due: Some(120) }).await?;
+    store.remember_pair(mine.id, "Td1", "task-1", PairMemory { done: false, due: Some(60) }, None).await?;
+    store.remember_pair(mine.id, "Td2", "task-2", PairMemory { done: true, due: None }, None).await?;
+    store.remember_pair(theirs.id, "Td9", "task-1", PairMemory { done: true, due: Some(120) }, None).await?;
 
     let pair = |todo: &str, task: &str, memory: PairMemory| {
         StoredPair { todo_id: todo.to_owned(), task_id: task.to_owned(), memory }
@@ -765,14 +785,7 @@ async fn a_pair_is_found_by_its_task_within_its_connection() -> erris::Result<()
     be::none!(store.pair_by_task(mine.id, "Td1").await?)?;
     be::none!(store.pair_by_task(4242, "task-1").await?)?;
 
-    // `remember_pair` keeps one pair per task, so the second one is a fault only a direct write makes.
-    sqlx::query(
-        "INSERT INTO pair (connection_id, todo_id, task_id, slack_done, slack_due) \
-         VALUES ($1, 'Td3', 'task-1', false, NULL)",
-    )
-    .bind(mine.id)
-    .execute(&store.pool)
-    .await?;
+    store.remember_pair(mine.id, "Td3", "task-1", PairMemory { done: false, due: None }, None).await?;
     let twice = be::err!(store.pair_by_task(mine.id, "task-1").await)?;
     be::contains!(format!("{twice:?}"), &format!("task task-1 of connection {}", mine.id))?;
     Ok(())

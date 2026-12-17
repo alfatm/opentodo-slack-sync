@@ -276,6 +276,8 @@ pub struct Remembered {
     pub todo_id: String,
     pub task_id: String,
     pub memory: Memory,
+    /// The to-do whose pair this one takes over ([`PairChange::replaces`]); forgotten when this one is stored.
+    pub replaces: Option<String>,
 }
 
 /// What a pass knows of the person's pairs besides the two lists it reads.
@@ -643,6 +645,7 @@ impl Sides {
                         todo_id: creation.todo_id.clone(),
                         task_id: made.id,
                         memory: creation.remember,
+                        replaces: None,
                     });
                 }
                 Err(report) => {
@@ -655,7 +658,12 @@ impl Sides {
         for pair in &plan.pairs {
             let memory = self.send_pair(pair, &mut outcome).await;
             if let Some(memory) = memory {
-                remembered.push(Remembered { todo_id: pair.todo_id.clone(), task_id: pair.task_id.clone(), memory });
+                remembered.push(Remembered {
+                    todo_id: pair.todo_id.clone(),
+                    task_id: pair.task_id.clone(),
+                    memory,
+                    replaces: pair.replaces.clone(),
+                });
             }
         }
         outcome

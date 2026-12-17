@@ -658,8 +658,7 @@ impl Store {
 
     /// The remembered pair of one task of a connection; `None` when the connection has none for it or does not exist.
     /// A task paired with more than one to-do of the connection is an error naming the task and the connection: the
-    /// caller cannot tell which to-do it stands for, and [`Store::remember_pair`] never leaves a task so, so it is a
-    /// fault.
+    /// caller cannot tell which to-do it stands for.
     pub async fn pair_by_task(&self, connection_id: i64, task_id: &str) -> erris::Result<Option<StoredPair>> {
         let rows: Vec<(String, String, bool, Option<i64>)> = sqlx::query_as(
             "SELECT todo_id, task_id, slack_done, slack_due FROM pair WHERE connection_id = $1 AND task_id = $2 \
@@ -683,17 +682,19 @@ impl Store {
     }
 
     /// Remembers what Slack said about a to-do and which task it is paired with; a second call for the same to-do of
-    /// the same connection replaces the first (the task id too). The task's other pairs of the connection are
-    /// forgotten in the same transaction, so a task has at most one pair, the latest: a message saved to Later again
-    /// is a to-do with a new id, and the pair of the old one would leave [`Store::pair_by_task`] unable to tell which
-    /// to-do the task stands for. A connection id that does not exist is an error saying so, and nothing is written
-    /// or forgotten: a pair never outlives or precedes its connection.
+    /// the same connection replaces the first (the task id too). `replaces` names a to-do whose pair of the same
+    /// connection and task this one takes over: that pair alone is forgotten, in the same transaction, after the
+    /// write. A message saved to Later again is a to-do with a new id, and the old pair left behind would make
+    /// [`Store::pair_by_task`] unable to tell which to-do the task stands for. The task's other pairs stay: two to-dos
+    /// Slack lists for one task each keep their own. A connection id that does not exist is an error saying so, and
+    /// nothing is written or forgotten: a pair never outlives or precedes its connection.
     pub async fn remember_pair(
         &self,
         connection_id: i64,
         todo_id: &str,
         task_id: &str,
         memory: PairMemory,
+        replaces: Option<&str>,
     ) -> erris::Result<()> {
         let mut tx = self
             .pool
@@ -722,15 +723,19 @@ impl Store {
         } else {
             format!("remembering to-do {todo_id} of connection {connection_id}")
         };
-        // On an error the transaction is dropped, and with it rolled back: nothing of the task is forgotten.
+        // On an error the transaction is dropped, and with it rolled back: nothing is forgotten.
         written.wrap_report(context)?;
-        sqlx::query("DELETE FROM pair WHERE connection_id = $1 AND task_id = $2 AND todo_id <> $3")
-            .bind(connection_id)
-            .bind(task_id)
-            .bind(todo_id)
-            .execute(&mut *tx)
-            .await
-            .wrap_report(format_args!("forgetting the other pairs of task {task_id} of connection {connection_id}"))?;
+        if let Some(replaced) = replaces {
+            sqlx::query("DELETE FROM pair WHERE connection_id = $1 AND task_id = $2 AND todo_id = $3")
+                .bind(connection_id)
+                .bind(task_id)
+                .bind(replaced)
+                .execute(&mut *tx)
+                .await
+                .wrap_report(format_args!(
+                    "forgetting the pair of to-do {replaced} of task {task_id} of connection {connection_id}"
+                ))?;
+        }
         tx.commit().await.wrap_report(format_args!("remembering to-do {todo_id} of connection {connection_id}"))?;
         Ok(())
     }

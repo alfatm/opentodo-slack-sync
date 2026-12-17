@@ -59,7 +59,7 @@ async fn the_watch_sends_a_task_completed_in_opentodo_to_slack_once() -> erris::
     let paired = rig.connect("U1", "O1").await?;
     rig.connect("U2", "O2").await?;
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
 
     rig.watch_rounds(1).await;
     be::eq!(rig.updates(), vec![update("T1", "completed")])?;
@@ -89,7 +89,7 @@ async fn a_refused_update_is_not_remembered_and_waits_for_a_change() -> erris::R
     rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
     rig.world().update = UpdateAnswer::Refused("todo_not_found");
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
     rig.watch_rounds(2).await;
     be::eq!(rig.updates(), vec![update("T1", "completed")])?;
     be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
@@ -120,8 +120,8 @@ async fn ratelimited_as_an_answer_may_pass() -> erris::Result<()> {
     let paired = rig.connect("U1", "O1").await?;
     rig.world().tasks.extend([task("k1", "Call Bob", "T1", Some(5)), task("k2", "Call Ann", "T2", Some(6))]);
     rig.world().update = UpdateAnswer::Refused("ratelimited");
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
-    rig.store.remember_pair(paired.id, "T2", "k2", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
+    rig.store.remember_pair(paired.id, "T2", "k2", PENDING, None).await?;
     rig.watch_rounds(1).await;
     be::eq!(rig.updates(), vec![update("T1", "completed")])?;
     rig.watch_rounds(1).await;
@@ -142,7 +142,7 @@ async fn a_refused_watch_update_never_undoes_the_task() -> erris::Result<()> {
     rig.world().todos.push(todo("T1", "pending", "Call Bob", None));
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
     rig.world().update = UpdateAnswer::Refused("not_allowed");
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
     rig.watch_rounds(1).await;
 
     rig.world().update = UpdateAnswer::Took;
@@ -169,7 +169,7 @@ async fn a_full_pass_completes_the_task_of_a_todo_gone_from_slack() -> erris::Re
     let paired = rig.connect("U1", "O1").await?;
     rig.world().tasks.push(task("k1", "Call Bob", "T1", None));
     rig.world().todos.push(todo("T9", "archived", "Odd one", None));
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
     let completed_at = || rig.world().tasks.first().and_then(|task| task.get("completed_at").cloned());
 
     rig.commands.handle(sync_all("U1")).await;
@@ -194,7 +194,7 @@ async fn the_watch_passes_a_busy_person_by() -> erris::Result<()> {
     let rig = rig(Duration::ZERO).await?;
     let paired = rig.connect("U1", "O1").await?;
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
     let busy = rig.fleet.person(paired.id).await;
     let round = tokio::time::timeout(Duration::from_secs(5), rig.watch_rounds(1)).await;
     be::sure!(round.is_ok(), "the round waited for a busy person")?;
@@ -217,8 +217,8 @@ async fn an_update_that_failed_on_the_way_is_sent_again_next_round() -> erris::R
     let paired = rig.connect("U1", "O1").await?;
     rig.world().tasks.extend([task("k1", "Call Bob", "T1", Some(5)), task("k2", "Call Ann", "T2", Some(6))]);
     rig.world().update = UpdateAnswer::Http500;
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
-    rig.store.remember_pair(paired.id, "T2", "k2", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
+    rig.store.remember_pair(paired.id, "T2", "k2", PENDING, None).await?;
 
     rig.watch_rounds(1).await;
     be::eq!(rig.updates(), vec![update("T1", "completed"), update("T2", "completed")])?;
@@ -246,7 +246,7 @@ async fn three_dead_token_rounds_disable_the_connection() -> erris::Result<()> {
     let paired = rig.connect("U1", "O1").await?;
     rig.world().tasks.push(task("k1", "Call Bob", "T1", Some(5)));
     rig.world().slack_dead = true;
-    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING, None).await?;
     rig.watch_rounds(2).await;
     be::eq!(rig.active().await?, vec![paired.id])?;
     be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;

@@ -357,9 +357,9 @@ impl Fleet {
         let timed = tokio::time::timeout(PASS_TIMEOUT, passing).await;
         // Stored whatever became of the pass, a timeout included: each entry is a send that was made. One that
         // cannot be stored is learnt again on the next pass, where the sides already agree.
-        for Remembered { todo_id, task_id, memory } in remembered {
+        for Remembered { todo_id, task_id, memory, replaces } in remembered {
             let pair = PairMemory { done: memory.done, due: memory.due };
-            remember(store, connection, &todo_id, &task_id, pair).await;
+            remember(store, connection, &todo_id, &task_id, pair, replaces.as_deref()).await;
         }
         let Some(passed) = timed.ok() else {
             tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "pass given up, too slow");
@@ -692,7 +692,7 @@ impl Fleet {
                 continue;
             }
             if let Some(memory) = change.remember {
-                remember(store, connection, todo, task, PairMemory { done: memory.done, due: memory.due }).await;
+                remember(store, connection, todo, task, PairMemory { done: memory.done, due: memory.due }, None).await;
             }
         }
         Verdict::Other
@@ -747,9 +747,17 @@ impl Fleet {
     }
 }
 
-/// Stores one pair's memory; a failure is a warning: the pair is learnt again on the next full pass.
-async fn remember(store: &Store, connection: &Connection, todo: &str, task: &str, memory: PairMemory) {
-    let stored = store.remember_pair(connection.id, todo, task, memory).await;
+/// Stores one pair's memory, forgetting the pair it `replaces`; a failure is a warning: the pair is learnt again on
+/// the next full pass.
+async fn remember(
+    store: &Store,
+    connection: &Connection,
+    todo: &str,
+    task: &str,
+    memory: PairMemory,
+    replaces: Option<&str>,
+) {
+    let stored = store.remember_pair(connection.id, todo, task, memory, replaces).await;
     if let Err(report) = stored {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         tracing::warn!(%slack_user, %opentodo_user, error = ?report, "a memory could not be stored");
