@@ -18,8 +18,9 @@
 //!   carries a ticket) and a `response_url` (whoever holds one can write to the person) stay out of every error, log
 //!   line and `Debug` too.
 //! - A reply goes only to a `response_url` on Slack's own host: the address comes over the network.
-//! - A to-do Slack describes in a way this build cannot read (an unknown status, a missing field) fails the whole call
-//!   rather than being skipped: a to-do missing from a listing would look deleted to the reconciliation. A Socket
+//! - A to-do Slack lists in a status this build cannot read is passed by with a warning and counted in
+//!   [`Listing::unread`] rather than failing the call: one odd to-do must not stop the others, and the count tells
+//!   the reconciliation that a to-do missing from the listing is not thereby gone from Slack. A Socket
 //!   Mode payload this build cannot read is acknowledged and handed on as [`Incoming::Other`]: one odd payload must
 //!   not take the connection down.
 
@@ -35,6 +36,6 @@ mod socket;
 mod socket_tests;
 
 pub use app::{App, OAuthGrant, refused};
-pub use client::{Author, Channel, Client, Lookup, dead_token};
+pub use client::{Author, Channel, Client, Listing, Lookup, dead_token};
 pub use reply::{Reply, ReplyButton};
 pub use socket::{Incoming, Socket};

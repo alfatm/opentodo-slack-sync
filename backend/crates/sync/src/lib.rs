@@ -4,8 +4,15 @@
 //! what Slack said on the last pass (its [`Memory`]) tells which side changed. The caller keeps that memory: it
 //! hands it in through [`Context::memory`] and stores what the plan says to remember once the changes it belongs
 //! to went through. When both sides changed the same attribute, Slack wins. On doubt (a second task for one to-do,
-//! a to-do gone from Slack, a due that cannot be read) the pass changes nothing and reports a [`Skip`] or leaves the
-//! attribute as it is: it never deletes a task and never completes a to-do it is unsure about.
+//! a to-do missing from Slack's list that nothing shows to be gone, a due that cannot be read) the pass changes
+//! nothing and reports a [`Skip`] or leaves the attribute as it is: it never deletes a task and never completes a
+//! to-do it is unsure about.
+//!
+//! A to-do is gone from Slack beyond doubt in one case only: the caller remembers its pair with the to-do open
+//! ([`Context::paired`], [`Context::memory`]) and a list Slack gave whole ([`Context::unread_todos`]) no longer has
+//! it. Slack sends no word when a person removes a to-do, and one the service itself saw cannot vanish unless its
+//! owner removed it, so its task is completed, once ([`plan`]). A task that only names a to-do by its origin, with
+//! no such memory (after a reconnect, say), stays a `TodoGone` skip.
 //!
 //! A task can also be made from a message before the message is a to-do: [`task_for_message`] makes it and
 //! [`task_of_message`] finds the one that already stands for a message, so a second request makes no second task.
@@ -84,6 +91,11 @@ pub struct Context<'a> {
     pub app_links: bool,
     /// How the person's tasks of messages are worded.
     pub template: &'a Template,
+    /// The task each remembered to-do is paired with, by Slack to-do id: the keys of `memory`.
+    pub paired: &'a BTreeMap<String, String>,
+    /// Slack listed a to-do the caller could not read: it is missing from the list without being gone, so a pass
+    /// that saw one completes no task for a to-do it does not find.
+    pub unread_todos: bool,
 }
 
 /// What Slack told about the message a task is made from, beyond its text. A `None` is a part Slack did not give;
@@ -112,6 +124,8 @@ pub struct Wording<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub create: Vec<Creation>,
+    /// What the pairs of the listed to-dos need, then what the pairs whose to-do is gone from Slack need
+    /// ([`PairChange::gone`]): their task completed, or only their memory brought to done.
     pub pairs: Vec<PairChange>,
     pub skipped: Vec<Skip>,
 }
@@ -151,6 +165,8 @@ pub struct PairChange {
     /// What to remember when Slack refused `slack` and `task_if_refused`, if any, went through: the memory of Slack's
     /// own changes only. `None` with `slack: None`, or when the memory is already right.
     pub remember_if_refused: Option<Memory>,
+    /// The to-do of this pair is no longer in Slack's list; `slack` is then always `None`.
+    pub gone: bool,
 }
 
 /// A to-do or task the pass left alone, and why.
@@ -167,7 +183,8 @@ pub enum SkipReason {
     DuplicateTask,
     /// OpenTodo changed something Slack does not let this to-do take (a Salesforce task).
     ReadOnlySource,
-    /// The paired to-do is no longer in Slack's list.
+    /// The to-do of an open task is no longer in Slack's list, and nothing lets the pass complete the task for it:
+    /// no pair remembered with the to-do open, or a list with a to-do that could not be read.
     TodoGone,
     /// The task is in the Trash and its to-do was completed for that already; the to-do is pending again, which
     /// only its owner can have done.
@@ -185,8 +202,9 @@ pub fn message_key(channel_id: &str, message_ts: &str) -> String {
 }
 
 /// Plans one pass over the user's to-dos and every task of theirs, tombstones included. The result is
-/// deterministic: creates, pairs and skips follow the order of `todos`, then the skips of tasks whose to-do is
-/// gone follow by task id. Applying the plan to both sides and planning again gives an empty plan.
+/// deterministic: creates, pairs and skips follow the order of `todos`, then the pairs and skips of tasks whose to-do
+/// is gone follow by task id (a task's pairs by to-do id). Applying the plan to both sides and planning again gives
+/// an empty plan.
 ///
 /// A task belongs to a to-do when its origin names the to-do's id or, for a to-do of a message, the message's
 /// [`message_key`]; a new task for a message to-do is made under that key, so asking for the message again finds it.
@@ -196,10 +214,19 @@ pub fn message_key(channel_id: &str, message_ts: &str) -> String {
 /// attribute instead: done on either side makes both done; a due only one side has goes to the other; two different
 /// dues take Slack's; a task due that cannot be read is left alone. A to-do Slack does not let change (a Salesforce
 /// task) is a `ReadOnlySource` skip, and its memory records Slack's own state.
+///
+/// A task of this service whose origin names no listed to-do, one in the Trash included, is judged by its remembered
+/// pairs: the entries of `ctx.paired` for this task whose to-do is not listed and has a memory. A pair remembered
+/// open, with no to-do of the list left unread, is a [`PairChange`] with `gone`: it completes an open task and
+/// remembers the to-do as done, its due kept; for a task already completed or in the Trash it only remembers, so
+/// [`push`] stops sending that to-do updates Slack refuses. An open task nothing completes is a `TodoGone` skip
+/// under its origin's key: no remembered pair, one remembered done (the person reopened a task this rule completed;
+/// it is never completed a second time), or an unread to-do in the list. Any other task is left out.
 #[must_use]
 pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
     let mut out = Plan { create: Vec::new(), pairs: Vec::new(), skipped: Vec::new() };
     let Matched { todos: found, gone } = matched(todos, tasks);
+    let listed: BTreeSet<&str> = todos.iter().map(|todo| todo.id.as_str()).collect();
     for (todo, found) in found {
         match found {
             Found::Live { pair, others } => {
@@ -213,10 +240,45 @@ pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
         }
     }
     for task in gone {
+        todo_gone(task, &listed, ctx, &mut out);
+    }
+    out
+}
+
+/// A task whose to-do Slack no longer lists (see [`plan`]). A pair remembered open against a list read whole says
+/// the owner removed the to-do, so the task is completed and the pair remembered done. The rule heals itself: were
+/// the to-do only missed by one listing, the next pass finds it open against a memory that says done, reads that as
+/// reopened in Slack, and reopens the task through [`reconcile`].
+fn todo_gone(task: &Task, listed: &BTreeSet<&str>, ctx: &Context<'_>, out: &mut Plan) {
+    let mut open = task.completed_at.is_none() && task.deleted_at.is_none();
+    for (todo_id, task_id) in ctx.paired {
+        if *task_id != task.id || listed.contains(todo_id.as_str()) {
+            continue;
+        }
+        let Some(remembered) = ctx.memory.get(todo_id).copied() else { continue };
+        // Remembered done, the to-do's end was already told to the task; with a to-do left unread, this one may be
+        // that to-do, still in Slack.
+        if remembered.done || ctx.unread_todos {
+            continue;
+        }
+        // A task with a second such pair is completed by the first.
+        let patch = open.then(|| TaskPatch { completed_at: Some(Some(ctx.now_ms)), ..TaskPatch::default() });
+        open = false;
+        out.pairs.push(PairChange {
+            todo_id: todo_id.clone(),
+            task_id: task.id.clone(),
+            slack: None,
+            task: patch,
+            remember: Some(Memory { done: true, due: remembered.due }),
+            task_if_refused: None,
+            remember_if_refused: None,
+            gone: true,
+        });
+    }
+    if open {
         let todo_id = slack_origin(task).and_then(origin_key);
         out.skipped.push(skip(todo_id.as_deref(), Some(&task.id), SkipReason::TodoGone));
     }
-    out
 }
 
 /// What a re-import does to one pair, if anything.
@@ -271,11 +333,11 @@ pub fn rewords(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Vec<Re
     out
 }
 
-/// What the tasks hold for each to-do, and the live tasks whose to-do is gone.
+/// What the tasks hold for each to-do, and the tasks whose to-do is gone.
 struct Matched<'a> {
     /// Each to-do once, in the order of the list, with what it found.
     todos: Vec<(&'a SlackTodo, Found<'a>)>,
-    /// Live tasks of this service whose origin names no listed to-do, by task id.
+    /// Tasks of this service whose origin names no listed to-do, those in the Trash included, by task id.
     gone: Vec<&'a Task>,
 }
 
@@ -336,9 +398,8 @@ fn matched<'a>(todos: &'a [SlackTodo], tasks: &'a [Task]) -> Matched<'a> {
         out.push((todo, found));
     }
 
-    let mut gone: Vec<&Task> = orphans.into_iter().filter(|task| task.deleted_at.is_none()).collect();
-    gone.sort_by(|a, b| a.id.cmp(&b.id));
-    Matched { todos: out, gone }
+    orphans.sort_by(|a, b| a.id.cmp(&b.id));
+    Matched { todos: out, gone: orphans }
 }
 
 /// The origin of a task this service created, whatever its to-do id: an import or a link into the Slack app.
@@ -489,6 +550,7 @@ pub fn push(tasks: &[Task], pairs: &[Paired], ctx: &Context<'_>) -> Vec<PairChan
                 remember: Some(remember),
                 task_if_refused: None,
                 remember_if_refused: None,
+                gone: false,
             });
         }
     }
@@ -710,6 +772,7 @@ fn in_trash(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
         remember: Some(memory),
         task_if_refused: None,
         remember_if_refused: None,
+        gone: false,
     });
 }
 
@@ -840,6 +903,7 @@ fn reconcile(todo: &SlackTodo, task: &Task, ctx: &Context<'_>, out: &mut Plan) {
             remember,
             task_if_refused,
             remember_if_refused,
+            gone: false,
         });
     }
 }

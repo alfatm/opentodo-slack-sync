@@ -174,6 +174,8 @@ fn a_custom_template_words_the_task_of_a_message() -> erris::Result<()> {
         sources: &sources,
         app_links: false,
         template: &template,
+        paired: &BTreeMap::new(),
+        unread_todos: false,
     };
     let made = be::some!(plan(&[todo], &[], &ctx).create.into_iter().next())?.task;
     be::eq!((made.title, made.description), ("Call Bob — Ann".to_owned(), Some(want)))?;

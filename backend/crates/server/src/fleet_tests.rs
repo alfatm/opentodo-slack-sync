@@ -155,6 +155,35 @@ async fn a_refused_watch_update_never_undoes_the_task() -> erris::Result<()> {
     Ok(())
 }
 
+/// A full pass completes the task of a pair remembered open whose to-do Slack no longer lists, remembers the pair
+/// done and sends Slack no update; a pass whose listing holds one to-do that cannot be read leaves that task open and
+/// its memory as it was. Mutations: the tasks of the pairs not handed to the pass (an empty map: the task stays
+/// open), the listing's unread count not handed on (the task completed although a to-do could not be read), the
+/// memory not stored (the next pass would complete the task again after the person reopened it), an update sent to
+/// Slack for a to-do it no longer has.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_full_pass_completes_the_task_of_a_todo_gone_from_slack() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let paired = rig.connect("U1", "O1").await?;
+    rig.world().tasks.push(task("k1", "Call Bob", "T1", None));
+    rig.world().todos.push(todo("T9", "archived", "Odd one", None));
+    rig.store.remember_pair(paired.id, "T1", "k1", PENDING).await?;
+    let completed_at = || rig.world().tasks.first().and_then(|task| task.get("completed_at").cloned());
+
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(completed_at(), Some(Value::Null))?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(PENDING))?;
+
+    rig.world().todos.clear();
+    rig.commands.handle(sync_all("U1")).await;
+    be::len!(rig.slack_calls("todos.list"), 2)?;
+    be::sure!(completed_at().is_some_and(|at| at.is_i64()), "the task of the gone to-do was not completed")?;
+    be::eq!(rig.memory(paired.id, "T1").await?, Some(DONE))?;
+    be::empty!(rig.updates())?;
+    Ok(())
+}
+
 /// A person something else works for (a full pass in flight) is passed by for the round instead of waited for, and
 /// the round still stamps the readiness time; the next round sends their change. Mutation: the watch waiting for the
 /// person's lock (the round hangs behind the pass).

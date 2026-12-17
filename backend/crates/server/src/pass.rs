@@ -278,11 +278,24 @@ pub struct Remembered {
     pub memory: Memory,
 }
 
+/// What a pass knows of the person's pairs besides the two lists it reads.
+struct Known<'a> {
+    /// What Slack said on the last pass, by to-do id.
+    memory: &'a BTreeMap<String, Memory>,
+    /// The task each of those to-dos is remembered with, by to-do id.
+    paired: &'a BTreeMap<String, String>,
+    /// Slack listed a to-do this build could not read.
+    unread_todos: bool,
+}
+
 impl Sides {
-    /// One pass with `memory`, what Slack said on the last pass by to-do id; a new task of a message is worded by
-    /// `template`. Gives back what was done, and adds to
-    /// `remembered` the memory to store: only what the sends it belongs to made true, nothing for a send that failed
-    /// and nothing in a dry run. A to-do missing from it keeps the memory it had.
+    /// One pass with `memory`, what Slack said on the last pass by to-do id, and `paired`, the task each of those
+    /// to-dos is remembered with; a new task of a message is worded by `template`. Gives back what was done, and adds
+    /// to `remembered` the memory to store: only what the sends it belongs to made true, nothing for a send that
+    /// failed and nothing in a dry run. A to-do missing from it keeps the memory it had.
+    ///
+    /// A to-do remembered open that Slack no longer lists has its task completed ([`sync::plan`]), but not in a pass
+    /// whose listing held a to-do this build could not read: that one is missing from the list without being gone.
     ///
     /// `remembered` is the caller's, filled send by send, so a pass that is cut short (a timeout drops this future)
     /// has still handed over the memory of every send it made; lost, those pairs would be merged as if never seen on
@@ -299,24 +312,27 @@ impl Sides {
     pub async fn pass(
         &self,
         memory: &BTreeMap<String, Memory>,
+        paired: &BTreeMap<String, String>,
         template: &Template,
         remembered: &mut Vec<Remembered>,
         reimport: Option<&mut Reimport>,
     ) -> erris::Result<Outcome> {
         // OpenTodo is read first, so a pass whose two tokens are both dead is told apart by OpenTodo's refusal.
         let tasks = self.opentodo.list_tasks().await.wrap_report("listing the OpenTodo tasks")?;
-        let todos = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
+        let listing = self.slack.list_all().await.wrap_report("listing the Slack to-dos")?;
+        let todos = listing.todos;
+        let known = Known { memory, paired, unread_todos: listing.unread > 0 };
         let mentioned = todos.iter().flat_map(|todo| sync::mentioned_users(&todo.title)).collect();
         let names = self.names.of(&self.slack, mentioned).await;
         let now_ms = Timestamp::now().as_millisecond();
         let unknown = BTreeMap::new();
         // The first plan only tells which to-dos get a task, so that only their messages are looked up.
-        let first = sync::plan(&todos, &tasks, &self.context(&names, memory, &unknown, now_ms, template));
+        let first = sync::plan(&todos, &tasks, &self.context(&names, &known, &unknown, now_ms, template));
         let (mut sources, postponed) = self.sources_of(&todos, &first).await;
         let mut plan = if sources.is_empty() {
             first
         } else {
-            sync::plan(&todos, &tasks, &self.context(&names, memory, &sources, now_ms, template))
+            sync::plan(&todos, &tasks, &self.context(&names, &known, &sources, now_ms, template))
         };
         plan.create.retain(|creation| !postponed.contains(&creation.todo_id));
         for skip in &plan.skipped {
@@ -339,7 +355,7 @@ impl Sides {
         // Creations came first: what they spent of the lookups, and a limit Slack set them, holds here too.
         let (ready, put_off, looked) = self.reimport_sources(&candidates, &mut sources, !postponed.is_empty()).await;
         reimport.waited = put_off > 0 && looked == 0;
-        let rewords = sync::rewords(&todos, &tasks, &self.context(&names, memory, &sources, now_ms, template));
+        let rewords = sync::rewords(&todos, &tasks, &self.context(&names, &known, &sources, now_ms, template));
         let handled_before = reimport.handled.len();
         let failed = self.rewrite(&rewords, &ready, reimport, &mut outcome).await;
         reimport.left = Some(candidates.len().saturating_sub(reimport.handled.len().saturating_sub(handled_before)));
@@ -463,7 +479,7 @@ impl Sides {
     fn context<'a>(
         &'a self,
         names: &'a BTreeMap<String, String>,
-        memory: &'a BTreeMap<String, Memory>,
+        known: &Known<'a>,
         sources: &'a BTreeMap<String, Source>,
         now_ms: i64,
         template: &'a Template,
@@ -474,11 +490,13 @@ impl Sides {
             default_time: self.zone.default_time,
             now_ms,
             names,
-            memory,
+            memory: known.memory,
             team_id: &self.team_id,
             sources,
             app_links: self.app_links,
             template,
+            paired: known.paired,
+            unread_todos: known.unread_todos,
         }
     }
 
@@ -671,12 +689,18 @@ impl Sides {
         pair.remember.filter(|_| patched)
     }
 
-    /// Whether the task took `patch`.
+    /// Whether the task took `patch`. A task completed because its to-do is gone from Slack says so in the log: the
+    /// person did nothing to the task, and the line is how the completion is traced back to Slack.
     async fn patch(&self, pair: &PairChange, patch: &model::TaskPatch, outcome: &mut Outcome) -> bool {
         let sent = self.opentodo.patch_task(&pair.task_id, patch).await;
         match sent {
             Ok(_) => {
-                tracing::info!(todo = %pair.todo_id, task = %pair.task_id, ?patch, "task updated");
+                let (todo, task) = (&pair.todo_id, &pair.task_id);
+                if pair.gone {
+                    tracing::info!(%todo, %task, "task completed: its to-do is gone from Slack");
+                } else {
+                    tracing::info!(%todo, %task, ?patch, "task updated");
+                }
                 self.metrics.task_updated();
                 outcome.to_opentodo += 1;
                 true
@@ -707,7 +731,15 @@ fn describe(plan: &Plan) -> Outcome {
     }
     for pair in &plan.pairs {
         let (todo, task) = (&pair.todo_id, &pair.task_id);
-        tracing::info!(%todo, %task, slack = ?pair.slack, opentodo = ?pair.task, remember = ?pair.remember, "dry run: would update");
+        tracing::info!(
+            %todo,
+            %task,
+            slack = ?pair.slack,
+            opentodo = ?pair.task,
+            remember = ?pair.remember,
+            gone = pair.gone,
+            "dry run: would update",
+        );
     }
     Outcome {
         created: plan.create.len(),
