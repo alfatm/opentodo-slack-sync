@@ -5,7 +5,10 @@
 //!   behind a long pass. Different people run side by side.
 //! - A full pass lists the person's Slack to-dos, and Slack counts that listing against the whole app, not the
 //!   person: one person's passes start at least the cooldown apart, and the whole service runs one full pass at a
-//!   time; the others queue. A pass that takes longer than 3 minutes is given up.
+//!   time; the others queue. A pass that takes longer than its limit is given up: 3 minutes for one a person asked
+//!   for.
+//! - A full pass can be only shown: it lists, plans and logs, and leaves the person as it found them but for the
+//!   cooldown, which runs all the same since the listing counts against Slack's limit.
 //! - Slack says nothing when a person removes a to-do, so a full pass is where that is learnt: a to-do the store
 //!   remembers open with its task, and that the listing no longer has, completes the task. A pass whose listing held
 //!   a to-do it could not read completes none: that to-do is missing without being gone.
@@ -27,7 +30,7 @@
 
 use crate::config::Zone;
 use crate::metrics::{Failure, Metrics, Worked};
-use crate::pass::{Labels, Names, Outcome, Reimport, Remembered, Sides, TEMPLATE, template_of};
+use crate::pass::{Labels, Names, Outcome, Reimport, Remembered, Run, Sides, TEMPLATE, template_of};
 use erris::prelude::*;
 use jiff::Timestamp;
 use model::{Task, TodoUpdate};
@@ -48,8 +51,9 @@ pub const TRANSIENT_CODES: [&str; 5] =
     ["ratelimited", "internal_error", "fatal_error", "service_unavailable", "request_timeout"];
 /// Dead-token verdicts in a row before a connection is disabled: one bad answer of a server is no revoked token.
 const STRIKES_TO_DISABLE: u32 = 3;
-/// The longest one full pass or one person's watch may take; a hung server must not hold the person for good.
-const PASS_TIMEOUT: Duration = Duration::from_secs(180);
+/// The longest one person's watch, or a full pass the person asked for ([`Run::asked`]), may take; a hung server must
+/// not hold the person for good.
+pub const PASS_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long after a pass that left work the next one starts by itself.
 pub const CONTINUE_AFTER: Duration = Duration::from_secs(60);
 
@@ -287,18 +291,35 @@ impl Fleet {
     /// the pass and cleared once it is done; a pass that fails or is given up keeps it as far as it got, and every
     /// pass that made no progress on it, whatever its end, counts towards giving it up ([`Reimport::stalled`]), but
     /// one in which it only waited behind new tasks ([`Reimport::waited`]).
+    ///
+    /// `run` sets the pass's pace, its time limit and the snapshot it keeps ([`Sides::pass`]). A shown pass
+    /// ([`Run::show`]) lists, plans, logs and keeps its snapshot, and otherwise leaves the person as it found them:
+    /// its cooldown runs, since it listed Slack all the same, but the updates Slack refused stay refused, a
+    /// re-import is neither carried on nor counted, [`Person::last_done`] stays, nothing is remembered, a dead token
+    /// is not counted towards disabling and the pass is not counted in the metrics. It ends as the sent pass would
+    /// have, with the counts of what it would do.
     pub async fn full_pass(
         &self,
         store: &Store,
         connection: &Connection,
         person: &mut Person,
         _slot: SemaphorePermit<'_>,
+        run: &Run<'_>,
     ) -> PassEnd {
         person.last_pass = Some(self.clock.now());
+        if run.show {
+            let (verdict, end) = self.pass_one(store, connection, person, None, run).await;
+            // Not settled: only what the service sends counts towards disabling, but the refusal is still said.
+            if let Verdict::Dead { reason, report } = verdict {
+                let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
+                tracing::warn!(%slack_user, %opentodo_user, reason, error = ?report, "a shown pass met a dead token");
+            }
+            return end;
+        }
         person.refused.clear();
         let mut reimport = person.reimport.take();
         let handled_before = reimport.as_mut().map_or(0, Reimport::start_pass);
-        let (verdict, end) = self.pass_one(store, connection, person, reimport.as_mut()).await;
+        let (verdict, end) = self.pass_one(store, connection, person, reimport.as_mut(), run).await;
         if let Some(reimport) = reimport.as_mut() {
             reimport.count_pass(handled_before);
         }
@@ -317,6 +338,7 @@ impl Fleet {
         connection: &Connection,
         person: &mut Person,
         reimport: Option<&mut Reimport>,
+        run: &Run<'_>,
     ) -> (Verdict, PassEnd) {
         let (slack_user, opentodo_user) = (&connection.slack_user_id, &connection.opentodo_user_id);
         let built = self.sides(person, connection);
@@ -353,8 +375,8 @@ impl Fleet {
             }
         };
         let mut remembered: Vec<Remembered> = Vec::new();
-        let passing = sides.pass(&memory, &paired, &template, &mut remembered, reimport);
-        let timed = tokio::time::timeout(PASS_TIMEOUT, passing).await;
+        let passing = sides.pass(&memory, &paired, &template, &mut remembered, reimport, run);
+        let timed = tokio::time::timeout(run.time_limit, passing).await;
         // Stored whatever became of the pass, a timeout included: each entry is a send that was made. One that
         // cannot be stored is learnt again on the next pass, where the sides already agree.
         for Remembered { todo_id, task_id, memory, replaces } in remembered {
@@ -362,12 +384,15 @@ impl Fleet {
             remember(store, connection, &todo_id, &task_id, pair, replaces.as_deref()).await;
         }
         let Some(passed) = timed.ok() else {
-            tracing::warn!(%slack_user, %opentodo_user, seconds = PASS_TIMEOUT.as_secs(), "pass given up, too slow");
+            let seconds = run.time_limit.as_secs();
+            tracing::warn!(%slack_user, %opentodo_user, seconds, "pass given up, too slow");
             return (Verdict::Other, PassEnd::Failed);
         };
         let report = match passed {
             Ok(outcome) => {
-                if outcome == (Outcome { skipped: outcome.skipped, ..Outcome::default() }) {
+                if run.show {
+                    tracing::info!(%slack_user, %opentodo_user, ?outcome, "pass shown, nothing sent");
+                } else if outcome == (Outcome { skipped: outcome.skipped, ..Outcome::default() }) {
                     tracing::debug!(%slack_user, %opentodo_user, ?outcome, "pass done, nothing to send");
                 } else {
                     tracing::info!(%slack_user, %opentodo_user, ?outcome, "pass done");

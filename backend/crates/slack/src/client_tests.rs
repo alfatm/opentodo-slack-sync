@@ -13,6 +13,7 @@ use erris::prelude::*;
 use model::{SlackTodo, TodoSource, TodoStatus, TodoUpdate};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const TOKEN: &str = "xoxp-1-secret-test-token";
 
@@ -27,6 +28,8 @@ struct Seen {
     raw: String,
     /// The body read as JSON, `Null` when it is not.
     body: Value,
+    /// When the stand-in received it.
+    at: Instant,
 }
 
 impl Seen {
@@ -69,6 +72,7 @@ async fn handle(State(stand): State<Stand>, method: Method, uri: Uri, headers: H
         content_type: header("content-type"),
         body: serde_json::from_str(&raw).unwrap_or(Value::Null),
         raw,
+        at: Instant::now(),
     };
     let answer = (stand.script)(&seen);
     stand.log.lock().unwrap_or_else(PoisonError::into_inner).push(seen);
@@ -131,7 +135,7 @@ async fn list_all_follows_the_cursor_across_pages_in_order() -> erris::Result<()
         ok(page)
     })
     .await?;
-    let todos = Client::new(&base, TOKEN)?.list_all().await?.todos;
+    let todos = Client::new(&base, TOKEN)?.list_all(Duration::ZERO).await?.todos;
     let ids: Vec<&str> = todos.iter().map(|todo| todo.id.as_str()).collect();
     be::eq!(ids, vec!["T1", "T2", "T3", "T4"])?;
 
@@ -178,7 +182,7 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
         }))
     })
     .await?;
-    let listing = Client::new(&base, TOKEN)?.list_all().await?;
+    let listing = Client::new(&base, TOKEN)?.list_all(Duration::ZERO).await?;
     let want = vec![
         SlackTodo {
             id: "Tm".into(),
@@ -235,7 +239,7 @@ async fn to_dos_map_to_the_model_exactly() -> erris::Result<()> {
     })
     .await?;
     // One to-do in a status this build does not know is passed by; it does not fail the listing of the others.
-    be::eq!(Client::new(&base, TOKEN)?.list_all().await?, Listing { todos: Vec::new(), unread: 1 })?;
+    be::eq!(Client::new(&base, TOKEN)?.list_all(Duration::ZERO).await?, Listing { todos: Vec::new(), unread: 1 })?;
     Ok(())
 }
 
@@ -261,14 +265,14 @@ async fn a_listing_counts_the_to_dos_it_could_not_read() -> erris::Result<()> {
         ok(page)
     })
     .await?;
-    let listing = Client::new(&base, TOKEN)?.list_all().await?;
+    let listing = Client::new(&base, TOKEN)?.list_all(Duration::ZERO).await?;
     let ids: Vec<&str> = listing.todos.iter().map(|todo| todo.id.as_str()).collect();
     be::eq!(ids, vec!["T1"])?;
     be::eq!(listing.unread, 1)?;
 
     let (base, _) =
         stand_in(|_| ok(json!({ "ok": true, "todos": [manual("T1", "one"), manual("T2", "two")] }))).await?;
-    let listing = Client::new(&base, TOKEN)?.list_all().await?;
+    let listing = Client::new(&base, TOKEN)?.list_all(Duration::ZERO).await?;
     be::len!(listing.todos, 2)?;
     be::eq!(listing.unread, 0)?;
     Ok(())
@@ -303,7 +307,7 @@ async fn ok_false_is_an_error_naming_the_method_and_the_code() -> erris::Result<
     be::eq!(crate::refused(&failed), Some("todo_not_found".to_owned()))?;
     let wrapped = be::err!(client.update("T1", &update).await.wrap_report("sending Ann's change"))?;
     be::eq!(crate::refused(&wrapped), Some("todo_not_found".to_owned()))?;
-    let failed = be::err!(client.list_all().await)?;
+    let failed = be::err!(client.list_all(Duration::ZERO).await)?;
     be::contains!(failed.to_string(), "todos.list answered invalid_auth")?;
     be::eq!(crate::refused(&failed), Some("invalid_auth".to_owned()))?;
     for date_due in [1, 500, 429] {
@@ -329,14 +333,14 @@ async fn the_token_travels_only_in_the_authorization_header() -> erris::Result<(
     })
     .await?;
     let client = Client::new(&base, TOKEN)?;
-    let refused = be::err!(client.list_all().await)?;
+    let refused = be::err!(client.list_all(Duration::ZERO).await)?;
     let status = be::err!(client.create("Buy milk", None).await)?;
     be::contains!(status.to_string(), "todos.create")?;
     be::contains!(status.to_string(), "500")?;
 
     let (_held, address) = refusing_port()?;
     let unreachable_base = format!("http://{address}/api");
-    let unreachable = be::err!(Client::new(&unreachable_base, TOKEN)?.list_all().await)?;
+    let unreachable = be::err!(Client::new(&unreachable_base, TOKEN)?.list_all(Duration::ZERO).await)?;
 
     for failed in [&refused, &status, &unreachable] {
         for text in [failed.to_string(), format!("{failed:?}"), format!("{failed:#?}")] {
@@ -429,8 +433,8 @@ async fn a_listing_waits_out_a_short_rate_limit() -> erris::Result<()> {
         }
     })
     .await?;
-    let plain = Client::new(&base, TOKEN)?.list_all().await?;
-    let waited = Client::new(&limited_base, TOKEN)?.list_all().await?;
+    let plain = Client::new(&base, TOKEN)?.list_all(Duration::ZERO).await?;
+    let waited = Client::new(&limited_base, TOKEN)?.list_all(Duration::ZERO).await?;
     be::eq!(waited, plain)?;
     be::len!(requests(&log), 1)?;
     be::len!(requests(&limited_log), 2)?;
@@ -452,7 +456,7 @@ async fn a_429_names_its_retry_after() -> erris::Result<()> {
     })
     .await?;
     let client = Client::new(&base, TOKEN)?;
-    let limited = be::err!(client.list_all().await)?.to_string();
+    let limited = be::err!(client.list_all(Duration::ZERO).await)?.to_string();
     be::contains!(limited, "todos.list")?;
     be::contains!(limited, "Retry-After: 300")?;
     let unavailable = be::err!(client.create("x", None).await)?.to_string();
@@ -470,9 +474,52 @@ async fn an_endless_cursor_stops_with_an_error() -> erris::Result<()> {
         ok(json!({ "ok": true, "todos": [manual("T1", "one")], "response_metadata": { "next_cursor": "again" } }))
     })
     .await?;
-    let failed = be::err!(Client::with_page_cap(&base, TOKEN, 3)?.list_all().await)?;
+    let failed = be::err!(Client::with_page_cap(&base, TOKEN, 3)?.list_all(Duration::ZERO).await)?;
     be::contains!(failed.to_string(), "3 pages")?;
     be::len!(requests(&log), 3)?;
+    Ok(())
+}
+
+/// A three-page listing paced by `gap`: when it was asked for, and when each of its pages reached the stand-in.
+async fn paced_listing(gap: Duration) -> erris::Result<(Instant, [Instant; 3])> {
+    let (base, log) = stand_in(|seen| {
+        let next = match seen.field("cursor").and_then(Value::as_str) {
+            None => "c2",
+            Some("c2") => "c3",
+            Some(_) => "",
+        };
+        ok(json!({ "ok": true, "todos": [manual("T1", "one")], "response_metadata": { "next_cursor": next } }))
+    })
+    .await?;
+    let client = Client::new(&base, TOKEN)?;
+    let asked = Instant::now();
+    client.list_all(gap).await?;
+    let pages: Vec<Instant> = requests(&log).iter().map(|seen| seen.at).collect();
+    let &[first, second, third] = pages.as_slice() else {
+        return Err(erris::report!("the listing asked for {} pages, not 3", pages.len()));
+    };
+    Ok((asked, [first, second, third]))
+}
+
+/// The gap between pages is waited before every page but the first: the first page is asked for at once, and each
+/// later one only once the gap has passed since the one before. Mutations: the gap waited before the first page,
+/// not waited at all, waited once only.
+#[tokio::test]
+async fn a_listing_waits_the_gap_between_its_pages() -> erris::Result<()> {
+    let gap = Duration::from_millis(200);
+    let (asked, [first, second, third]) = paced_listing(gap).await?;
+    be::sure!(first.duration_since(asked) < gap, "the first page waited")?;
+    be::sure!(second.duration_since(first) >= gap, "the second page came early")?;
+    be::sure!(third.duration_since(second) >= gap, "the third page came early")?;
+    Ok(())
+}
+
+/// A zero gap waits for nothing: three pages are read well inside a second. Mutation: a floor on the wait, as the
+/// rate-limit wait has one, so a zero gap still waits.
+#[tokio::test]
+async fn a_zero_gap_waits_for_nothing() -> erris::Result<()> {
+    let (asked, [_, _, third]) = paced_listing(Duration::ZERO).await?;
+    be::sure!(third.duration_since(asked) < Duration::from_secs(1), "an unpaced listing waited")?;
     Ok(())
 }
 

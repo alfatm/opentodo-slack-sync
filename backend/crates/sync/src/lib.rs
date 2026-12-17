@@ -983,13 +983,20 @@ fn slack_done(todo: &SlackTodo) -> bool {
     todo.status == TodoStatus::Completed
 }
 
-/// Slack's due to the minute, a task's precision. Slack stores a cleared due as the creation time.
-fn slack_due(todo: &SlackTodo) -> Option<i64> {
+/// The to-do's due in unix seconds, exactly as Slack has it; `None` when it has none (absent, not positive, or
+/// equal to the creation time, which is how Slack stores a cleared due).
+#[must_use]
+pub fn exact_due(todo: &SlackTodo) -> Option<i64> {
     let secs = todo.date_due?;
     if secs <= 0 || secs == todo.date_created {
         return None;
     }
-    Some(secs - secs.rem_euclid(60))
+    Some(secs)
+}
+
+/// Slack's due to the minute, a task's precision.
+fn slack_due(todo: &SlackTodo) -> Option<i64> {
+    exact_due(todo).map(|secs| secs - secs.rem_euclid(60))
 }
 
 /// Slack refuses to complete, reopen or reschedule a Salesforce task.

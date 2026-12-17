@@ -12,6 +12,7 @@ use erris::be;
 use erris::prelude::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 const CLIENT_ID: &str = "123.456";
 const CLIENT_SECRET: &str = "s3cr+t&secret-test-value";
@@ -352,9 +353,11 @@ async fn an_invitation_is_one_message_with_one_button() -> erris::Result<()> {
 async fn a_dead_token_is_told_from_a_passing_failure() -> erris::Result<()> {
     for code in ["invalid_auth", "token_revoked", "token_expired", "account_inactive", "not_authed"] {
         let (base, _) = stand_in(move |_| refused(code)).await?;
-        let listing = be::err!(Client::new(&base, USER_TOKEN_OF_CLIENT)?.list_all().await)?;
+        let listing = be::err!(Client::new(&base, USER_TOKEN_OF_CLIENT)?.list_all(Duration::ZERO).await)?;
         be::sure!(dead_token(&listing), "a listing refused with {code} is no dead token: {listing}")?;
-        let wrapped = be::err!(Client::new(&base, USER_TOKEN_OF_CLIENT)?.list_all().await.wrap_report("syncing Ann"))?;
+        let wrapped = be::err!(
+            Client::new(&base, USER_TOKEN_OF_CLIENT)?.list_all(Duration::ZERO).await.wrap_report("syncing Ann")
+        )?;
         be::sure!(dead_token(&wrapped), "context hid {code}: {wrapped:?}")?;
         let lookup = be::err!(new_app(&base, Some(BOT_TOKEN))?.user_by_email("a@x.io").await)?;
         be::sure!(dead_token(&lookup), "a lookup refused with {code} is no dead token: {lookup}")?;
@@ -379,7 +382,7 @@ async fn a_dead_token_is_told_from_a_passing_failure() -> erris::Result<()> {
     let outage = be::err!(app.send_invite("U1", "hi", "Connect", "https://x.example").await)?;
     be::contains!(outage.to_string(), "chat.postMessage")?;
     be::contains!(outage.to_string(), "500")?;
-    let scope = be::err!(Client::new(&base, USER_TOKEN_OF_CLIENT)?.list_all().await)?;
+    let scope = be::err!(Client::new(&base, USER_TOKEN_OF_CLIENT)?.list_all(Duration::ZERO).await)?;
     be::contains!(scope.to_string(), "missing_scope")?;
     be::len!(requests(&log), 3, "a failure was retried")?;
 
