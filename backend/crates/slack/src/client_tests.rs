@@ -506,7 +506,7 @@ async fn paced_listing(gap: Duration) -> erris::Result<(Instant, [Instant; 3])> 
 /// not waited at all, waited once only.
 #[tokio::test]
 async fn a_listing_waits_the_gap_between_its_pages() -> erris::Result<()> {
-    let gap = Duration::from_millis(500);
+    let gap = Duration::from_millis(200);
     let (asked, [first, second, third]) = paced_listing(gap).await?;
     be::sure!(first.duration_since(asked) < gap, "the first page waited")?;
     be::sure!(second.duration_since(first) >= gap, "the second page came early")?;

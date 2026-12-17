@@ -126,8 +126,8 @@ impl Client {
         let mut todos = Vec::new();
         let mut unread = 0_usize;
         let mut cursor: Option<String> = None;
-        for page in 0..self.max_pages {
-            if page > 0 && !page_gap.is_zero() {
+        for number in 0..self.max_pages {
+            if number > 0 && !page_gap.is_zero() {
                 tokio::time::sleep(page_gap).await;
             }
             // A cursor is valid only with the status it was handed out for, so every page asks for `all`.
