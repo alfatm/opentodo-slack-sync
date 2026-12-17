@@ -93,12 +93,16 @@ enum Command {
 async fn main() -> erris::Result<()> {
     let cli = Cli::parse();
     let env = Env::read()?;
-    let filter = tracing_subscriber::EnvFilter::try_new(&env.log).wrap_report("LOG is not a filter directive")?;
-    tracing_subscriber::fmt().json().with_env_filter(filter).init();
     match cli.command {
-        Command::Run => run(&env).await,
+        Command::Run => {
+            let filter =
+                tracing_subscriber::EnvFilter::try_new(&env.log).wrap_report("LOG is not a filter directive")?;
+            tracing_subscriber::fmt().json().with_env_filter(filter).init();
+            run(&env).await
+        }
         // The store is not migrated: a restore reads what the running service wrote and serves nothing.
         Command::Restore { night, slack_user, apply } => {
+            restore::start_log(&env.log)?;
             let store = Store::connect(&env.database_url, &env.encryption_key).await?;
             restore::restore(&store, &env.slack.api_url, &night, slack_user.as_deref(), apply, restore::GAP).await?;
             Ok(())

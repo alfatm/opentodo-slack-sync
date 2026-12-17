@@ -877,8 +877,9 @@ async fn a_to_do_repeated_in_a_snapshot_is_kept_as_first_seen() -> erris::Result
 
 /// Dropping the snapshots before a night deletes the earlier nights, every person's, and answers the rows deleted; the
 /// night itself and later ones stay, and dropping again deletes nothing. The nights are listed once each, newest
-/// first, whatever the order they were kept in. Mutations: `<=` in place of `<`, the comparison turned round, the
-/// count not of rows, the nights oldest first or once per row.
+/// first, whatever the order they were kept in; asked for one person, only that person's. Mutations: `<=` in place of
+/// `<`, the comparison turned round, the count not of rows, the nights oldest first or once per row, the person's
+/// filter dropped.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn old_snapshots_are_dropped_and_the_nights_left_are_listed_newest_first() -> erris::Result<()> {
@@ -890,10 +891,12 @@ async fn old_snapshots_are_dropped_and_the_nights_left_are_listed_newest_first()
     store.keep_snapshot("T1", "U1", NEXT_NIGHT, &two).await?;
     store.keep_snapshot("T1", "U1", EARLIER_NIGHT, &two).await?;
     store.keep_snapshot("T1", "U2", EARLIER_NIGHT, &one).await?;
-    be::eq!(store.snapshot_nights().await?, vec![NEXT_NIGHT, NIGHT, EARLIER_NIGHT])?;
+    be::eq!(store.snapshot_nights(None).await?, vec![NEXT_NIGHT, NIGHT, EARLIER_NIGHT])?;
+    be::eq!(store.snapshot_nights(Some("U2")).await?, vec![NIGHT, EARLIER_NIGHT])?;
+    be::empty!(store.snapshot_nights(Some("U9")).await?)?;
 
     be::eq!(store.drop_snapshots_before(NIGHT).await?, 3)?;
-    be::eq!(store.snapshot_nights().await?, vec![NEXT_NIGHT, NIGHT])?;
+    be::eq!(store.snapshot_nights(None).await?, vec![NEXT_NIGHT, NIGHT])?;
     be::empty!(store.snapshots(EARLIER_NIGHT, None).await?)?;
     be::eq!(
         store.snapshots(NIGHT, None).await?,
@@ -901,7 +904,8 @@ async fn old_snapshots_are_dropped_and_the_nights_left_are_listed_newest_first()
     )?;
     be::eq!(store.snapshots(NEXT_NIGHT, None).await?, vec![snapshot("T1", "U1", two.to_vec())])?;
     be::eq!(store.drop_snapshots_before(NIGHT).await?, 0)?;
-    be::eq!(store.snapshot_nights().await?, vec![NEXT_NIGHT, NIGHT])?;
+    be::eq!(store.snapshot_nights(Some("U2")).await?, vec![NIGHT])?;
+    be::eq!(store.snapshot_nights(None).await?, vec![NEXT_NIGHT, NIGHT])?;
     Ok(())
 }
 

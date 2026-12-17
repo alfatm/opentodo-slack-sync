@@ -2,8 +2,12 @@
 //! of its own (`just test-db`).
 
 use crate::restore::{Restored, restore};
-use crate::test_support::{Log, Seen, fresh_store, requests, stand_in};
-use axum::http::StatusCode;
+use crate::test_support::{Log, Seen, fresh_store, requests, serve};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use erris::be;
 use erris::prelude::*;
 use serde_json::{Value, json};
@@ -30,17 +34,42 @@ fn kept(id: &str, done: bool, due: Option<i64>) -> SnapshotTodo {
     SnapshotTodo { todo_id: id.to_owned(), done, due }
 }
 
-/// One person of a world: their Slack user id, whether they are connected now, their snapshot of [`NIGHT`] and what
-/// Slack lists for them now.
+/// One person of a world: their Slack user id, whether they are connected now (in `T1`), the team of their snapshot
+/// of [`NIGHT`], the snapshot, what Slack lists for them now, and whether that listing fails.
 struct Person {
     user: &'static str,
     connected: bool,
+    snapshot_team: &'static str,
     snapshot: Vec<SnapshotTodo>,
     list: Vec<Value>,
+    list_fails: bool,
 }
 
 fn person(user: &'static str, snapshot: Vec<SnapshotTodo>, list: Vec<Value>) -> Person {
-    Person { user, connected: true, snapshot, list }
+    Person { user, connected: true, snapshot_team: "T1", snapshot, list, list_fails: false }
+}
+
+/// How Slack answers the `todos.update` of one to-do; one not named is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Update {
+    /// `ok: false`, `not_allowed`.
+    Refused,
+    /// HTTP 429 with `Retry-After: 1` the first time, taken after.
+    LimitedOnce,
+    /// HTTP 429 with `Retry-After: 300`, longer than the client waits.
+    Limited,
+}
+
+/// What the stand-in serves and what it saw.
+struct Slack {
+    lists: BTreeMap<&'static str, Vec<Value>>,
+    failing_lists: BTreeSet<&'static str>,
+    updates: BTreeMap<&'static str, Update>,
+    /// The to-dos whose update was limited once already.
+    limited: Mutex<BTreeSet<String>>,
+    log: Log,
+    /// When each `todos.update` arrived, in order.
+    arrivals: Mutex<Vec<Instant>>,
 }
 
 /// A store holding the people's connections and snapshots, and the Slack stand-in serving their lists.
@@ -48,8 +77,7 @@ struct World {
     store: Store,
     api: String,
     log: Log,
-    /// When each `todos.update` arrived, in order.
-    arrivals: Arc<Mutex<Vec<Instant>>>,
+    slack: Arc<Slack>,
 }
 
 /// The person a request is made for, by the token `xoxp-secret-<user>` it carries.
@@ -57,11 +85,63 @@ fn asker(seen: &Seen) -> &str {
     seen.authorization.as_deref().and_then(|bearer| bearer.strip_prefix("Bearer xoxp-secret-")).unwrap_or_default()
 }
 
-/// Slack refuses the `todos.update` of the to-dos in `refused` with `ok: false`, and takes every other.
-async fn world(people: Vec<Person>, refused: &[&'static str]) -> erris::Result<World> {
+fn answer(status: StatusCode, body: &Value) -> Response {
+    (status, [("content-type", "application/json")], body.to_string()).into_response()
+}
+
+async fn slack_answer(
+    State(slack): State<Arc<Slack>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let raw = String::from_utf8_lossy(&body).into_owned();
+    let seen = Seen {
+        method,
+        path: uri.path().to_owned(),
+        query: uri.query().map(str::to_owned),
+        authorization: headers.get("authorization").and_then(|value| value.to_str().ok()).map(str::to_owned),
+        body: serde_json::from_str(&raw).unwrap_or(Value::Null),
+        raw,
+    };
+    slack.log.lock().unwrap_or_else(PoisonError::into_inner).push(seen.clone());
+    let user = asker(&seen);
+    match seen.path.rsplit('/').next().unwrap_or_default() {
+        "todos.list" if slack.failing_lists.contains(user) => {
+            answer(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "ok": false }))
+        }
+        "todos.list" => {
+            let todos = slack.lists.get(user).cloned().unwrap_or_default();
+            answer(StatusCode::OK, &json!({ "ok": true, "todos": todos }))
+        }
+        "todos.update" => {
+            slack.arrivals.lock().unwrap_or_else(PoisonError::into_inner).push(Instant::now());
+            let id = seen.body.get("todo_id").and_then(Value::as_str).unwrap_or_default();
+            let limited_before = slack.limited.lock().unwrap_or_else(PoisonError::into_inner).contains(id);
+            let limited = |wait: &'static str| {
+                slack.limited.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned());
+                let mut response = answer(StatusCode::TOO_MANY_REQUESTS, &json!({ "ok": false }));
+                response.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static(wait));
+                response
+            };
+            match slack.updates.get(id) {
+                Some(Update::Refused) => answer(StatusCode::OK, &json!({ "ok": false, "error": "not_allowed" })),
+                Some(Update::LimitedOnce) if !limited_before => limited("1"),
+                Some(Update::Limited) => limited("300"),
+                _ => answer(StatusCode::OK, &json!({ "ok": true, "todo": listed(id, "pending", None) })),
+            }
+        }
+        _ => answer(StatusCode::NOT_FOUND, &json!({ "ok": false, "error": "unknown_method" })),
+    }
+}
+
+/// Slack answers the `todos.update` of the to-dos in `updates` as named there, and takes every other.
+async fn world(people: Vec<Person>, updates: &[(&'static str, Update)]) -> erris::Result<World> {
     let (store, _pool) = fresh_store().await?;
     let mut lists = BTreeMap::new();
-    for Person { user, connected, snapshot, list } in people {
+    let mut failing_lists = BTreeSet::new();
+    for Person { user, connected, snapshot_team, snapshot, list, list_fails } in people {
         if connected {
             store
                 .upsert_connection(&NewConnection {
@@ -73,32 +153,23 @@ async fn world(people: Vec<Person>, refused: &[&'static str]) -> erris::Result<W
                 })
                 .await?;
         }
-        store.keep_snapshot("T1", user, NIGHT, &snapshot).await?;
-        lists.insert(user.to_owned(), list);
-    }
-    let refused: BTreeSet<&'static str> = refused.iter().copied().collect();
-    let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::default();
-    let arrived = Arc::clone(&arrivals);
-    let (base, log) = stand_in(move |seen: &Seen| {
-        let method = seen.path.rsplit('/').next().unwrap_or_default();
-        match method {
-            "todos.list" => {
-                let todos = lists.get(asker(seen)).cloned().unwrap_or_default();
-                (StatusCode::OK, json!({ "ok": true, "todos": todos }))
-            }
-            "todos.update" => {
-                arrived.lock().unwrap_or_else(PoisonError::into_inner).push(Instant::now());
-                let id = seen.body.get("todo_id").and_then(Value::as_str).unwrap_or_default();
-                if refused.contains(id) {
-                    return (StatusCode::OK, json!({ "ok": false, "error": "not_allowed" }));
-                }
-                (StatusCode::OK, json!({ "ok": true, "todo": listed(id, "pending", None) }))
-            }
-            _ => (StatusCode::NOT_FOUND, json!({ "ok": false, "error": "unknown_method" })),
+        store.keep_snapshot(snapshot_team, user, NIGHT, &snapshot).await?;
+        lists.insert(user, list);
+        if list_fails {
+            failing_lists.insert(user);
         }
-    })
-    .await?;
-    Ok(World { store, api: format!("{base}/api"), log, arrivals })
+    }
+    let log: Log = Arc::default();
+    let slack = Arc::new(Slack {
+        lists,
+        failing_lists,
+        updates: updates.iter().copied().collect(),
+        limited: Mutex::default(),
+        log: Arc::clone(&log),
+        arrivals: Mutex::default(),
+    });
+    let base = serve(Router::new().fallback(slack_answer).with_state(Arc::clone(&slack))).await?;
+    Ok(World { store, api: format!("{base}/api"), log, slack })
 }
 
 impl World {
@@ -237,22 +308,23 @@ async fn one_person_asked_for_is_the_only_one_restored() -> erris::Result<()> {
     Ok(())
 }
 
-/// A night without a snapshot, or a person without one that night, is an error naming the nights there are, newest
-/// first, and Slack is not called; the night that has one, beside it, restores. Mutations: the error an empty
-/// success, the nights left out of it.
+/// A night without a snapshot is an error naming the nights there are, newest first; a person without one that night,
+/// an error naming that person's nights only; Slack is not called. The night that has one, beside it, restores.
+/// Mutations: the error an empty success, the nights left out of it, everybody's nights named for one person.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: just test-db"]
 async fn a_night_without_a_snapshot_names_the_nights_there_are() -> erris::Result<()> {
     let world =
         world(vec![person("U1", vec![kept("Ta1", true, None)], vec![listed("Ta1", "pending", None)])], &[]).await?;
     world.store.keep_snapshot("T1", "U1", "2026-12-14", &[kept("Ta1", false, None)]).await?;
+    world.store.keep_snapshot("T1", "U2", "2026-12-13", &[kept("Tb1", false, None)]).await?;
 
     let missing = be::err!(restore(&world.store, &world.api, "2026-12-15", None, true, Duration::ZERO).await)?;
     be::contains!(format!("{missing:?}"), "night 2026-12-15")?;
-    be::contains!(format!("{missing:?}"), "2026-12-16, 2026-12-14")?;
-    let nobody = be::err!(world.restore(Some("U9"), true).await)?;
-    be::contains!(format!("{nobody:?}"), "Slack user U9")?;
-    be::contains!(format!("{nobody:?}"), "2026-12-16, 2026-12-14")?;
+    be::contains!(format!("{missing:?}"), "with one: 2026-12-16, 2026-12-14, 2026-12-13")?;
+    let theirs = be::err!(world.restore(Some("U2"), true).await)?;
+    be::contains!(format!("{theirs:?}"), "Slack user U2")?;
+    be::contains!(format!("{theirs:?}"), "with one: 2026-12-13")?;
     be::empty!(requests(&world.log))?;
 
     be::eq!(world.restore(Some("U1"), true).await?, Restored { people: 1, restored: 1, ..Restored::default() })?;
@@ -294,7 +366,7 @@ async fn an_update_slack_refuses_does_not_stop_the_others() -> erris::Result<()>
             vec![kept("Ta1", true, None), kept("Ta2", true, None), kept("Ta3", true, None)],
             vec![listed("Ta1", "pending", None), listed("Ta2", "pending", None), listed("Ta3", "pending", None)],
         )],
-        &["Ta2"],
+        &[("Ta2", Update::Refused)],
     )
     .await?;
 
@@ -328,11 +400,123 @@ async fn applied_updates_are_paced() -> erris::Result<()> {
     let restored = restore(&world.store, &world.api, NIGHT, None, true, gap).await?;
 
     be::eq!(restored, Restored { people: 2, restored: 3, ..Restored::default() })?;
-    let arrivals = world.arrivals.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let arrivals = world.slack.arrivals.lock().unwrap_or_else(PoisonError::into_inner).clone();
     be::len!(arrivals, 3)?;
     for (before, after) in arrivals.iter().zip(arrivals.iter().skip(1)) {
         let apart = after.saturating_duration_since(*before);
         be::sure!(apart >= gap, "two updates arrived {apart:?} apart, less than {gap:?}")?;
     }
+    Ok(())
+}
+
+/// A to-do of the snapshot missing from a listing that held a to-do this build cannot read is `unsure`, and nothing is
+/// sent for it; beside it, missing from a listing read whole, it is `gone`. Mutations: the unread count not read (the
+/// to-do counted gone), an unsure to-do counted gone or sent an update.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_to_do_missing_from_a_listing_with_unreadable_ones_is_unsure() -> erris::Result<()> {
+    let world = world(
+        vec![
+            person(
+                "U1",
+                vec![kept("Ta1", true, None), kept("Ta2", true, None)],
+                vec![listed("Ta1", "pending", None), listed("Ta2", "archived", None)],
+            ),
+            person("U2", vec![kept("Tb1", true, None)], vec![]),
+        ],
+        &[],
+    )
+    .await?;
+
+    let restored = world.restore(None, true).await?;
+
+    be::eq!(restored, Restored { people: 2, restored: 1, gone: 1, unsure: 1, ..Restored::default() })?;
+    be::eq!(world.updates(), vec![json!({ "todo_id": "Ta1", "status": "completed" })])?;
+    Ok(())
+}
+
+/// A short rate limit on an update is waited out and the same update sent again, and the to-do counts as restored.
+/// Mutations: the limited update counted failed and passed by, the update sent through the call that does not wait.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_rate_limited_update_is_waited_out() -> erris::Result<()> {
+    let world = world(
+        vec![person(
+            "U1",
+            vec![kept("Ta1", true, None), kept("Ta2", true, None)],
+            vec![listed("Ta1", "pending", None), listed("Ta2", "pending", None)],
+        )],
+        &[("Ta1", Update::LimitedOnce)],
+    )
+    .await?;
+
+    let restored = world.restore(None, true).await?;
+
+    be::eq!(restored, Restored { people: 1, restored: 2, ..Restored::default() })?;
+    let tried: Vec<Value> = world.updates().iter().filter_map(|body| body.get("todo_id").cloned()).collect();
+    be::eq!(tried, vec![json!("Ta1"), json!("Ta1"), json!("Ta2")])?;
+    Ok(())
+}
+
+/// A rate limit that does not lift stops that person: their later to-dos are not sent, the person counts in
+/// `people_failed` and not as a failed to-do, and the next person is restored. Mutations: a lasting limit counted as
+/// one failed to-do with the person's next to-dos still sent, or ending the whole run.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_rate_limit_that_does_not_lift_stops_the_person() -> erris::Result<()> {
+    let world = world(
+        vec![
+            person(
+                "U1",
+                vec![kept("Ta1", true, None), kept("Ta2", true, None)],
+                vec![listed("Ta1", "pending", None), listed("Ta2", "pending", None)],
+            ),
+            person("U2", vec![kept("Tb1", true, None)], vec![listed("Tb1", "pending", None)]),
+        ],
+        &[("Ta1", Update::Limited)],
+    )
+    .await?;
+
+    let restored = world.restore(None, true).await?;
+
+    be::eq!(restored, Restored { people: 2, restored: 1, people_failed: 1, ..Restored::default() })?;
+    let tried: Vec<Value> = world.updates().iter().filter_map(|body| body.get("todo_id").cloned()).collect();
+    be::eq!(tried, vec![json!("Ta1"), json!("Tb1")])?;
+    Ok(())
+}
+
+/// A person connected now in another workspace than their snapshot's is counted and passed by with no request made
+/// for them, and the person after them is restored. Mutations: the teams not compared, a mismatch ending the run.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_person_connected_in_another_workspace_is_passed_by() -> erris::Result<()> {
+    let mut moved = person("U1", vec![kept("Ta1", true, None)], vec![listed("Ta1", "pending", None)]);
+    moved.snapshot_team = "T2";
+    let world =
+        world(vec![moved, person("U2", vec![kept("Tb1", true, None)], vec![listed("Tb1", "pending", None)])], &[])
+            .await?;
+
+    let restored = world.restore(None, true).await?;
+
+    be::eq!(restored, Restored { people: 2, restored: 1, people_failed: 1, ..Restored::default() })?;
+    be::eq!(world.askers(), vec!["U2".to_owned()])?;
+    Ok(())
+}
+
+/// A person whose listing fails is counted and passed by with nothing sent, and the person after them is restored.
+/// Mutations: a list failure ending the run, or its person's to-dos sent all the same.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_person_whose_listing_fails_is_passed_by() -> erris::Result<()> {
+    let mut failing = person("U1", vec![kept("Ta1", true, None)], vec![listed("Ta1", "pending", None)]);
+    failing.list_fails = true;
+    let world =
+        world(vec![failing, person("U2", vec![kept("Tb1", true, None)], vec![listed("Tb1", "pending", None)])], &[])
+            .await?;
+
+    let restored = world.restore(None, true).await?;
+
+    be::eq!(restored, Restored { people: 2, restored: 1, people_failed: 1, ..Restored::default() })?;
+    be::eq!(world.updates(), vec![json!({ "todo_id": "Tb1", "status": "completed" })])?;
     Ok(())
 }

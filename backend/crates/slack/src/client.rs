@@ -334,20 +334,17 @@ impl Client {
     /// An update with no field set, or one that would snooze the to-do, is an error and makes no request: this
     /// client only reopens, completes and reschedules.
     pub async fn update(&self, todo_id: &str, update: &TodoUpdate) -> erris::Result<SlackTodo> {
-        let TodoUpdate { status, date_due } = update;
-        let status = match status {
-            None => None,
-            Some(TodoStatus::Pending) => Some("pending"),
-            Some(TodoStatus::Completed) => Some("completed"),
-            Some(TodoStatus::Snoozed) => {
-                return Err(erris::report!("todos.update of {todo_id} would snooze it, which this client never does"));
-            }
-        };
-        if status.is_none() && date_due.is_none() {
-            return Err(erris::report!("todos.update of {todo_id} has nothing to change"));
-        }
-        let args = UpdateArgs { todo_id, status, date_due: *date_due };
+        let args = update_args(todo_id, update)?;
         let answer: OneTodo = self.call("todos.update", &args).await?;
+        answer.todo.into_model()
+    }
+
+    /// [`Client::update`], but a short rate limit is waited out and the update sent again, a few times, as a page of
+    /// [`Client::list_all`] is: for a caller that sends many updates in a row and would rather wait than pass one by.
+    /// A limit that lasts, or asks for a longer wait, is an error as it is for `update`.
+    pub async fn update_waiting(&self, todo_id: &str, update: &TodoUpdate) -> erris::Result<SlackTodo> {
+        let args = update_args(todo_id, update)?;
+        let answer: OneTodo = self.call_waiting("todos.update", &args).await?;
         answer.todo.into_model()
     }
 
@@ -500,6 +497,23 @@ struct UpdateArgs<'a> {
     status: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     date_due: Option<i64>,
+}
+
+/// The arguments of `todos.update` for `update`; an update with no field set, or one that would snooze, is an error.
+fn update_args<'a>(todo_id: &'a str, update: &TodoUpdate) -> erris::Result<UpdateArgs<'a>> {
+    let TodoUpdate { status, date_due } = update;
+    let status = match status {
+        None => None,
+        Some(TodoStatus::Pending) => Some("pending"),
+        Some(TodoStatus::Completed) => Some("completed"),
+        Some(TodoStatus::Snoozed) => {
+            return Err(erris::report!("todos.update of {todo_id} would snooze it, which this client never does"));
+        }
+    };
+    if status.is_none() && date_due.is_none() {
+        return Err(erris::report!("todos.update of {todo_id} has nothing to change"));
+    }
+    Ok(UpdateArgs { todo_id, status, date_due: *date_due })
 }
 
 /// The answer of `users.info`.
