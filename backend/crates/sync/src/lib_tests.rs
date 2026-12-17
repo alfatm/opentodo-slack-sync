@@ -1028,12 +1028,36 @@ fn a_listed_todo_lends_no_memory() -> erris::Result<()> {
     Ok(())
 }
 
+/// A pair remembered done lends before a stale one left open, and a to-do with a lender waits while a to-do was left
+/// unread: `k1` is completed, `A` (remembered open, the lower id) and `D` (remembered done) are both gone, and Slack
+/// lists `T`, pending, under `k1`'s message key. `T` takes `done` from `D` and reopens `k1`, replacing `D`'s pair.
+/// With a to-do left unread, nothing is planned. Mutations: the first pair by id lending (`A`'s open memory completes
+/// `T` in Slack), the unread listing not read (`D` lends or, with the lender dropped, the merge completes `T`).
+#[test]
+fn a_lender_remembered_done_wins_and_a_borrower_waits_while_unread() -> erris::Result<()> {
+    let tz = zone()?;
+    let key = message_key("C024BE91L", "1700000000.000100");
+    let again = [SlackTodo { id: "T".into(), ..message("Call Bob") }];
+    let tasks = [Task { completed_at: Some(5), ..task("k1", &key) }];
+    let paired = pairs_of(&[("A", "k1"), ("D", "k1")]);
+    let memory = BTreeMap::from([("A".to_owned(), pending(None)), ("D".to_owned(), completed(None))]);
+
+    let reopen = TaskPatch { completed_at: Some(None), due: None };
+    let lent =
+        PairChange { todo_id: "T".into(), replaces: Some("D".into()), ..pair(None, Some(reopen), Some(pending(None))) };
+    be::eq!(plan(&again, &tasks, &Context { paired: &paired, ..ctx(&tz, &memory) }), only_pairs(vec![lent]))?;
+
+    let unread = Context { paired: &paired, unread_todos: true, ..ctx(&tz, &memory) };
+    be::eq!(plan(&again, &tasks, &unread), empty())?;
+    Ok(())
+}
+
 /// A stale pair remembered open does not complete a task another pair of which is remembered done: `k1` is open,
 /// `T1` is remembered open and `T2` done, both with `k1`, and Slack lists neither, which is a `TodoGone` skip and no
 /// change; the same holds with `T2` listed (a to-do the task's origin does not name). With `T2` remembered open
-/// instead, the task is completed by `T1`, the first gone open pair. A completed task in the refused case gets no
-/// memory-only change either. Mutations: the check limited to the pair at hand, the check limited to the pairs not
-/// listed, the memory-only change of the stale pair still planned.
+/// instead, the task is completed by `T1`, the first gone open pair. A completed task in the refused case brings the
+/// stale `T1` to done, memory only. Mutations: the check limited to the pair at hand, the check limited to the pairs
+/// not listed, the check also holding back the memory-only change of a completed task (`T1` left open for good).
 #[test]
 fn a_stale_open_pair_does_not_complete_a_task_another_pair_remembers_done() -> erris::Result<()> {
     let tz = zone()?;
@@ -1053,14 +1077,17 @@ fn a_stale_open_pair_does_not_complete_a_task_another_pair_remembers_done() -> e
     be::eq!(plan(&listed, &live, &Context { paired: &paired, ..ctx(&tz, &open) }), want, "T2 listed, open")?;
 
     let completed_task = [Task { completed_at: Some(5), ..task("k1", "T1") }];
-    be::eq!(plan(&[], &completed_task, &Context { paired: &paired, ..ctx(&tz, &done) }), empty(), "completed")?;
+    let stale = only_pairs(vec![gone("T1", "k1", None, completed(None))]);
+    be::eq!(plan(&[], &completed_task, &Context { paired: &paired, ..ctx(&tz, &done) }), stale, "completed")?;
     Ok(())
 }
 
 /// The pair that completes a task goes alone: `k1` is open, `T1` and `T3` are both remembered open and both gone, and
-/// the pass plans exactly one change, `T1` with the completion; `T3` is left for a pass that finds `k1` completed,
-/// which brings both to done, memory only. Mutation: the other gone pairs planned beside the completion (remembered
-/// done while the task may stay open).
+/// the pass plans exactly one change, `T1` with the completion. A pass that finds `k1` completed brings every gone pair
+/// still remembered open to done, memory only: both with both open, `T3` alone after the completion remembered `T1`
+/// done. Mutations: the other gone pairs planned beside the completion
+/// (remembered done while the task may stay open), a pair remembered done holding back the others of a completed
+/// task (`T3` left open for good, its updates refused by Slack on every push).
 #[test]
 fn the_completion_of_a_gone_task_strands_no_other_pair() -> erris::Result<()> {
     let tz = zone()?;
@@ -1074,6 +1101,14 @@ fn the_completion_of_a_gone_task_strands_no_other_pair() -> erris::Result<()> {
     let completed_task = [Task { completed_at: Some(5), ..task("k1", "T1") }];
     let want = only_pairs(vec![gone("T1", "k1", None, completed(None)), gone("T3", "k1", None, completed(None))]);
     be::eq!(plan(&[], &completed_task, &Context { paired: &paired, ..ctx(&tz, &memory) }), want)?;
+
+    let after = BTreeMap::from([("T1".to_owned(), completed(None)), ("T3".to_owned(), pending(None))]);
+    let want = only_pairs(vec![gone("T3", "k1", None, completed(None))]);
+    be::eq!(
+        plan(&[], &completed_task, &Context { paired: &paired, ..ctx(&tz, &after) }),
+        want,
+        "after the completion"
+    )?;
     Ok(())
 }
 

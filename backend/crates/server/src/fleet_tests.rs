@@ -185,6 +185,35 @@ async fn a_full_pass_completes_the_task_of_a_todo_gone_from_slack() -> erris::Re
     Ok(())
 }
 
+/// A message saved to Later again after the gone rule completed its task: the new to-do reopens the task, its pair
+/// replaces the old one in the store, and once it is removed in turn the task is completed again. Mutations:
+/// `replaces` not carried from the plan to the store (the old pair, remembered done, stays: the task keeps two pairs
+/// and the gone rule never completes it again), the new to-do completed in Slack.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: just test-db"]
+async fn a_message_saved_again_replaces_the_pair_of_its_gone_to_do() -> erris::Result<()> {
+    let rig = rig(Duration::ZERO).await?;
+    let paired = rig.connect("U1", "O1").await?;
+    rig.world().tasks.push(task("k1", "Call Bob", "message:C1:1700000000.000100", Some(5)));
+    rig.world().todos.push(todo("T2", "pending", "Call Bob", Some(("C1", "1700000000.000100"))));
+    rig.store.remember_pair(paired.id, "T1", "k1", DONE, None).await?;
+    let completed_at = || rig.world().tasks.first().and_then(|task| task.get("completed_at").cloned());
+
+    rig.commands.handle(sync_all("U1")).await;
+    be::eq!(completed_at(), Some(Value::Null))?;
+    let pairs: Vec<(String, String)> =
+        rig.store.pairs(paired.id).await?.into_iter().map(|pair| (pair.todo_id, pair.task_id)).collect();
+    be::eq!(pairs, vec![("T2".to_owned(), "k1".to_owned())])?;
+    be::eq!(rig.memory(paired.id, "T2").await?, Some(PENDING))?;
+    be::empty!(rig.updates())?;
+
+    rig.world().todos.clear();
+    rig.commands.handle(sync_all("U1")).await;
+    be::sure!(completed_at().is_some_and(|at| at.is_i64()), "the task of the to-do saved again was not completed")?;
+    be::eq!(rig.memory(paired.id, "T2").await?, Some(DONE))?;
+    Ok(())
+}
+
 /// A person something else works for (a full pass in flight) is passed by for the round instead of waited for, and
 /// the round still stamps the readiness time; the next round sends their change. Mutation: the watch waiting for the
 /// person's lock (the round hangs behind the pass).

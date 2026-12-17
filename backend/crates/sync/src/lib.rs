@@ -263,26 +263,28 @@ pub fn plan(todos: &[SlackTodo], tasks: &[Task], ctx: &Context<'_>) -> Plan {
 /// the to-do only missed by one listing, the next pass finds it open against a memory that says done, reads that as
 /// reopened in Slack, and reopens the task through [`reconcile`].
 ///
-/// A task any pair of which, listed or not, is remembered done gets nothing from this rule: the rule completed it
-/// already, or the person did and reopened it, and a stale pair left open must not complete it again.
+/// An open task any pair of which, listed or not, is remembered done is never completed by this rule: the rule
+/// completed it already, or the person did and reopened it, and a stale pair left open must not complete it again.
 ///
 /// An open task is completed by its first gone pair alone, and its other gone pairs get nothing in that pass: were
-/// they remembered done and the completion failed, they would hold the task done while it stays open. They are
-/// brought to done, memory only, by a pass that finds the task completed or in the Trash.
+/// they remembered done and the completion failed, they would hold the task done while it stays open. A pass that
+/// finds the task completed or in the Trash brings every gone pair still remembered open to done, memory only, so
+/// [`push`] stops sending them updates Slack refuses.
 fn todo_gone(task: &Task, listed: &BTreeSet<&str>, ctx: &Context<'_>, out: &mut Plan) {
     let open = task.completed_at.is_none() && task.deleted_at.is_none();
     let mut completed = false;
     let pairs: Vec<&String> =
         ctx.paired.iter().filter(|(_, task_id)| **task_id == task.id).map(|(todo_id, _)| todo_id).collect();
     let remembered_done = pairs.iter().any(|todo_id| ctx.memory.get(*todo_id).is_some_and(|m| m.done));
-    let judged: &[&String] = if remembered_done { &[] } else { &pairs };
+    let judged: &[&String] = if remembered_done && open { &[] } else { &pairs };
     for &todo_id in judged {
         if listed.contains(todo_id.as_str()) {
             continue;
         }
         let Some(remembered) = ctx.memory.get(todo_id).copied() else { continue };
-        // With a to-do left unread, this one may be that to-do, still in Slack.
-        if ctx.unread_todos {
+        // Remembered done, the to-do's end was already told; with a to-do left unread, this one may be that to-do,
+        // still in Slack.
+        if remembered.done || ctx.unread_todos {
             continue;
         }
         let patch = open.then(|| TaskPatch { completed_at: Some(Some(ctx.now_ms)), ..TaskPatch::default() });
@@ -821,6 +823,11 @@ fn reconcile(todo: &SlackTodo, task: &Task, listed: &BTreeSet<&str>, ctx: &Conte
     // gets one of its own.
     let own = ctx.memory.get(&todo.id).copied();
     let lent = if own.is_none() { lender(todo, task, listed, ctx) } else { None };
+    // With a to-do of the list left unread, the lender may be that to-do, still in Slack: neither its memory nor the
+    // merge without one can be trusted, so this to-do waits for a list read whole.
+    if lent.is_some() && ctx.unread_todos {
+        return;
+    }
     let done_memory = own.or(lent.map(|(_, memory)| memory));
 
     let mut patch = TaskPatch::default();
@@ -953,16 +960,22 @@ fn reconcile(todo: &SlackTodo, task: &Task, listed: &BTreeSet<&str>, ctx: &Conte
 }
 
 /// The pair whose memory a listed to-do without one of its own is judged by, as its to-do id and memory: a pair of
-/// the same task whose to-do Slack did not list, the first by to-do id. A message saved to Later again is a to-do with
-/// a new id, and its task may be one the gone rule of [`plan`] completed for the old to-do; the old pair's memory says
-/// whether the service last knew the task done, so the new pending to-do reads as reopened in Slack instead of being
-/// merged with the done task and completed. Only `done` is lent, never the due. A listed to-do never lends: two
-/// to-dos Slack lists for one task each keep their own memory.
+/// the same task whose to-do Slack did not list, one remembered done first, then the first by to-do id. A message
+/// saved to Later again is a to-do with a new id, and its task may be one the gone rule of [`plan`] completed for the
+/// old to-do; the old pair's memory says whether the service last knew the task done, so the new pending to-do reads
+/// as reopened in Slack instead of being merged with the done task and completed. A pair remembered done wins over a
+/// stale one left open, as it does for the gone rule. Only `done` is lent, never the due.
+/// A listed to-do never lends: two to-dos Slack lists for one task each keep their own memory. While a to-do of the
+/// list was left unread, [`reconcile`] plans nothing for a to-do that has a lender.
 fn lender<'a>(todo: &SlackTodo, task: &Task, listed: &BTreeSet<&str>, ctx: &Context<'a>) -> Option<(&'a str, Memory)> {
-    ctx.paired
+    let gone: Vec<(&'a str, Memory)> = ctx
+        .paired
         .iter()
         .filter(|(todo_id, task_id)| **task_id == task.id && **todo_id != todo.id && !listed.contains(todo_id.as_str()))
-        .find_map(|(todo_id, _)| ctx.memory.get(todo_id).map(|memory| (todo_id.as_str(), *memory)))
+        .filter_map(|(todo_id, _)| ctx.memory.get(todo_id).map(|memory| (todo_id.as_str(), *memory)))
+        .collect();
+    let done = gone.iter().find(|(_, memory)| memory.done).copied();
+    done.or_else(|| gone.first().copied())
 }
 
 /// `Snoozed` is not done.
