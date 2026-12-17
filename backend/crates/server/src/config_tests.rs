@@ -1,6 +1,6 @@
 //! Tests of the settings read from a fixed set of variables.
 
-use crate::config::Env;
+use crate::config::{Env, Nightly};
 use envstruct::prelude::*;
 use erris::be;
 use erris::prelude::*;
@@ -43,5 +43,29 @@ fn the_poll_period_follows_the_webhooks() -> erris::Result<()> {
 fn agent_changes_are_off_unless_asked() -> erris::Result<()> {
     be::sure!(!env(&[])?.opentodo.allow_agent_changes, "on by default")?;
     be::sure!(env(&[("OPENTODO_ALLOW_AGENT_CHANGES", "true")])?.opentodo.allow_agent_changes, "not read")?;
+    Ok(())
+}
+
+/// `NIGHTLY_SYNC` is `show` and `NIGHTLY_TIME` `03:00` when unset; `on` sends, `show` only shows, `off` is none. A
+/// word other than those three, and a time that is not `HH:MM`, stop the start with an error naming the variable
+/// and the value, the time also when the sync is off. Mutations: the default `on`, a wrong word read as `off`, the
+/// time not checked when off.
+#[test]
+fn the_nightly_sync_is_read_and_checked() -> erris::Result<()> {
+    let three = jiff::civil::time(3, 0, 0, 0);
+    be::eq!(env(&[])?.nightly()?, Some(Nightly { time: three, show: true }))?;
+    be::eq!(env(&[("NIGHTLY_SYNC", "show")])?.nightly()?, Some(Nightly { time: three, show: true }))?;
+    let on = env(&[("NIGHTLY_SYNC", "on"), ("NIGHTLY_TIME", "23:45")])?.nightly()?;
+    be::eq!(on, Some(Nightly { time: jiff::civil::time(23, 45, 0, 0), show: false }))?;
+    be::none!(env(&[("NIGHTLY_SYNC", "off")])?.nightly()?)?;
+
+    let word = env(&[("NIGHTLY_SYNC", "yes")])?.nightly();
+    let word = be::err!(word)?.to_string();
+    be::sure!(word.contains("NIGHTLY_SYNC") && word.contains("yes"), "{word}")?;
+    for sync in ["on", "show", "off"] {
+        let time = env(&[("NIGHTLY_SYNC", sync), ("NIGHTLY_TIME", "3am")])?.nightly();
+        let time = be::err!(time)?.to_string();
+        be::sure!(time.contains("NIGHTLY_TIME") && time.contains("3am"), "{sync}: {time}")?;
+    }
     Ok(())
 }

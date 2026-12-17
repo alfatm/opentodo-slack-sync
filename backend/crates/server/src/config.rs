@@ -18,6 +18,7 @@ pub struct Env {
     pub slack: SlackEnv,
     pub opentodo: OpenTodoEnv,
     pub hooks: HooksEnv,
+    pub nightly: NightlyEnv,
     /// The IANA zone a Slack due time is written in on a task, and a date-only task due is read in.
     #[env(default = "UTC")]
     pub timezone: String,
@@ -86,6 +87,25 @@ pub struct HooksEnv {
     pub listen: String,
 }
 
+#[derive(EnvStruct)]
+pub struct NightlyEnv {
+    /// `on`: once a night every connected person gets a full pass, paced inside Slack's limit, a snapshot of their
+    /// to-dos kept first; `show`: the same, logging what it would send and sending nothing; `off`: none.
+    #[env(default = "show")]
+    pub sync: String,
+    /// The wall time, `HH:MM` in `TIMEZONE`, the nightly sync starts at.
+    #[env(default = "03:00")]
+    pub time: String,
+}
+
+/// The nightly sync as the environment asks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nightly {
+    pub time: civil::Time,
+    /// Only show what a pass would send.
+    pub show: bool,
+}
+
 /// The watch's period when OpenTodo's webhooks carry the changes and it is only the safety net.
 const POLL_SECONDS_WITH_HOOKS: u64 = 900;
 /// The watch's period when it alone carries the changes.
@@ -114,6 +134,24 @@ impl Env {
         // The zone's own spelling: jiff reads `europe/berlin`, OpenTodo may not.
         let name = tz.iana_name().unwrap_or(&self.timezone).to_owned();
         Ok(Zone { tz, name, default_time })
+    }
+
+    /// The nightly sync as the environment asks for it; `None` when it is off. Checked at boot, so a typo stops the
+    /// start rather than a night: `NIGHTLY_TIME` is checked even when the sync is off.
+    ///
+    /// # Errors
+    /// `NIGHTLY_TIME` is not `HH:MM`, or `NIGHTLY_SYNC` is none of `on`, `show` and `off`; the error names the
+    /// variable and its value.
+    pub fn nightly(&self) -> erris::Result<Option<Nightly>> {
+        let NightlyEnv { sync, time } = &self.nightly;
+        let time =
+            civil::Time::strptime("%H:%M", time).wrap_report(format_args!("NIGHTLY_TIME {time:?} is not HH:MM"))?;
+        match sync.as_str() {
+            "on" => Ok(Some(Nightly { time, show: false })),
+            "show" => Ok(Some(Nightly { time, show: true })),
+            "off" => Ok(None),
+            other => Err(erris::report!("NIGHTLY_SYNC {other:?} is none of on, show and off")),
+        }
     }
 
     /// `HOOKS_URL` when it is set and not empty: OpenTodo's webhooks are kept and received only then.

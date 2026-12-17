@@ -137,6 +137,7 @@ pub struct Metrics {
     socket_connected: Gauge,
     connections: Gauge,
     watch_last_round: Gauge,
+    nightly_last_round: Gauge,
     passes: Family<Label, Counter>,
     tasks_created: Counter,
     tasks_updated: Counter,
@@ -168,10 +169,16 @@ impl Metrics {
         let socket_connected = Gauge::default();
         let connections = Gauge::default();
         let watch_last_round = Gauge::default();
+        let nightly_last_round = Gauge::default();
         let gauges = [
             ("socket_connected", "Whether the Socket Mode connection to Slack is open now", &socket_connected),
             ("connections", "Active connections, as of the last watch round", &connections),
             ("watch_last_round_timestamp_seconds", "Unix time of the last finished watch round", &watch_last_round),
+            (
+                "nightly_last_round_timestamp_seconds",
+                "Unix time of the last nightly sync round that listed the connections",
+                &nightly_last_round,
+            ),
         ];
         for (name, help, gauge) in gauges {
             registry.register(name, help, gauge.clone());
@@ -216,6 +223,7 @@ impl Metrics {
             socket_connected,
             connections,
             watch_last_round,
+            nightly_last_round,
             passes,
             tasks_created,
             tasks_updated,
@@ -246,6 +254,11 @@ impl Metrics {
     pub fn watch_round_ended(&self, connections: usize, at: Timestamp) {
         self.connections.set(i64::try_from(connections).unwrap_or(i64::MAX));
         self.watch_last_round.set(at.as_second());
+    }
+
+    /// A nightly sync round that listed the connections ended at `at`.
+    pub fn nightly_round_ended(&self, at: Timestamp) {
+        self.nightly_last_round.set(at.as_second());
     }
 
     /// A full pass ended so; one done adds what it put off.

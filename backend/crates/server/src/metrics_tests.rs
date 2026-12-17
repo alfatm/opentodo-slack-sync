@@ -39,6 +39,7 @@ fn a_fresh_set_holds_every_closed_series_at_zero() -> erris::Result<()> {
         "todosync_socket_connected 0",
         "todosync_connections 0",
         "todosync_watch_last_round_timestamp_seconds 0",
+        "todosync_nightly_last_round_timestamp_seconds 0",
         "todosync_passes_total{end=\"rate_limited\"} 0",
         "todosync_tasks_created_total 0",
         "todosync_postponed_total 0",
@@ -56,7 +57,7 @@ fn a_fresh_set_holds_every_closed_series_at_zero() -> erris::Result<()> {
 
 /// Each method moves exactly its own series, by the amount it says. Mutations: a method moving another series or a
 /// label value of another, `pass_ended` ignoring what a pass put off or counting it for a failed pass, the watch's
-/// time or connections not set, a closed set's label value spelt otherwise.
+/// time or connections not set, the nightly round's time not set, a closed set's label value spelt otherwise.
 #[test]
 fn each_method_moves_exactly_its_series() -> erris::Result<()> {
     be::eq!(moved(|m| m.socket_connected(true))?, lines(&["todosync_socket_connected 1"]))?;
@@ -64,6 +65,10 @@ fn each_method_moves_exactly_its_series() -> erris::Result<()> {
     be::eq!(
         moved(|m| m.watch_round_ended(3, at))?,
         lines(&["todosync_connections 3", "todosync_watch_last_round_timestamp_seconds 1700000000"])
+    )?;
+    be::eq!(
+        moved(|m| m.nightly_round_ended(at))?,
+        lines(&["todosync_nightly_last_round_timestamp_seconds 1700000000"])
     )?;
     let done = PassEnd::Done(Outcome { postponed: 2, created: 5, ..Outcome::default() });
     be::eq!(

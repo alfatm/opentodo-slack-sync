@@ -12,7 +12,7 @@ use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use store::Store;
 
 /// One request a stand-in received.
@@ -26,6 +26,8 @@ pub struct Seen {
     pub raw: String,
     /// The body read as JSON, `Null` when it is not.
     pub body: Value,
+    /// When it arrived.
+    pub at: Instant,
 }
 
 impl Seen {
@@ -62,6 +64,7 @@ async fn handle(State(stand): State<Stand>, method: Method, uri: Uri, headers: H
         authorization: headers.get("authorization").and_then(|value| value.to_str().ok()).map(str::to_owned),
         body: serde_json::from_str(&raw).unwrap_or(Value::Null),
         raw,
+        at: Instant::now(),
     };
     let (status, answer) = (stand.script)(&seen);
     stand.log.lock().unwrap_or_else(PoisonError::into_inner).push(seen);

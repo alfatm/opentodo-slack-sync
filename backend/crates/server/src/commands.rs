@@ -13,6 +13,7 @@
 //! | Home button `reimport`, once confirmed | what `home_sync_all` does, starting a re-import first ([`Reimport`]) |
 //! | Home button `task_template` | the template window opens, filled with the person's texts or the standard ones |
 //! | window `task_template` submitted | checked at once; stored, or removed when cleared or standard; tab published |
+//! | the nightly sync ([`crate::nightly`]) | a full pass of each connected person in turn, silently |
 //!
 //! - Slack's to-do list is read only by a full pass, which the cooldown and the one-at-a-time rule of
 //!   [`crate::fleet`] bound. A pass refused by the cooldown is answered with the wait; a saved message refused by it
@@ -34,11 +35,13 @@
 //!   three seconds by a check that does no I/O ([`Commands::view_errors`]), and stored afterwards.
 
 use crate::fleet::{Fleet, PassEnd, Person};
-use crate::home;
-use crate::metrics::Failure;
+use crate::metrics::{Failure, Metrics};
 use crate::pass::{Outcome, Reimport, Run, template_of, worded_by};
 use crate::web::BASE;
+use crate::{home, nightly};
 use erris::prelude::*;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use model::{Task, TaskPatch};
 use slack::{Incoming, Reply, ReplyButton};
 use std::collections::BTreeMap;
@@ -46,7 +49,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use store::{Connection, Store};
 use sync::{SavedMessage, Source, Template, Wording};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 
 const ADD_TASK: &str = "add_task";
@@ -198,6 +201,74 @@ impl Commands {
             return;
         }
         tasks.spawn(work);
+    }
+
+    /// Runs one nightly round ([`nightly::round`]) as work [`Commands::drain`] waits for, so a stop lets the pass in
+    /// flight finish and starts no further person. The receiver ends once the round is over, or at once when the
+    /// service is stopping and the round did not start.
+    pub fn start_round(&self, show: bool, tz: TimeZone, at: Timestamp) -> oneshot::Receiver<()> {
+        let (over, ended) = oneshot::channel::<()>();
+        let commands = self.clone();
+        self.spawn(async move {
+            nightly::round(&commands, show, &tz, at).await;
+            drop(over);
+        });
+        ended
+    }
+
+    /// Waits `wait`; `false` when the service is stopping, or begins to before it is over.
+    pub async fn wait_unless_stopping(&self, wait: Duration) -> bool {
+        let mut stop = self.inner.stop.subscribe();
+        until_stopped(&mut stop, tokio::time::sleep(wait)).await.is_some()
+    }
+
+    /// One full pass of connection `connection_id` in a nightly round, run as `run`; it goes the way of a quiet pass
+    /// a person did not ask for, with its follow-ups (none for a shown pass), but a failure is not tried again. It
+    /// waits until nothing else works for the person and until their cooldown is over, not holding them meanwhile,
+    /// then reads the connection again. `None` when it is gone or disabled since, when a follow-up pass already
+    /// waits for the person (that pass is their pass of the night), or when the service is stopping before the pass
+    /// starts; a connection that cannot be read is a warning and [`PassEnd::Failed`].
+    pub async fn nightly_pass(&self, connection_id: i64, run: &Run<'_>) -> Option<PassEnd> {
+        let fleet = &self.inner.fleet;
+        let mut stop = self.inner.stop.subscribe();
+        let mut person = until_stopped(&mut stop, fleet.person(connection_id)).await?;
+        let mut left = fleet.cooldown_left(&person);
+        while let Some(wait) = left {
+            drop(person);
+            until_stopped(&mut stop, tokio::time::sleep(wait)).await?;
+            person = until_stopped(&mut stop, fleet.person(connection_id)).await?;
+            left = fleet.cooldown_left(&person);
+        }
+        // A follow-up pass already waits for the person: it is a full pass of its own, and the cooldown a pass of the
+        // round would start could make it drop itself, the messages it was to carry on left for their next Sync.
+        if person.delayed {
+            tracing::debug!(connection = connection_id, "a follow-up pass is due; passed by in the nightly round");
+            return None;
+        }
+        let read = self.inner.store.connection_by_id(connection_id).await;
+        let connection = match read {
+            Ok(Some(connection)) => connection,
+            Ok(None) => {
+                tracing::debug!(
+                    connection = connection_id,
+                    "gone or disabled since the nightly round began; passed by"
+                );
+                return None;
+            }
+            Err(report) => {
+                tracing::warn!(connection = connection_id, error = ?report, "the connection could not be read");
+                return Some(PassEnd::Failed);
+            }
+        };
+        Some(self.pass(&connection, &mut person, None, run).await)
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.inner.store
+    }
+
+    pub fn metrics(&self) -> &Metrics {
+        self.inner.fleet.metrics()
     }
 
     /// Does what `incoming` asks and answers the person. Every failure is a warning in the log and, where the person
@@ -410,7 +481,7 @@ impl Commands {
         let reply = match fleet.cooldown_left(&person) {
             Some(left) => wait_reply(left),
             None => {
-                let end = self.pass(&connection, &mut person, Some(to)).await;
+                let end = self.pass(&connection, &mut person, Some(to), &Run::asked()).await;
                 match end {
                     PassEnd::Done(outcome) => {
                         let task = self.task_of(&connection, &mut person, message, permalink.as_deref()).await;
@@ -442,7 +513,7 @@ impl Commands {
                     tracing::info!(slack_user = %connection.slack_user_id, "a re-import was asked for");
                     person.reimport = Some(Reimport::default());
                 }
-                let end = self.pass(&connection, &mut person, Some(To::Dm)).await;
+                let end = self.pass(&connection, &mut person, Some(To::Dm), &Run::asked()).await;
                 match end {
                     PassEnd::Done(outcome) => plain(self.summary(outcome)),
                     end => self.failure_reply(end),
@@ -478,7 +549,7 @@ impl Commands {
         let mut person = fleet.person(connection.id).await;
         match fleet.cooldown_left(&person) {
             None => {
-                let end = self.pass(connection, &mut person, None).await;
+                let end = self.pass(connection, &mut person, None, &Run::asked()).await;
                 tracing::debug!(slack_user = %connection.slack_user_id, ?end, "{done}");
                 if retry == Retry::Once && failed(end) {
                     self.schedule(connection.id, &connection.slack_user_id, &mut person, Retry::No, Duration::ZERO);
@@ -543,7 +614,7 @@ impl Commands {
                 return;
             }
         };
-        let end = self.pass(&connection, &mut person, None).await;
+        let end = self.pass(&connection, &mut person, None, &Run::asked()).await;
         tracing::debug!(slack_user = %connection.slack_user_id, ?end, "the saved messages were synced");
         if failed(end) {
             match retry {
@@ -558,9 +629,10 @@ impl Commands {
         }
     }
 
-    /// A full pass for the person, who must be held. When another person's pass holds the service's one slot, `to`
-    /// (where the person waits for an answer) is first told that the pass is queued.
-    async fn pass(&self, connection: &Connection, person: &mut Person, to: Option<To<'_>>) -> PassEnd {
+    /// A full pass for the person, who must be held, run as `run`. When another person's pass holds the service's one
+    /// slot, `to` (where the person waits for an answer) is first told that the pass is queued. A shown pass
+    /// ([`Run::show`]) is followed by nothing.
+    async fn pass(&self, connection: &Connection, person: &mut Person, to: Option<To<'_>>, run: &Run<'_>) -> PassEnd {
         let fleet = &self.inner.fleet;
         let free = fleet.pass_slot_now();
         let slot = match free {
@@ -574,9 +646,9 @@ impl Commands {
                 slot
             }
         };
-        let end = fleet.full_pass(&self.inner.store, connection, person, slot, &Run::asked()).await;
-        // A dry run makes no task, so its count of put-off messages would never fall.
-        if fleet.dry_run() {
+        let end = fleet.full_pass(&self.inner.store, connection, person, slot, run).await;
+        // A dry run makes no task, so its count of put-off messages would never fall; a shown pass is a dry run.
+        if fleet.dry_run() || run.show {
             return end;
         }
         self.give_up_stalled(&connection.slack_user_id, person).await;
@@ -905,6 +977,18 @@ fn wait_reply(left: Duration) -> Reply {
 /// Whether a pass failed for a reason that may pass: anything but a dead token or a pass done.
 fn failed(end: PassEnd) -> bool {
     matches!(end, PassEnd::Failed | PassEnd::RateLimited)
+}
+
+/// What `work` gives, or `None` once `stop` turns first, or has turned already.
+async fn until_stopped<T>(stop: &mut watch::Receiver<bool>, work: impl Future<Output = T>) -> Option<T> {
+    let stopped = *stop.borrow_and_update();
+    if stopped {
+        return None;
+    }
+    tokio::select! {
+        done = work => Some(done),
+        _ = stop.changed() => None,
+    }
 }
 
 /// Logs a piece of work that ended other than by returning.

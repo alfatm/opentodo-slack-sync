@@ -40,6 +40,10 @@ pub struct World {
     pub update: UpdateAnswer,
     /// Slack answers `todos.list` with HTTP 429.
     pub listing_limited: bool,
+    /// The Slack users whose `todos.list` Slack answers with HTTP 500.
+    pub broken_listings: BTreeSet<String>,
+    /// The to-dos `todos.list` sends a page, each page naming the next; 0 sends them all in one.
+    pub page_size: usize,
     /// Slack refuses every token as revoked.
     pub slack_dead: bool,
     /// OpenTodo refuses a `PATCH` or `DELETE` of a task with this status.
@@ -168,6 +172,24 @@ fn channel_answer(world: &World, seen: &Seen) -> (StatusCode, Value) {
     (StatusCode::OK, json!({ "ok": true, "channel": answer }))
 }
 
+/// `todos.list`: HTTP 500 for a person of [`World::broken_listings`]; otherwise the to-dos, by [`World::page_size`]
+/// from the `cursor` on, which is the index of the page's first to-do.
+fn listing_answer(world: &World, seen: &Seen) -> (StatusCode, Value) {
+    let asker = seen.authorization.as_deref().and_then(|bearer| bearer.strip_prefix("Bearer xoxp-secret-"));
+    if asker.is_some_and(|user| world.broken_listings.contains(user)) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false }));
+    }
+    if world.page_size == 0 {
+        return (StatusCode::OK, json!({ "ok": true, "todos": world.todos }));
+    }
+    let start: usize =
+        seen.body.get("cursor").and_then(Value::as_str).and_then(|cursor| cursor.parse().ok()).unwrap_or(0);
+    let page: Vec<Value> = world.todos.iter().skip(start).take(world.page_size).cloned().collect();
+    let next = start.saturating_add(world.page_size);
+    let cursor = if next < world.todos.len() { next.to_string() } else { String::new() };
+    (StatusCode::OK, json!({ "ok": true, "todos": page, "response_metadata": { "next_cursor": cursor } }))
+}
+
 fn slack_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
     let world = lock(world);
     let revoked = (StatusCode::OK, json!({ "ok": false, "error": "token_revoked" }));
@@ -182,7 +204,7 @@ fn slack_answer(world: &Shared, seen: &Seen) -> (StatusCode, Value) {
     }
     match method {
         "todos.list" if world.listing_limited => (StatusCode::TOO_MANY_REQUESTS, json!({ "ok": false })),
-        "todos.list" => (StatusCode::OK, json!({ "ok": true, "todos": world.todos })),
+        "todos.list" => listing_answer(&world, seen),
         "todos.update" => {
             match world.update {
                 UpdateAnswer::Took => {
@@ -390,6 +412,8 @@ async fn built_rig(
         tasks: Vec::new(),
         update: UpdateAnswer::Took,
         listing_limited: false,
+        broken_listings: BTreeSet::new(),
+        page_size: 0,
         slack_dead: false,
         task_refusal: None,
         authors: BTreeMap::new(),
