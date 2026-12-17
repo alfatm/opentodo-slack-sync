@@ -383,9 +383,8 @@ async fn a_dead_token_is_told_from_a_passing_failure() -> erris::Result<()> {
     be::contains!(scope.to_string(), "missing_scope")?;
     be::len!(requests(&log), 3, "a failure was retried")?;
 
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let unreachable_base = format!("http://{}/api", closed.local_addr()?);
-    drop(closed);
+    let (_held, address) = refusing_port()?;
+    let unreachable_base = format!("http://{address}/api");
     let unreachable = be::err!(new_app(&unreachable_base, None)?.exchange("code", REDIRECT).await)?;
 
     for failed in [&limited, &outage, &scope, &unreachable] {
@@ -427,9 +426,8 @@ async fn a_refusal_is_told_from_a_failure_that_may_pass() -> erris::Result<()> {
 
     let outage = be::err!(app.send_invite("U500", "hi", "Connect", "https://x.example").await)?;
     let limited = be::err!(app.send_invite("U429", "hi", "Connect", "https://x.example").await)?;
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let unreachable_base = format!("http://{}/api", closed.local_addr()?);
-    drop(closed);
+    let (_held, address) = refusing_port()?;
+    let unreachable_base = format!("http://{address}/api");
     let unreachable = be::err!(new_app(&unreachable_base, Some(BOT_TOKEN))?.user_by_email("a@x.io").await)?;
     for failed in [&outage, &limited, &unreachable] {
         be::none!(crate::refused(failed), "{failed:?} read as Slack's refusal")?;
@@ -634,11 +632,20 @@ async fn the_home_tab_and_a_window_are_shown_as_the_bot() -> erris::Result<()> {
 /// reqwest error wrapped with its URL.
 #[tokio::test]
 async fn a_failed_lookup_does_not_name_the_email() -> erris::Result<()> {
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let unreachable_base = format!("http://{}/api", closed.local_addr()?);
-    drop(closed);
+    let (_held, address) = refusing_port()?;
+    let unreachable_base = format!("http://{address}/api");
     let failed = be::err!(new_app(&unreachable_base, Some(BOT_TOKEN))?.user_by_email("private.person@x.io").await)?;
     be::contains!(failed.to_string(), "users.lookupByEmail")?;
     keeps_out(&failed, &["private.person", "x.io", BOT_TOKEN])?;
     Ok(())
+}
+
+/// An address that refuses every connection for as long as the socket lives: bound, so no other test can be handed
+/// its port, and never listening, so a connection is refused at once. A port bound and dropped instead can be handed
+/// to another test's stand-in in between, which then answers the request meant to fail.
+pub(crate) fn refusing_port() -> erris::Result<(tokio::net::TcpSocket, std::net::SocketAddr)> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let address = socket.local_addr()?;
+    Ok((socket, address))
 }

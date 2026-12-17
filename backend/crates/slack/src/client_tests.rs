@@ -1,6 +1,7 @@
 //! Tests of [`crate::Client`] against a loopback stand-in for Slack's Web API that records each request and answers
 //! as the test scripts it.
 
+use crate::app_tests::refusing_port;
 use crate::{Author, Channel, Client, Lookup};
 use axum::Router;
 use axum::body::Bytes;
@@ -298,9 +299,8 @@ async fn the_token_travels_only_in_the_authorization_header() -> erris::Result<(
     be::contains!(status.to_string(), "todos.create")?;
     be::contains!(status.to_string(), "500")?;
 
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let unreachable_base = format!("http://{}/api", closed.local_addr()?);
-    drop(closed);
+    let (_held, address) = refusing_port()?;
+    let unreachable_base = format!("http://{address}/api");
     let unreachable = be::err!(Client::new(&unreachable_base, TOKEN)?.list_all().await)?;
 
     for failed in [&refused, &status, &unreachable] {

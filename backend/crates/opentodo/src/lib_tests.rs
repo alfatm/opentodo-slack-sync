@@ -398,9 +398,8 @@ async fn dead_token_is_a_401_and_nothing_else() -> erris::Result<()> {
     let report = be::err!(failed)?;
     assert!(!dead_token(&report), "{report:?}");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let closed = format!("http://{}", listener.local_addr()?);
-    drop(listener);
+    let (_held, address) = refusing_port()?;
+    let closed = format!("http://{address}");
     let failed = Client::new(&closed, TOKEN)?.me().await;
     let report = be::err!(failed)?;
     assert!(!dead_token(&report), "{report:?}");
@@ -934,4 +933,14 @@ async fn a_401_to_rewrite_task_is_a_dead_token() -> erris::Result<()> {
     let report = be::err!(client.rewrite_task("t2", &rewrite).await)?;
     be::sure!(!dead_token(&report), "{report:?}")?;
     Ok(())
+}
+
+/// An address that refuses every connection for as long as the socket lives: bound, so no other test can be handed
+/// its port, and never listening, so a connection is refused at once. A port bound and dropped instead can be handed
+/// to another test's stand-in in between, which then answers the request meant to fail.
+fn refusing_port() -> erris::Result<(tokio::net::TcpSocket, std::net::SocketAddr)> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let address = socket.local_addr()?;
+    Ok((socket, address))
 }

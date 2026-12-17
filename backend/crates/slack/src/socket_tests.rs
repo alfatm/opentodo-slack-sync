@@ -1,6 +1,7 @@
 //! Tests of [`crate::Socket`] against a loopback stand-in for `apps.connections.open` and a WebSocket server the test
 //! drives frame by frame, reading back what the client sends.
 
+use crate::app_tests::refusing_port;
 use crate::{Incoming, Socket};
 use axum::Router;
 use axum::extract::State;
@@ -158,9 +159,8 @@ async fn connect_opens_the_address_slack_hands_over() -> erris::Result<()> {
     let not_websocket = be::err!(Socket::connect(&base, APP_TOKEN).await)?;
     be::contains!(not_websocket.to_string(), "apps.connections.open")?;
 
-    let closed = TcpListener::bind("127.0.0.1:0").await?;
-    let unanswered = format!("ws://{}/link/?ticket={TICKET}", closed.local_addr()?);
-    drop(closed);
+    let (_held, address) = refusing_port()?;
+    let unanswered = format!("ws://{address}/link/?ticket={TICKET}");
     let (base, _) = open_stand_in(json!({ "ok": true, "url": unanswered })).await?;
     let unreachable = be::err!(Socket::connect(&base, APP_TOKEN).await)?;
 
