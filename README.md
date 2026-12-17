@@ -39,8 +39,8 @@ so.
   switch on "Let AI apps and agents change my tasks" by hand.
 - **The database holds connections and a memory, not tasks.** Who connected which Slack user to which OpenTodo
   account, both tokens sealed with the service's key (AES-256-GCM), who was invited, what Slack said about each
-  to-do on the last pass, and the [snapshots](#snapshots) of the nightly sync. Slack keeps no modification time, so without that memory "completed in OpenTodo"
-  and "reopened in Slack" look the same. The pair of a to-do and a task is the task's `origin`; the memory was
+  to-do on the last pass, and the [snapshots](#snapshots) of the nightly sync. Slack keeps no modification time,
+  so without that memory "completed in OpenTodo" and "reopened in Slack" look the same. The pair of a to-do and a task is the task's `origin`; the memory was
   first kept in a custom field of the task, which showed on every task and could not be written in the Inbox.
 - **Slack's to-dos are read when a person asks, and once a night for everybody.** Slack counts `todos.list` per
   app and workspace, not per person (about 50 a minute by its documentation, fewer in practice), and its Events API
